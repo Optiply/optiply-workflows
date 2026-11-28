@@ -2033,14 +2033,20 @@ in the usual three sections.
   a long page label gives way to the name. Read-only apps show folders without the actions. New e2e
   `app-code-folders.spec.ts`; e2e on a fresh build: it + app-clipboard, app-editor(-pages), app-navigate,
   app-palette, app-readonly-main, collab, connectors, library, m13, m8 (29 passed); web 167.
-- **Step 1c (done, not committed):** Retool import: `app/logic.ts` `folder(p)` on datasources, State and Functions
+- **Step 1c** (`1e6b687`): Retool import: `app/logic.ts` `folder(p)` on datasources, State and Functions
   (`/` → `-`, trimmed, ≤ 80; components get none); test in `convert-app-logic.test.ts` (fixtures' `plugin` takes
   `folder`); the real "Inventory Transformation Calculator" export gives 6 folders (cs_data 15, temp_state 14,
   service_levels 7, sales_data 6, export_email 3, temp 2; 4 unfiled); local-exports test green. Docs: user guide §5.6
   "Folders" and a line in §5.1's Retool import, `architecture.md` §2.48, PDFs rebuilt (manual screenshots not
   retaken: the app-editor shot shows the canvas, not the Code panel).
-- **Next:** the PR (both review agents first). After the merge: specialist folder `10-platform-user-guide.md`
-  from `origin/main`.
+- **Review:** security-auditor (nothing exploitable; 1 non-security bug) and bug-hunter (2 Medium, 4 Low); the user
+  chose to fix all, one commit each: `a59ba35` (a drop anywhere in a folder goes in it, not through to the section:
+  Medium), `79e0b1b` (`duplicate_folder` a warning: the shared editor merges `codeFolders` item by item, so concurrent
+  adds repeat a folder; §2.48 corrected), `d472aa5` (a folder only items named stays when they leave),
+  `6ca1c49` (only the drop target under the pointer lit), `f44d9ab` (Retool import: `cutText` never splits a
+  character; folders, descriptions, a report note), `410d1b3` (undo/redo keep a folded folder folded),
+  `74f6257` (`codeFolders` up to 3 × 1000). New e2e checks for the UI fixes fail on the code before each fix.
+- **Next:** the PR. After the merge: specialist folder `10-platform-user-guide.md` from `origin/main`.
 
 ## 14. Session 63 steps (2026-11-27): workflows on the SDK and other per-person resources can be published (branch `feat/run-as-publisher`)
 
@@ -3005,7 +3011,7 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 ## 15. How to start the next session
 
 **Session 64 (2026-11-28):** branch `feat/code-folders` (§14 "Session 64"): folders in the app editor's Code panel
-(mixed, like Retool's), carried over from Retool imports. Steps 1a–1c committed; open: the review agents, the PR.
+(mixed, like Retool's), carried over from Retool imports. Steps 1a–1c and the 7 review fixes committed; open: the PR.
 No migration. PR #24 (run as publisher) is merged and live.
 
 **Session 63 (2026-11-27):** branch `feat/run-as-publisher` (§14 "Session 63"): live runs of workflows on
