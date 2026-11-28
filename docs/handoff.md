@@ -2046,7 +2046,13 @@ in the usual three sections.
   `6ca1c49` (only the drop target under the pointer lit), `f44d9ab` (Retool import: `cutText` never splits a
   character; folders, descriptions, a report note), `410d1b3` (undo/redo keep a folded folder folded),
   `74f6257` (`codeFolders` up to 3 × 1000). New e2e checks for the UI fixes fail on the code before each fix.
-- **Next:** the PR. After the merge: specialist folder `10-platform-user-guide.md` from `origin/main`.
+- **Merged and live (2026-11-28):** PR #25 merged as `9f04572` (CI green on the PR and on `main`), deployed by hand
+  on the user's word (Deploy run 46182254595, healthy 19:58 UTC; the live editor bundle has the folders UI): **production
+  runs `9f04572`**, rollback `fe1528c`; `cd7a111` removed from the VM and the registry (both keep the two; disk 32%).
+  Monday's 18:00 run finds production on the newest green commit and does nothing.
+- **Specialist folder** updated from `main` and re-uploaded by the user: `10-`, `11-` guides and
+  `20-runbook-connectors.md` (session 63's re-copy had never happened), and `00-instructions.md` / `01-setup-notes.md`
+  (published workflows on the SDK and the data platform run as their publisher; M2M "not needed for now").
 
 ## 14. Session 63 steps (2026-11-27): workflows on the SDK and other per-person resources can be published (branch `feat/run-as-publisher`)
 
@@ -2073,9 +2079,9 @@ Auth0 admin and the data team): `architecture.md` §2.47.
   definition skips the checks; "Unprotect …" message), `763b60b` (runs_as always written under the lock),
   `fc657c7` (admins-only environment: "an admin makes it live again"). Full suites: server 762, engine 167,
   definition 198, web 167, connectors 427, db 20; e2e releases + m9 on a fresh build.
-- **Next:** the PR. After the merge and
-  deploy: the user republishes nothing (no release had `runs_as` before); new SDK / data-platform workflows publish
-  once the publisher has connected. Specialist folder: re-copy `10-`/`11-` guides and `20-runbook-connectors.md`.
+- **Merged and live:** PR #24 merged as `fe1528c` and deployed (2026-11-27). The user republishes nothing (no release
+  had `runs_as` before); new SDK / data-platform workflows publish once the publisher has connected. Specialist folder
+  re-copied on 2026-11-28 (session 64).
 - **Not done:** a test of the Git-deploy refusal message.
 
 ## 14. Session 62 steps (2026-11-26): BigQuery with each person's Optiply account (branch `feat/bigquery-optiply-signin`)
@@ -3010,13 +3016,14 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 
 ## 15. How to start the next session
 
-**Session 64 (2026-11-28):** branch `feat/code-folders` (§14 "Session 64"): folders in the app editor's Code panel
-(mixed, like Retool's), carried over from Retool imports. Steps 1a–1c and the 7 review fixes committed; open: the PR.
-No migration. PR #24 (run as publisher) is merged and live.
+**Session 64 (2026-11-28):** folders in the app editor's Code panel (mixed, like Retool's), carried over from Retool
+imports (§14 "Session 64"): PR #25 merged as `9f04572` and **live: production runs `9f04572`** (rollback `fe1528c`;
+VM and registry keep only those two). PR #24 (run as publisher) is live too. The specialist Project is current.
+Nothing is left open from session 64. Ask what's next.
 
 **Session 63 (2026-11-27):** branch `feat/run-as-publisher` (§14 "Session 63"): live runs of workflows on
 per-person resources (the SDK, the data platform) run as whoever published them. Steps 1a–1c and the 8 review fixes
-committed; open: the PR, then the deploy (migration 0053). The unattended-runs options doc is superseded by this choice
+committed; merged as `fe1528c` and deployed 2026-11-27 (migration 0053). The unattended-runs options doc is superseded by this choice
 for now (shared service resources stay possible later).
 
 **Session 62 (2026-11-26):** BigQuery with each person's Optiply account (PR #22, `4a3963a`) and its Tables panel
