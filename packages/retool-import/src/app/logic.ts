@@ -8,6 +8,7 @@ import {
 import { parseTemplate } from '@ow/expressions'
 import type { RetoolApp, RetoolPlugin } from '../model'
 import type { ReportBuilder } from '../report'
+import { cutText } from '../text'
 import { convertQuery, isResourceEditor, type ResourceMapping } from '../workflow/queries'
 
 /**
@@ -71,15 +72,15 @@ export function convertLogic(
 }
 
 function description(p: RetoolPlugin): { description?: string } {
-  return p.comment?.trim() ? { description: p.comment.trim().slice(0, 2000) } : {}
+  return p.comment?.trim() ? { description: cutText(p.comment.trim(), 2000) } : {}
 }
 
 /**
  * Retool's folder of its code list, as ours (one level, like Retool's): a `/` becomes `-`, spaces at either end go,
- * and it's cut to 80 characters.
+ * and it's cut to 80 characters (never inside one).
  */
 function folder(p: RetoolPlugin): { folder?: string } {
-  const name = (p.folder ?? '').replaceAll('/', '-').slice(0, 80).trim()
+  const name = cutText((p.folder ?? '').replaceAll('/', '-').trim(), 80).trim()
   return name && codeFolderNameSchema.safeParse(name).success ? { folder: name } : {}
 }
 
