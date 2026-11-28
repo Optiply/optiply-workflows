@@ -1647,3 +1647,25 @@ service account), which need other teams' work; those remain possible as separat
   admin switches it; the publisher's token gone → named in the error; a disabled publisher → nobody), `custom-auth`
   (a form-step resource publishes once the admin signed in), e2e `releases.spec` (dialog line), `m9-done-when`
   (**Runs as**).
+
+## 2.48 Code panel folders in apps (session 64)
+
+The user asked to organize an app's queries and code in folders, and chose **mixed folders** like Retool's (one
+folder holds queries, transformers and variables) over folders per section.
+
+- **Definition** (`packages/app-definition`): `folder` (optional, `codeFolderNameSchema`: 1–80 characters, no `/`, no
+  spaces at either end; one level) on queries, transformers and variables; `codeFolders` on the app for the folders'
+  order and empty folders. `codeFolderNames` lists `codeFolders`, then any folder only an item names (a paste, a Git
+  edit), so an item's `folder` alone is enough to show it; the validator only refuses a folder listed twice
+  (`duplicate_folder`). Edits: `addCodeFolder`, `renameCodeFolder`, `removeCodeFolder` (items go to the top level),
+  `moveCodeFolder`, `setCodeFolder`.
+- **Only the editor reads it:** no runtime, graph or namespace effect. Git files stay flat (`queries/<name>.sql`), the
+  folder sits in the JSON, so a move doesn't rename files; it counts in the app's hash (it's in the definition).
+- **Collab:** `codeFolders` is an array without identity. A Git merge takes it as one value (a conflict when both
+  sides change it); the shared editor merges it item by item (a `Y.Array`), so two people adding one folder at the
+  same moment list it twice. `codeFolderNames` reads it without repeats, every folder edit rewrites it without them,
+  and `duplicate_folder` is only a warning, so a repeat never blocks publishing.
+- **Editor** (`apps/web/src/pages/apps/editor/code-folders.tsx`): folders first under Queries; Move to folder menu and
+  HTML5 drag and drop (items onto folders or sections; folders onto folders to reorder); folded state per app in
+  localStorage, unfolded when an item inside is opened.
+- **Retool import:** each datasource's, State's and Function's `folder` (a `/` becomes `-`).

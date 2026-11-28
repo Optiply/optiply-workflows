@@ -161,11 +161,23 @@ export const componentSchema = z.strictObject({
   note: z.string().max(2000).optional(),
 })
 
+/**
+ * A folder of the editor's Code panel (after Retool's): a label grouping queries, transformers and variables, any
+ * kind together. Only the editor shows it; code never reads it. One level, no `/`.
+ */
+export const codeFolderNameSchema = z
+  .string()
+  .min(1)
+  .max(80)
+  .regex(/^[^\s/](?:[^/]*[^\s/])?$/, 'A folder name: no / and no spaces at either end')
+
 const queryCommon = {
   name: appNameSchema,
   description: z.string().max(2000).optional(),
   /** The page the query belongs to: automatic, it runs only while that page is open. Global when missing. */
   page: appNameSchema.optional(),
+  /** Its folder in the editor's Code panel; at the top level when missing. */
+  folder: codeFolderNameSchema.optional(),
   /** A template asking the user to confirm before each run; no prompt when missing. */
   confirm: z.string().optional(),
   /** A template; while truthy, the query doesn't run. */
@@ -251,6 +263,8 @@ export const transformerSchema = z.strictObject({
   description: z.string().max(2000).optional(),
   /** The page the transformer belongs to (it may read that page's components); global when missing. */
   page: appNameSchema.optional(),
+  /** Its folder in the editor's Code panel; at the top level when missing. */
+  folder: codeFolderNameSchema.optional(),
   /** A pure function body, run synchronously whenever a value it reads changes; returns the transformer's value. */
   code: z.string(),
 })
@@ -258,6 +272,8 @@ export const transformerSchema = z.strictObject({
 export const variableSchema = z.strictObject({
   name: appNameSchema,
   description: z.string().max(2000).optional(),
+  /** Its folder in the editor's Code panel; at the top level when missing. */
+  folder: codeFolderNameSchema.optional(),
   /** Evaluated once when the app opens; strings are templates. `null` when missing. */
   initialValue: z.json().optional(),
 })
@@ -344,6 +360,15 @@ export const appDefinitionSchema = z.strictObject({
   queries: z.array(appQuerySchema).max(MAX_ENTITIES),
   transformers: z.array(transformerSchema).max(MAX_ENTITIES).optional(),
   variables: z.array(variableSchema).max(MAX_ENTITIES).optional(),
+  /**
+   * The Code panel's folders, in the order shown. A folder named by a query, transformer or variable but missing
+   * here is shown after these; one listed here with nothing in it stays (an empty folder). As many as the queries,
+   * transformers and variables can name: folder edits write every folder shown here.
+   */
+  codeFolders: z
+    .array(codeFolderNameSchema)
+    .max(3 * MAX_ENTITIES)
+    .optional(),
   /** Grid positions by component name. Modals have none: they open over the page. */
   layout: z.record(appNameSchema, positionSchema).optional(),
   /** Present on a module's definition (M14), never on an app's. */

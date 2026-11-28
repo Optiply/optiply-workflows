@@ -1,4 +1,4 @@
-import { validateApp } from '@ow/app-definition'
+import { codeFolderNames, validateApp } from '@ow/app-definition'
 import { describe, expect, it } from 'vitest'
 import { convertApp, type RetoolApp, readRetoolExport } from '../src'
 import { appExport, plugin } from './fixtures'
@@ -98,6 +98,49 @@ function sample(): RetoolApp {
     ]),
   ) as RetoolApp
 }
+
+describe('convertApp: Retool folders', () => {
+  it('keeps the folders of queries, State and Functions; components have none', () => {
+    const app = readRetoolExport(
+      appExport([
+        plugin('text1', {
+          subtype: 'TextWidget2',
+          template: { value: 'hi' },
+          position: at(0),
+          folder: 'cs_data',
+        }),
+        plugin('getSales', {
+          type: 'datasource',
+          subtype: 'JavascriptQuery',
+          template: { query: 'return 1' },
+          folder: 'sales_data',
+        }),
+        plugin('unfiled', {
+          type: 'datasource',
+          subtype: 'JavascriptQuery',
+          template: { query: 'return 2' },
+        }),
+        plugin('pick', { type: 'state', subtype: 'State', template: { value: '1' }, folder: 'temp_state' }),
+        plugin('sum', {
+          type: 'function',
+          subtype: 'Function',
+          template: { funcBody: 'return 1' },
+          folder: ' a/b ',
+        }),
+      ]),
+    ) as RetoolApp
+    const { definition } = convertApp(app, { resources: {} })
+    expect(definition.queries.map((q) => [q.name, q.folder])).toEqual([
+      ['getSales', 'sales_data'],
+      ['unfiled', undefined],
+    ])
+    expect(definition.variables?.[0]?.folder).toBe('temp_state')
+    expect(definition.transformers?.[0]?.folder).toBe('a-b')
+    expect(definition.components[0]).not.toHaveProperty('folder')
+    expect(codeFolderNames(definition)).toEqual(['sales_data', 'a-b', 'temp_state'])
+    expect(validateApp(definition).ok).toBe(true)
+  })
+})
 
 describe('convertApp: queries, state, functions and Retool names', () => {
   const { definition, report } = convertApp(sample(), { resources: { 'db-uuid': 'orders_db' } })

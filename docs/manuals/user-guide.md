@@ -918,6 +918,7 @@ Components and queries are connected with `{{ }}` expressions: a table shows `{{
 **Importing from Retool** works like it does for workflows (4.2): in Retool use **Export to JSON**, then click
 **Import** in **Apps**. Import the workflows an app runs first, so you can link them. Some Retool parts are
 approximated (for example a chart keeps its type and data but not its exact styling); the import report lists them.
+Queries, transformers and variables keep the folders they had in Retool (5.6).
 
 In the Apps list, clicking a published app opens it; an unpublished app opens in the editor if you can edit it. The
 pencil icon opens the editor, if you can edit the app.
@@ -1132,6 +1133,19 @@ The workflow runs in the app's environment and must be published.
   `query1.data`. It's recalculated whenever what it reads changes. Read it as `transformer1.value`.
 - A **variable** holds a value the app can change, for example the selected customer. Give it an **Initial value**,
   read it as `variable1.value`, and change it with `variable1.setValue(...)` or the **Set variable** action.
+
+**Folders.** In an app with many queries, group them in folders, for example one per page or per part of the app.
+A folder can hold queries, transformers and variables together; folders are listed first in the **Code** panel.
+
+- **New folder** (the folder button in the **Queries** header) adds an empty folder.
+- To put something in a folder, drag it onto the folder, or hover over it and click **Move to folder**: pick a folder,
+  **Out of the folder**, or **New folder…** (it goes straight into the new one). Drop it on a section to take it out.
+- A folder's **···** menu renames it, moves it up or down, or deletes it. Deleting a folder deletes nothing in it:
+  what was inside moves back to the top level.
+- Click a folder to fold it shut; your browser remembers which are folded.
+
+Folders only organize the editor: code still uses names alone (`query1.data`), and moving something between folders
+changes nothing about how it runs. Folder names can't contain `/` (folders don't nest).
 
 ### 5.7 Events and actions
 

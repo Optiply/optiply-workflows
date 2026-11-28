@@ -70,6 +70,8 @@ export type AppDiagnosticCode =
   | 'mixed_current_user'
   | 'unknown_page'
   | 'duplicate_page'
+  /** A Code panel folder listed twice in `codeFolders` (a warning). */
+  | 'duplicate_folder'
   | 'invalid_page'
   | 'other_page'
   | 'unknown_library'
@@ -288,6 +290,7 @@ export function validateApp(input: unknown, options: AppValidateOptions = {}): A
   const { entities } = graph
   const pages = entityPages(def)
   checkPages(def, report)
+  checkCodeFolders(def, report)
 
   // Components: type, props, parent, events.
   def.components.forEach((c, i) => {
@@ -519,6 +522,26 @@ export function validateApp(input: unknown, options: AppValidateOptions = {}): A
   }
 
   return { ok: !diagnostics.some((d) => d.severity === 'error'), definition: def, diagnostics }
+}
+
+/**
+ * Each Code panel folder is listed once. A warning: two people adding one folder at the same moment in the shared
+ * editor both insert it (the list merges item by item), the panel shows it once, and the next folder edit rewrites
+ * the list without the repeat; nothing about the app is wrong meanwhile.
+ */
+function checkCodeFolders(def: AppDefinition, report: Report) {
+  const seen = new Set<string>()
+  def.codeFolders?.forEach((folder, i) => {
+    if (seen.has(folder)) {
+      report({
+        severity: 'warning',
+        code: 'duplicate_folder',
+        message: `The folder "${folder}" is listed twice`,
+        path: ['codeFolders', i],
+      })
+    }
+    seen.add(folder)
+  })
 }
 
 /** Page names are unique; whatever names a page names one of them; components in containers name none. */

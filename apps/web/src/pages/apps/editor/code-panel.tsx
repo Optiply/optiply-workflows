@@ -3,9 +3,11 @@ import {
   addQuery,
   addTransformer,
   addVariable,
+  codeFolderNames,
   type JsonValue,
   type LibraryAppQuery,
   removeCode,
+  setCodeFolder,
   setEntityPage,
   setHandlers,
   updateQuery,
@@ -32,7 +34,7 @@ import { insertIntoEditor } from '@/components/code/sql-schema'
 import { GraphqlApiTargetFields } from '@/components/graphql-api-target'
 import { OpenApiQueryForm } from '@/components/openapi-query'
 import { SqlSchemaPanel } from '@/components/sql-schema-panel'
-import { Button, Checkbox, Input, Select, sectionLabelClass } from '@/components/ui'
+import { Button, Checkbox, Input, RowActions, Select, sectionLabelClass } from '@/components/ui'
 import { useGraphqlApiSchema, useGraphqlSchema } from '@/lib/graphql-schema'
 import { useOpenApiOperations } from '@/lib/openapi-operations'
 import { defaultQuery, isSqlType, queryKind } from '@/lib/resource-types'
@@ -40,6 +42,16 @@ import { useSqlSchema } from '@/lib/sql-schema'
 import { useTRPC } from '@/lib/trpc'
 import { cn } from '@/lib/utils'
 import { useAppHostContext, useAppHostState, useAppValue } from '../runtime/react'
+import {
+  addFolder,
+  dragStart,
+  FolderNameInput,
+  FolderRow,
+  MoveToFolderMenu,
+  NewFolderButton,
+  useDropTarget,
+  useFoldedFolders,
+} from './code-folders'
 import {
   AppCodeField,
   appCodePath,
@@ -55,7 +67,7 @@ import { AddLibraryQueryDialog, LibraryQueryBody, LibraryQueryHeader } from './l
 import { useAppEditor } from './store'
 import { AddWorkflowQueryDialog, WorkflowQueryBody, WorkflowQueryHeader } from './workflow-query'
 
-/** The Code panel (left): the queries, transformers and variables; one opens in the dock beside it. */
+/** The Code panel (left): folders, then the queries, transformers and variables; one opens in the dock beside it. */
 export function CodeList() {
   const definition = useAppEditor((s) => s.definition)
   const readOnly = useAppEditor((s) => s.readOnly)
@@ -71,11 +83,55 @@ export function CodeList() {
   const page = useAppEditor((s) => (s.definition.pages?.length ? s.url.page : null))
   const [picking, setPicking] = useState(false)
   const [pickingWorkflow, setPickingWorkflow] = useState(false)
+  // A folder being named: a new empty one (`item` null) or one an item moves into.
+  const [naming, setNaming] = useState<{ item: string | null } | null>(null)
+
+  const items: CodeEntry[] = [
+    ...definition.queries.map((q) => ({
+      name: q.name,
+      folder: q.folder,
+      page: q.page,
+      kind: q.kind,
+      query: true,
+    })),
+    ...(definition.transformers ?? []).map((t) => ({
+      name: t.name,
+      folder: t.folder,
+      page: t.page,
+      kind: 'transformer' as const,
+    })),
+    ...(definition.variables ?? []).map((v) => ({
+      name: v.name,
+      folder: v.folder,
+      kind: 'variable' as const,
+    })),
+  ]
+  const folders = codeFolderNames(definition)
+  const openFolder = items.find((i) => i.name === open)?.folder ?? null
+  const fold = useFoldedFolders(open, openFolder)
+  // Dropped on a section, an item leaves its folder.
+  const toTopLevel = readOnly ? null : (name: string) => update((def) => setCodeFolder(def, name, null))
+
+  const row = (entry: CodeEntry, inFolder: boolean) => (
+    <ListItem
+      key={entry.name}
+      name={entry.name}
+      open={open === entry.name}
+      onOpen={() => openItem(entry.name)}
+      page={entry.page}
+      query={entry.query}
+      kind={inFolder ? entry.kind : undefined}
+      folder={entry.folder ?? null}
+      folders={folders}
+      onNewFolder={() => setNaming({ item: entry.name })}
+    />
+  )
 
   return (
     <nav aria-label="Code" className="flex flex-col gap-3 text-sm">
       <ListSection
         title="Queries"
+        onDropItem={toTopLevel}
         actions={
           // A protected app on main (M22): nothing added.
           !readOnly && (
@@ -112,6 +168,7 @@ export function CodeList() {
               >
                 <Workflow className="size-3.5" />
               </Button>
+              <NewFolderButton onClick={() => setNaming({ item: null })} />
               {picking && <AddLibraryQueryDialog page={page} onAdd={add} onClose={() => setPicking(false)} />}
               {pickingWorkflow && (
                 <AddWorkflowQueryDialog page={page} onAdd={add} onClose={() => setPickingWorkflow(false)} />
@@ -120,19 +177,39 @@ export function CodeList() {
           )
         }
       >
-        {definition.queries.map((q) => (
-          <ListItem
-            key={q.name}
-            name={q.name}
-            open={open === q.name}
-            onOpen={() => openItem(q.name)}
-            page={q.page}
-            query
-          />
-        ))}
+        {folders.map((folder, i) => {
+          const inside = items.filter((e) => e.folder === folder)
+          return (
+            <FolderRow
+              key={folder}
+              name={folder}
+              index={i}
+              last={i === folders.length - 1}
+              count={inside.length}
+              folded={fold.folded(folder)}
+              onToggle={() => fold.toggle(folder)}
+              onRenamed={(to) => fold.rename(folder, to)}
+            >
+              {inside.map((e) => row(e, true))}
+            </FolderRow>
+          )
+        })}
+        {naming && (
+          <li>
+            <FolderNameInput
+              onDone={(name) => {
+                const item = naming.item
+                setNaming(null)
+                if (name !== null) update((def) => addFolder(def, name, item))
+              }}
+            />
+          </li>
+        )}
+        {items.filter((e) => e.query && e.folder === undefined).map((e) => row(e, false))}
       </ListSection>
       <ListSection
         title="Transformers"
+        onDropItem={toTopLevel}
         actions={
           !readOnly && (
             <Button
@@ -146,18 +223,11 @@ export function CodeList() {
           )
         }
       >
-        {definition.transformers?.map((t) => (
-          <ListItem
-            key={t.name}
-            name={t.name}
-            open={open === t.name}
-            onOpen={() => openItem(t.name)}
-            page={t.page}
-          />
-        ))}
+        {items.filter((e) => e.kind === 'transformer' && e.folder === undefined).map((e) => row(e, false))}
       </ListSection>
       <ListSection
         title="Variables"
+        onDropItem={toTopLevel}
         actions={
           !readOnly && (
             <Button size="icon" variant="ghost" title="Add a variable" onClick={() => add(addVariable)}>
@@ -166,17 +236,42 @@ export function CodeList() {
           )
         }
       >
-        {definition.variables?.map((v) => (
-          <ListItem key={v.name} name={v.name} open={open === v.name} onOpen={() => openItem(v.name)} />
-        ))}
+        {items.filter((e) => e.kind === 'variable' && e.folder === undefined).map((e) => row(e, false))}
       </ListSection>
-      {!definition.queries.length && !definition.transformers?.length && !definition.variables?.length && (
+      {!items.length && (
         <p className="px-1 text-xs text-muted">
           Add a query to read or change data, a transformer to reshape it, or a variable to hold state.
         </p>
       )}
     </nav>
   )
+}
+
+/** A row of the Code panel: a query (by kind), a transformer or a variable. */
+interface CodeEntry {
+  name: string
+  folder?: string
+  page?: string
+  kind: AppQuery['kind'] | 'transformer' | 'variable'
+  query?: boolean
+}
+
+const KIND_ICON: Record<CodeEntry['kind'], typeof Database> = {
+  resource: Database,
+  js: Code2,
+  library: Library,
+  workflow: Workflow,
+  transformer: Braces,
+  variable: VariableIcon,
+}
+
+const KIND_LABEL: Record<CodeEntry['kind'], string> = {
+  resource: 'Resource query',
+  js: 'JS query',
+  library: 'Library query',
+  workflow: 'Workflow query',
+  transformer: 'Transformer',
+  variable: 'Variable',
 }
 
 /** The open query, transformer or variable (the dock beside the left panel). */
@@ -198,14 +293,18 @@ export function OpenCode() {
 function ListSection({
   title,
   actions,
+  onDropItem,
   children,
 }: {
   title: string
   actions: ReactNode
+  /** An item dropped on the section (out of a folder); null when nothing can move. */
+  onDropItem: ((name: string) => void) | null
   children: ReactNode
 }) {
+  const drop = useDropTarget(onDropItem)
   return (
-    <section>
+    <section {...drop.props} className={cn('rounded', drop.over && 'bg-accent-soft/50 ring-1 ring-accent')}>
       <div className="flex items-center gap-1 px-1">
         <h3 className={cn('flex-1', sectionLabelClass)}>{title}</h3>
         {actions}
@@ -221,6 +320,10 @@ function ListItem({
   onOpen,
   page,
   query,
+  kind,
+  folder,
+  folders,
+  onNewFolder,
 }: {
   name: string
   open: boolean
@@ -228,23 +331,45 @@ function ListItem({
   /** The page it's on, if it's on one. */
   page?: string
   query?: boolean
+  /** Shown as an icon inside a folder, where kinds mix. */
+  kind?: CodeEntry['kind']
+  /** The folder it's in (null at the top level), and the app's folders, for "Move to folder". */
+  folder: string | null
+  folders: string[]
+  onNewFolder: () => void
 }) {
+  const readOnly = useAppEditor((s) => s.readOnly)
   const fetching = useAppValue<boolean>(`${name}.isFetching`)
   const failed = useAppValue<unknown>(`${name}.error`) != null
   const problems = useAppEditor((s) => s.diagnostics.some((d) => d.entity === name && d.severity === 'error'))
+  const Icon = kind ? KIND_ICON[kind] : null
   return (
-    <li>
+    <li
+      data-testid={`code-item-${name}`}
+      className={cn(
+        'group flex items-center rounded',
+        open ? 'bg-accent-soft text-ink' : 'text-muted hover:bg-canvas hover:text-ink',
+      )}
+    >
       <button
         type="button"
         onClick={onOpen}
-        className={cn(
-          'flex w-full items-center gap-2 rounded px-2 py-1 text-left font-mono text-xs',
-          open ? 'bg-accent-soft text-ink' : 'text-muted hover:bg-canvas hover:text-ink',
-        )}
+        draggable={!readOnly}
+        onDragStart={(e) => dragStart(e, 'item', name)}
+        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left font-mono text-xs"
       >
+        {Icon && kind && (
+          <span className="shrink-0" title={KIND_LABEL[kind]}>
+            <Icon className="size-3 text-muted" aria-hidden="true" />
+          </span>
+        )}
         <span className="min-w-0 flex-1 truncate">{name}</span>
         {page && (
-          <span className="text-[10px] text-muted" title={`On page ${page}`}>
+          // The name wins the room: a long page name gives way first.
+          <span
+            className="min-w-0 max-w-[45%] shrink truncate text-[10px] text-muted"
+            title={`On page ${page}`}
+          >
             {page}
           </span>
         )}
@@ -253,6 +378,11 @@ function ListItem({
           <span className="size-1.5 rounded-full bg-danger" title="Has problems" />
         )}
       </button>
+      {!readOnly && (
+        <RowActions className="pr-0.5">
+          <MoveToFolderMenu name={name} folder={folder} folders={folders} onNewFolder={onNewFolder} />
+        </RowActions>
+      )}
     </li>
   )
 }

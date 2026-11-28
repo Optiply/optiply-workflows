@@ -21,6 +21,7 @@ import {
 } from '@ow/definition'
 import type { RetoolBlock, RetoolFunction, RetoolWorkflow } from '../model'
 import { type ImportReport, ReportBuilder, type ReportEntry } from '../report'
+import { cutText } from '../text'
 import { convertQuery, isResourceEditor, type QueryContext, type ResourceMapping } from './queries'
 
 export interface ConvertWorkflowOptions {
@@ -412,7 +413,7 @@ function conditionPort(source: RetoolBlock, portId: string): string {
 /** Settings every executable block shares: description, retries, timeout. */
 function withCommon(block: Block, b: RetoolBlock, notes: string[]): Block {
   const out = { ...block } as Block & { description?: string; settings?: BlockSettings }
-  if (b.comment?.trim()) out.description = b.comment.trim().slice(0, 2000)
+  if (b.comment?.trim()) out.description = cutText(b.comment.trim(), 2000)
   if (block.type === 'startTrigger' || block.type === 'loop') return out
   const settings: BlockSettings = {}
   const retry = retrySettings(b)
@@ -422,7 +423,7 @@ function withCommon(block: Block, b: RetoolBlock, notes: string[]): Block {
   if (timeout && timeout !== defaultTimeout) settings.timeoutMs = timeout
   if (Object.keys(settings).length) out.settings = settings
   if (b.failureCondition?.trim())
-    notes.push(`Its failure condition (${b.failureCondition.trim().slice(0, 40)}) wasn't imported`)
+    notes.push(`Its failure condition (${cutText(b.failureCondition.trim(), 40)}) wasn't imported`)
   return out
 }
 
