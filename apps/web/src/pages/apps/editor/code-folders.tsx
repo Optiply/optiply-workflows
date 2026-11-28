@@ -42,12 +42,30 @@ export function useDropTarget(
   onFolder: ((name: string) => void) | null = null,
 ) {
   const [over, setOver] = useState(false)
+  // A drop on a target nested inside this one (a folder in its section) stops there, and no dragleave follows a
+  // drop: any drop or drag's end on the page clears the highlight.
+  useEffect(() => {
+    if (!over) return
+    const clear = () => setOver(false)
+    document.addEventListener('drop', clear, true)
+    document.addEventListener('dragend', clear, true)
+    return () => {
+      document.removeEventListener('drop', clear, true)
+      document.removeEventListener('dragend', clear, true)
+    }
+  }, [over])
   const accepts = (e: DragEvent) =>
     (onItem && e.dataTransfer.types.includes(ITEM_TYPE)) ||
     (onFolder && e.dataTransfer.types.includes(FOLDER_TYPE))
   return {
     over,
     props: {
+      'data-drop-target': '',
+      // Entering a drop target nested in this one (a folder in its section): only the inner one lights up.
+      onDragEnter: (e: DragEvent) => {
+        const inner = (e.target as Element).closest?.('[data-drop-target]')
+        if (inner && inner !== e.currentTarget) setOver(false)
+      },
       onDragOver: (e: DragEvent) => {
         if (!accepts(e)) return
         e.preventDefault()

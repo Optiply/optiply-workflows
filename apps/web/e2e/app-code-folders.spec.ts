@@ -55,11 +55,34 @@ test('organize queries, transformers and variables in folders', async ({ page })
   await page.getByTestId('code-item-loadUsage').getByTitle('Move to folder').click()
   await page.getByRole('menuitemradio', { name: 'Usage' }).click()
   await expect(usage.getByTestId('code-item-loadUsage')).toBeVisible()
-  await page
-    .getByTestId('code-item-usageTotals')
-    .getByRole('button', { name: /usageTotals/ })
-    .dragTo(usage.getByRole('button', { name: /^Usage folder/ }))
+  // Dragged up over a top-level query (the Queries section lights up) and dropped on the folder: only the folder
+  // was lit at the drop, and nothing stays lit after it.
+  const queries = page.locator('section', { has: page.getByRole('heading', { name: 'Queries' }) })
+  const center = async (l: ReturnType<Page['locator']>) => {
+    const b = (await l.boundingBox())!
+    return { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+  }
+  const from = await center(
+    page.getByTestId('code-item-usageTotals').getByRole('button', { name: /usageTotals/ }),
+  )
+  const via = await center(
+    page.getByTestId('code-item-saveSettings').getByRole('button', { name: /saveSettings/ }),
+  )
+  const to = await center(usage.getByRole('button', { name: /^Usage folder/ }))
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down()
+  await page.mouse.move(via.x, via.y, { steps: 8 })
+  // Chromium sends dragover on the next move after entering.
+  await page.mouse.move(via.x + 2, via.y)
+  await expect(queries).toHaveClass(/ring-accent/)
+  await page.mouse.move(to.x, to.y, { steps: 8 })
+  await page.mouse.move(to.x + 2, to.y)
+  await expect(usage).toHaveClass(/ring-accent/)
+  await expect(queries).not.toHaveClass(/ring-accent/)
+  await page.mouse.up()
   await expect(usage.getByTestId('code-item-usageTotals')).toBeVisible()
+  await expect(queries).not.toHaveClass(/ring-accent/)
+  await expect(usage).not.toHaveClass(/ring-accent/)
   await expect(usage.getByRole('button', { name: 'Usage folder, 2 items' })).toBeVisible()
 
   // "New folder…" from an item's menu makes the folder with the item in it.
