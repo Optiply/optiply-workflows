@@ -102,11 +102,16 @@ describe('Code panel folders', () => {
     expect(moveCodeFolder(def, 'missing', 0)).toBe(def)
   })
 
-  it('reports a folder listed twice', () => {
-    const result = validateApp({ ...filed(), codeFolders: ['usage', 'usage'] })
+  it('warns about a folder listed twice (concurrent adds), without blocking, and the next edit drops it', () => {
+    const twice = { ...filed(), codeFolders: ['usage', 'settings', 'usage'] }
+    const result = validateApp(twice)
     expect(result.diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'duplicate_folder', path: ['codeFolders', 1] }),
+      expect.objectContaining({ severity: 'warning', code: 'duplicate_folder', path: ['codeFolders', 2] }),
     )
+    expect(result.ok).toBe(true)
+    expect(codeFolderNames(twice)).toEqual(['usage', 'settings'])
+    expect(addCodeFolder(twice, 'new').codeFolders).toEqual(['usage', 'settings', 'new'])
+    expect(setCodeFolder(twice, 'c', 'usage').codeFolders).toEqual(['usage', 'settings'])
     // A folder only an item names is fine (pasted, or written in Git).
     expect(validateApp({ ...filed(), codeFolders: undefined }).ok).toBe(true)
   })

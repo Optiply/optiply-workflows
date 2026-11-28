@@ -1661,8 +1661,10 @@ folder holds queries, transformers and variables) over folders per section.
   `moveCodeFolder`, `setCodeFolder`.
 - **Only the editor reads it:** no runtime, graph or namespace effect. Git files stay flat (`queries/<name>.sql`), the
   folder sits in the JSON, so a move doesn't rename files; it counts in the app's hash (it's in the definition).
-- **Collab:** `codeFolders` is an array without identity, so it merges as a whole value; a concurrent add can drop an
-  empty folder, never one with something in it.
+- **Collab:** `codeFolders` is an array without identity. A Git merge takes it as one value (a conflict when both
+  sides change it); the shared editor merges it item by item (a `Y.Array`), so two people adding one folder at the
+  same moment list it twice. `codeFolderNames` reads it without repeats, every folder edit rewrites it without them,
+  and `duplicate_folder` is only a warning, so a repeat never blocks publishing.
 - **Editor** (`apps/web/src/pages/apps/editor/code-folders.tsx`): folders first under Queries; Move to folder menu and
   HTML5 drag and drop (items onto folders or sections; folders onto folders to reorder); folded state per app in
   localStorage, unfolded when an item inside is opened.
