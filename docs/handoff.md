@@ -2009,6 +2009,23 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 64 steps (2026-11-28): folders in the app editor's Code panel (branch `feat/code-folders`)
+
+The user: "in apps we should be able to organize the queries and code by folders". They chose **mixed folders**
+(like Retool's): one folder holds queries, transformers and variables together; folders first, then the unfiled items
+in the usual three sections.
+
+- **Step 1a (done, not committed):** `@ow/app-definition`: `folder` (optional) on queries, transformers and variables
+  (`codeFolderNameSchema`: 1–80 characters, no `/`, no spaces at either end); `codeFolders` on the app (order, and
+  empty folders); `codeFolderNames` (listed ones, then any only an item names), `codeFolderNameReason`,
+  `addCodeFolder`, `renameCodeFolder`, `removeCodeFolder` (items go to the top level), `moveCodeFolder`,
+  `setCodeFolder`; validator `duplicate_folder`. Git files stay flat (`queries/<name>.sql`); the folder is in the
+  JSON and counts in the app's hash. Collab: `codeFolders` merges as a whole value (an item's own `folder` keeps its
+  folder shown). Tests: `test/code-folders.test.ts` (9); app-definition 164, git-format, retool-import, collab,
+  app-runtime green; typecheck clean (turbo's typecheck can't find pnpm here: run `tsc --noEmit` per package).
+- **Next:** 1b the editor (folders at the top of the Code panel, fold open/shut, New folder, Move to folder + drag
+  and drop, rename/delete); 1c Retool import (`folder` of each plugin) and docs.
+
 ## 14. Session 63 steps (2026-11-27): workflows on the SDK and other per-person resources can be published (branch `feat/run-as-publisher`)
 
 The user: "with sdk and other block that work as sdk we should be able to publish the workflows". Publishing

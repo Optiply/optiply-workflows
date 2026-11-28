@@ -10,6 +10,7 @@ import {
   type AppQuery,
   type AppTheme,
   appNameSchema,
+  codeFolderNameSchema,
   type EventHandler,
   GRID_COLUMNS,
   type ModuleSpec,
@@ -645,6 +646,100 @@ export function removeCode(def: AppDefinition, name: string): AppDefinition {
     ...(def.transformers && { transformers: def.transformers.filter((t) => t.name !== name) }),
     ...(def.variables && { variables: def.variables.filter((v) => v.name !== name) }),
   }
+}
+
+/** The kinds of code a Code panel folder holds. */
+type CodeItem = { name: string; folder?: string }
+
+const withFolder = <T extends CodeItem>(item: T, folder: string | null): T => {
+  const { folder: _old, ...rest } = item
+  return (folder === null ? rest : { ...rest, folder }) as T
+}
+
+/** Applies `edit` to every query, transformer and variable. */
+function mapCode(def: AppDefinition, edit: <T extends CodeItem>(item: T) => T): AppDefinition {
+  return {
+    ...def,
+    queries: def.queries.map(edit),
+    ...(def.transformers && { transformers: def.transformers.map(edit) }),
+    ...(def.variables && { variables: def.variables.map(edit) }),
+  }
+}
+
+/**
+ * The Code panel's folders in the order shown: `codeFolders`, then any folder only a query, transformer or variable
+ * names (pasted, or written in Git), in the order they come.
+ */
+export function codeFolderNames(def: AppDefinition): string[] {
+  const names = [...new Set(def.codeFolders ?? [])]
+  const seen = new Set(names)
+  for (const item of [...def.queries, ...(def.transformers ?? []), ...(def.variables ?? [])]) {
+    if (item.folder !== undefined && !seen.has(item.folder)) {
+      seen.add(item.folder)
+      names.push(item.folder)
+    }
+  }
+  return names
+}
+
+/** Why `name` can't name a new Code panel folder (besides `except`, the folder being renamed), or null if it can. */
+export function codeFolderNameReason(def: AppDefinition, name: string, except?: string): string | null {
+  if (!name.trim()) return 'Give the folder a name'
+  if (!codeFolderNameSchema.safeParse(name).success) {
+    return name.includes('/')
+      ? 'A folder name has no / (folders don’t nest)'
+      : name.length > 80
+        ? 'At most 80 characters'
+        : 'No spaces at either end'
+  }
+  if (name !== except && codeFolderNames(def).includes(name)) return `There's already a folder "${name}"`
+  return null
+}
+
+/** Adds an empty folder at the end of the Code panel's folders (nothing when it's there already). */
+export function addCodeFolder(def: AppDefinition, name: string): AppDefinition {
+  const listed = codeFolderNames(def)
+  if (listed.includes(name)) return { ...def, codeFolders: listed }
+  return { ...def, codeFolders: [...listed, name] }
+}
+
+/** Renames a folder, keeping its place; whatever was in it stays in it. */
+export function renameCodeFolder(def: AppDefinition, from: string, to: string): AppDefinition {
+  if (from === to) return def
+  const moved = mapCode(def, (item) => (item.folder === from ? { ...item, folder: to } : item))
+  return { ...moved, codeFolders: [...new Set(codeFolderNames(def).map((f) => (f === from ? to : f)))] }
+}
+
+/** Removes a folder; whatever was in it moves to the top level (nothing is deleted). */
+export function removeCodeFolder(def: AppDefinition, name: string): AppDefinition {
+  const moved = mapCode(def, (item) => (item.folder === name ? withFolder(item, null) : item))
+  const codeFolders = codeFolderNames(def).filter((f) => f !== name)
+  if (codeFolders.length) return { ...moved, codeFolders }
+  const { codeFolders: _none, ...rest } = moved
+  return rest
+}
+
+/** Moves a folder to `index` among the folders (clamped). */
+export function moveCodeFolder(def: AppDefinition, name: string, index: number): AppDefinition {
+  const names = codeFolderNames(def)
+  const from = names.indexOf(name)
+  if (from === -1) return def
+  names.splice(from, 1)
+  names.splice(Math.max(0, Math.min(index, names.length)), 0, name)
+  return { ...def, codeFolders: names }
+}
+
+/**
+ * Puts a query, transformer or variable in a folder (adding the folder when it's new), or at the top level
+ * (`null`). The folder it leaves stays, empty or not.
+ */
+export function setCodeFolder(def: AppDefinition, name: string, folder: string | null): AppDefinition {
+  const moved = mapCode(def, (item) =>
+    item.name === name && (item.folder ?? null) !== folder ? withFolder(item, folder) : item,
+  )
+  if (folder === null) return moved
+  const listed = codeFolderNames(def)
+  return { ...moved, codeFolders: listed.includes(folder) ? listed : [...listed, folder] }
 }
 
 /** `page1`, `page2`, …: the first name no page has. */
