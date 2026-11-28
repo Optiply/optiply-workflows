@@ -70,6 +70,30 @@ test('organize queries, transformers and variables in folders', async ({ page })
   await page.getByLabel('Folder name').press('Enter')
   await expect(page.getByTestId('code-folder-State').getByTestId('code-item-selected')).toBeVisible()
 
+  // A drop anywhere in a folder puts the item in it: on its empty hint, or on an item inside.
+  await page
+    .getByTestId('code-item-saveSettings')
+    .getByRole('button', { name: /saveSettings/ })
+    .dragTo(page.getByTestId('code-folder-State').getByTestId('code-item-selected'))
+  await expect(page.getByTestId('code-folder-State').getByTestId('code-item-saveSettings')).toBeVisible()
+  await page.getByTitle('New folder').click()
+  await page.getByLabel('Folder name').fill('Later')
+  await page.getByLabel('Folder name').press('Enter')
+  await page
+    .getByTestId('code-item-saveSettings')
+    .getByRole('button', { name: /saveSettings/ })
+    .dragTo(page.getByTestId('code-folder-Later').getByText(/^Empty/))
+  await expect(page.getByTestId('code-folder-Later').getByTestId('code-item-saveSettings')).toBeVisible()
+  // Dropped on its section, it leaves its folder.
+  await page
+    .getByTestId('code-item-saveSettings')
+    .getByRole('button', { name: /saveSettings/ })
+    .dragTo(page.getByRole('heading', { name: 'Variables' }))
+  await expect(page.getByTestId('code-folder-Later')).toContainText('Empty')
+  await page.getByTestId('code-folder-Later').hover()
+  await page.getByTestId('folder-menu-Later').click()
+  await page.getByRole('menuitem', { name: 'Delete folder' }).click()
+
   // Rename keeps the contents.
   await usage.hover()
   await page.getByTestId('folder-menu-Usage').click()

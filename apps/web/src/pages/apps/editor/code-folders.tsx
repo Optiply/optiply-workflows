@@ -143,7 +143,13 @@ export function FolderRow({
   )
   const Icon = folded ? Folder : FolderOpen
   return (
-    <li data-testid={`code-folder-${name}`}>
+    // The whole folder takes drops, header and contents: a drop on an item inside (or on the empty hint) puts the
+    // dragged item in this folder, never through to the section around it (which takes items out of folders).
+    <li
+      data-testid={`code-folder-${name}`}
+      {...drop.props}
+      className={cn('rounded', drop.over && 'bg-accent-soft/50 ring-1 ring-accent')}
+    >
       {renaming ? (
         <FolderNameInput
           initial={name}
@@ -156,13 +162,7 @@ export function FolderRow({
           }}
         />
       ) : (
-        <div
-          {...drop.props}
-          className={cn(
-            'group flex items-center rounded',
-            drop.over ? 'bg-accent-soft ring-1 ring-accent' : 'hover:bg-canvas',
-          )}
-        >
+        <div className={cn('group flex items-center rounded', !drop.over && 'hover:bg-canvas')}>
           <button
             type="button"
             draggable={!readOnly}
