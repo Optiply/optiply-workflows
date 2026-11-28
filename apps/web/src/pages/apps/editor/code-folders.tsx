@@ -90,11 +90,17 @@ export function useDropTarget(
   }
 }
 
+/** The item last open in each app's Code panel (by storage key), kept across the panel's remounts. */
+const lastOpened = new Map<string, string | null>()
+
 /**
  * Which folders are folded shut, remembered per app in this browser. Opening an item (from the palette, a problem,
  * the graph) unfolds its folder.
  */
-export function useFoldedFolders(openFolder: string | null): {
+export function useFoldedFolders(
+  openItem: string | null,
+  openFolder: string | null,
+): {
   folded: (folder: string) => boolean
   toggle: (folder: string) => void
   rename: (from: string, to: string) => void
@@ -120,8 +126,12 @@ export function useFoldedFolders(openFolder: string | null): {
   }
   // biome-ignore lint/correctness/useExhaustiveDependencies: unfold only when another item opens
   useEffect(() => {
+    // Undo and redo remount the panel: the item open before is remembered outside it, so only a newly opened
+    // item unfolds its folder (not one a person folded with it open).
+    if (lastOpened.get(key) === openItem) return
+    lastOpened.set(key, openItem)
     if (openFolder !== null && names.includes(openFolder)) save(names.filter((n) => n !== openFolder))
-  }, [openFolder])
+  }, [openItem])
   return {
     folded: (folder) => names.includes(folder),
     toggle: (folder) => save(names.includes(folder) ? names.filter((n) => n !== folder) : [...names, folder]),

@@ -117,6 +117,21 @@ test('organize queries, transformers and variables in folders', async ({ page })
   await page.getByTestId('folder-menu-Later').click()
   await page.getByRole('menuitem', { name: 'Delete folder' }).click()
 
+  // Undo (which rebuilds the panel) leaves a folder folded, though the item open is inside it.
+  await usage.getByRole('button', { name: /loadUsage/ }).click()
+  await expect(page.getByTestId('query-loadUsage')).toBeVisible()
+  const usageHeader = usage.getByRole('button', { name: /^Usage folder/ })
+  await usageHeader.click()
+  await expect(usageHeader).toHaveAttribute('aria-expanded', 'false')
+  await page.getByTitle('New folder').click()
+  await page.getByLabel('Folder name').fill('Undone')
+  await page.getByLabel('Folder name').press('Enter')
+  await expect(page.getByTestId('code-folder-Undone')).toBeVisible()
+  await page.getByRole('button', { name: 'Undo', exact: true }).click()
+  await expect(page.getByTestId('code-folder-Undone')).toBeHidden()
+  await expect(usageHeader).toHaveAttribute('aria-expanded', 'false')
+  await usageHeader.click()
+
   // Rename keeps the contents.
   await usage.hover()
   await page.getByTestId('folder-menu-Usage').click()

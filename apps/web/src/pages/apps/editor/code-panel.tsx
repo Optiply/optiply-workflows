@@ -108,7 +108,7 @@ export function CodeList() {
   ]
   const folders = codeFolderNames(definition)
   const openFolder = items.find((i) => i.name === open)?.folder ?? null
-  const fold = useFoldedFolders(openFolder)
+  const fold = useFoldedFolders(open, openFolder)
   // Dropped on a section, an item leaves its folder.
   const toTopLevel = readOnly ? null : (name: string) => update((def) => setCodeFolder(def, name, null))
 
