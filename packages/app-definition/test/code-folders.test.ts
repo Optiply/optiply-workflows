@@ -5,6 +5,7 @@ import {
   codeFolderNameReason,
   codeFolderNames,
   moveCodeFolder,
+  removeCode,
   removeCodeFolder,
   renameCodeFolder,
   setCodeFolder,
@@ -76,6 +77,24 @@ describe('Code panel folders', () => {
     expect(def.transformers?.[0]).toEqual({ name: 't', code: 'return 1' })
     // The folder it left stays, though empty now.
     expect(codeFolderNames(def)).toContain('settings')
+  })
+
+  it('keeps a folder only an item named (pasted, imported) when the item leaves it or is deleted', () => {
+    const imported = app({
+      queries: [sqlQuery('a', 'select 1', 'auto', { folder: 'cs_data' }), sqlQuery('b', 'select 2')],
+      transformers: [{ name: 't', code: 'return 1', folder: 'temp' }],
+    })
+    const out = setCodeFolder(imported, 'a', null)
+    expect(out.queries[0]?.folder).toBeUndefined()
+    expect(codeFolderNames(out)).toEqual(['cs_data', 'temp'])
+    const deleted = removeCode(imported, 't')
+    expect(deleted.transformers).toEqual([])
+    expect(codeFolderNames(deleted)).toEqual(['cs_data', 'temp'])
+    // Nothing changes when nothing moves: no list written.
+    expect(setCodeFolder(imported, 'b', null)).toBe(imported)
+    expect(setCodeFolder(imported, 'a', 'cs_data')).toBe(imported)
+    expect(setCodeFolder(imported, 'missing', 'x')).toBe(imported)
+    expect(removeCode(imported, 'b').codeFolders).toBeUndefined()
   })
 
   it('renames a folder in place, with what is in it', () => {

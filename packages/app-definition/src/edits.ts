@@ -638,10 +638,15 @@ export function updateVariable(
   return { ...def, variables: (def.variables ?? []).map((v) => (v.name === name ? edit(v) : v)) }
 }
 
-/** Removes a query, transformer or variable. */
+/** Removes a query, transformer or variable. Its folder stays, though it may be empty now. */
 export function removeCode(def: AppDefinition, name: string): AppDefinition {
+  const item = [...def.queries, ...(def.transformers ?? []), ...(def.variables ?? [])].find(
+    (i) => i.name === name,
+  )
   return {
     ...def,
+    // A folder only this item named would go with it: list it first.
+    ...(item?.folder !== undefined && { codeFolders: codeFolderNames(def) }),
     queries: def.queries.filter((q) => q.name !== name),
     ...(def.transformers && { transformers: def.transformers.filter((t) => t.name !== name) }),
     ...(def.variables && { variables: def.variables.filter((v) => v.name !== name) }),
@@ -734,11 +739,14 @@ export function moveCodeFolder(def: AppDefinition, name: string, index: number):
  * (`null`). The folder it leaves stays, empty or not.
  */
 export function setCodeFolder(def: AppDefinition, name: string, folder: string | null): AppDefinition {
-  const moved = mapCode(def, (item) =>
-    item.name === name && (item.folder ?? null) !== folder ? withFolder(item, folder) : item,
+  const item = [...def.queries, ...(def.transformers ?? []), ...(def.variables ?? [])].find(
+    (i) => i.name === name,
   )
-  if (folder === null) return moved
+  if (!item || (item.folder ?? null) === folder) return def
+  const moved = mapCode(def, (i) => (i.name === name ? withFolder(i, folder) : i))
+  // Listed before the move: a folder only this item named (a paste, an import) stays when it leaves.
   const listed = codeFolderNames(def)
+  if (folder === null) return listed.length ? { ...moved, codeFolders: listed } : moved
   return { ...moved, codeFolders: listed.includes(folder) ? listed : [...listed, folder] }
 }
 
