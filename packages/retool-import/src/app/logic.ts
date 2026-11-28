@@ -1,4 +1,10 @@
-import type { AppQuery, JsonValue, Transformer, Variable } from '@ow/app-definition'
+import {
+  type AppQuery,
+  codeFolderNameSchema,
+  type JsonValue,
+  type Transformer,
+  type Variable,
+} from '@ow/app-definition'
 import { parseTemplate } from '@ow/expressions'
 import type { RetoolApp, RetoolPlugin } from '../model'
 import type { ReportBuilder } from '../report'
@@ -36,11 +42,17 @@ export function convertLogic(
       queries.push(query)
       report.add({ retool: p.id, kind: p.subtype, became: `${query.kind} query`, status, notes })
     } else if (p.type === 'state') {
-      variables.push({ name: p.id, ...initialValue(p.template.value), ...description(p) })
+      variables.push({ name: p.id, ...initialValue(p.template.value), ...description(p), ...folder(p) })
       report.add({ retool: p.id, kind: p.subtype, became: 'variable', status: 'converted' })
     } else if (p.type === 'function') {
       const code = typeof p.template.funcBody === 'string' ? inlineBraces(p.template.funcBody) : 'return null'
-      transformers.push({ name: p.id, code, ...description(p), ...(p.screen && { page: p.screen }) })
+      transformers.push({
+        name: p.id,
+        code,
+        ...description(p),
+        ...(p.screen && { page: p.screen }),
+        ...folder(p),
+      })
       report.add({ retool: p.id, kind: p.subtype, became: 'transformer', status: 'converted' })
     } else if (p.type === 'setting') {
       report.add({
@@ -60,6 +72,15 @@ export function convertLogic(
 
 function description(p: RetoolPlugin): { description?: string } {
   return p.comment?.trim() ? { description: p.comment.trim().slice(0, 2000) } : {}
+}
+
+/**
+ * Retool's folder of its code list, as ours (one level, like Retool's): a `/` becomes `-`, spaces at either end go,
+ * and it's cut to 80 characters.
+ */
+function folder(p: RetoolPlugin): { folder?: string } {
+  const name = (p.folder ?? '').replaceAll('/', '-').slice(0, 80).trim()
+  return name && codeFolderNameSchema.safeParse(name).success ? { folder: name } : {}
 }
 
 /** Retool's State value is text: JSON when it reads as JSON (`[]`, `{"a":1}`, `3`), else a template. */
@@ -86,6 +107,7 @@ function convertAppQuery(
     name: p.id,
     ...description(p),
     ...(p.screen && { page: p.screen }),
+    ...folder(p),
   }
   if (t.requireConfirmation === true) {
     common.confirm =

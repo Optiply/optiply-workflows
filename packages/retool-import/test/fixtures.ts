@@ -79,6 +79,7 @@ export function plugin(
     position?: Plain
     resourceName?: string
     screen?: string
+    folder?: string
   },
 ) {
   return new PluginTemplate({
@@ -90,6 +91,7 @@ export function plugin(
     position2: fields.position ? new Position2(fields.position) : null,
     resourceName: fields.resourceName ?? null,
     screen: fields.screen ?? null,
+    folder: fields.folder ?? '',
   } as never)
 }
 

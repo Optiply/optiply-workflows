@@ -2024,7 +2024,7 @@ in the usual three sections.
   folder shown). Tests: `test/code-folders.test.ts` (9); app-definition 164, git-format, retool-import, collab,
   app-runtime green; typecheck clean (turbo's typecheck can't find pnpm here: run `tsc --noEmit` per package).
   Committed `21c0495`.
-- **Step 1b (done, not committed):** the editor. `apps/web/src/pages/apps/editor/code-folders.tsx` (new):
+- **Step 1b** (`13c8a29`): the editor. `apps/web/src/pages/apps/editor/code-folders.tsx` (new):
   `FolderRow` (fold, ··· Rename / Move up / Move down / Delete folder; a drop target for items, and for folders to
   reorder), `FolderNameInput` (the name's reason shown; Enter or leaving keeps it, Escape gives up),
   `MoveToFolderMenu` (each folder, Out of the folder, New folder…), `useDropTarget`, `useFoldedFolders` (per app in
@@ -2033,7 +2033,14 @@ in the usual three sections.
   a long page label gives way to the name. Read-only apps show folders without the actions. New e2e
   `app-code-folders.spec.ts`; e2e on a fresh build: it + app-clipboard, app-editor(-pages), app-navigate,
   app-palette, app-readonly-main, collab, connectors, library, m13, m8 (29 passed); web 167.
-- **Next:** 1c Retool import (`folder` of each plugin) and docs.
+- **Step 1c (done, not committed):** Retool import: `app/logic.ts` `folder(p)` on datasources, State and Functions
+  (`/` → `-`, trimmed, ≤ 80; components get none); test in `convert-app-logic.test.ts` (fixtures' `plugin` takes
+  `folder`); the real "Inventory Transformation Calculator" export gives 6 folders (cs_data 15, temp_state 14,
+  service_levels 7, sales_data 6, export_email 3, temp 2; 4 unfiled); local-exports test green. Docs: user guide §5.6
+  "Folders" and a line in §5.1's Retool import, `architecture.md` §2.48, PDFs rebuilt (manual screenshots not
+  retaken: the app-editor shot shows the canvas, not the Code panel).
+- **Next:** the PR (both review agents first). After the merge: specialist folder `10-platform-user-guide.md`
+  from `origin/main`.
 
 ## 14. Session 63 steps (2026-11-27): workflows on the SDK and other per-person resources can be published (branch `feat/run-as-publisher`)
 
@@ -2996,6 +3003,10 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 64 (2026-11-28):** branch `feat/code-folders` (§14 "Session 64"): folders in the app editor's Code panel
+(mixed, like Retool's), carried over from Retool imports. Steps 1a–1c committed; open: the review agents, the PR.
+No migration. PR #24 (run as publisher) is merged and live.
 
 **Session 63 (2026-11-27):** branch `feat/run-as-publisher` (§14 "Session 63"): live runs of workflows on
 per-person resources (the SDK, the data platform) run as whoever published them. Steps 1a–1c and the 8 review fixes
