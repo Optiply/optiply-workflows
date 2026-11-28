@@ -2023,8 +2023,17 @@ in the usual three sections.
   JSON and counts in the app's hash. Collab: `codeFolders` merges as a whole value (an item's own `folder` keeps its
   folder shown). Tests: `test/code-folders.test.ts` (9); app-definition 164, git-format, retool-import, collab,
   app-runtime green; typecheck clean (turbo's typecheck can't find pnpm here: run `tsc --noEmit` per package).
-- **Next:** 1b the editor (folders at the top of the Code panel, fold open/shut, New folder, Move to folder + drag
-  and drop, rename/delete); 1c Retool import (`folder` of each plugin) and docs.
+  Committed `21c0495`.
+- **Step 1b (done, not committed):** the editor. `apps/web/src/pages/apps/editor/code-folders.tsx` (new):
+  `FolderRow` (fold, ··· Rename / Move up / Move down / Delete folder; a drop target for items, and for folders to
+  reorder), `FolderNameInput` (the name's reason shown; Enter or leaving keeps it, Escape gives up),
+  `MoveToFolderMenu` (each folder, Out of the folder, New folder…), `useDropTarget`, `useFoldedFolders` (per app in
+  localStorage; opening an item unfolds its folder). `code-panel.tsx` `CodeList`: folders first under Queries
+  (New folder button in its header), kind icons inside folders, each section a drop target back to the top level;
+  a long page label gives way to the name. Read-only apps show folders without the actions. New e2e
+  `app-code-folders.spec.ts`; e2e on a fresh build: it + app-clipboard, app-editor(-pages), app-navigate,
+  app-palette, app-readonly-main, collab, connectors, library, m13, m8 (29 passed); web 167.
+- **Next:** 1c Retool import (`folder` of each plugin) and docs.
 
 ## 14. Session 63 steps (2026-11-27): workflows on the SDK and other per-person resources can be published (branch `feat/run-as-publisher`)
 
