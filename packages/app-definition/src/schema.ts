@@ -362,9 +362,13 @@ export const appDefinitionSchema = z.strictObject({
   variables: z.array(variableSchema).max(MAX_ENTITIES).optional(),
   /**
    * The Code panel's folders, in the order shown. A folder named by a query, transformer or variable but missing
-   * here is shown after these; one listed here with nothing in it stays (an empty folder).
+   * here is shown after these; one listed here with nothing in it stays (an empty folder). As many as the queries,
+   * transformers and variables can name: folder edits write every folder shown here.
    */
-  codeFolders: z.array(codeFolderNameSchema).max(200).optional(),
+  codeFolders: z
+    .array(codeFolderNameSchema)
+    .max(3 * MAX_ENTITIES)
+    .optional(),
   /** Grid positions by component name. Modals have none: they open over the page. */
   layout: z.record(appNameSchema, positionSchema).optional(),
   /** Present on a module's definition (M14), never on an app's. */

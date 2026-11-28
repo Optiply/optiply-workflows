@@ -114,6 +114,17 @@ describe('Code panel folders', () => {
     expect(def.transformers?.[0]?.folder).toBeUndefined()
   })
 
+  it('saves after a folder edit even with more than 200 folders only items named', () => {
+    const many = app({
+      queries: Array.from({ length: 250 }, (_, i) =>
+        sqlQuery(`q${i}`, 'select 1', 'auto', { folder: `f${i}` }),
+      ),
+    })
+    const edited = addCodeFolder(many, 'new')
+    expect(edited.codeFolders).toHaveLength(251)
+    expect(appDefinitionSchema.safeParse(edited).success).toBe(true)
+  })
+
   it('reorders folders', () => {
     const def = addCodeFolder(filed(), 'later')
     expect(moveCodeFolder(def, 'later', 0).codeFolders).toEqual(['later', 'usage', 'settings'])
