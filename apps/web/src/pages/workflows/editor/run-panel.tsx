@@ -36,14 +36,36 @@ const HEIGHT_KEY = 'ow.runPanelHeight'
 const MIN_HEIGHT = 160
 const DEFAULT_HEIGHT = 320
 
-function storedHeight(): number {
+/** The runs list's width, per browser. */
+const RUNS_WIDTH_KEY = 'ow.runListWidth'
+const MIN_RUNS_WIDTH = 210
+const MAX_RUNS_WIDTH = 640
+const DEFAULT_RUNS_WIDTH = 224
+/**
+ * What the runs list leaves to the panel's other columns: Blocks (w-60), the buttons column, and at least 300 px for the
+ * chosen run's details. Applied while dragging and when shown, so a narrower panel later still fits.
+ */
+const RUNS_RESERVED = 240 + 48 + 300
+
+function stored(key: string, min: number, fallback: number, max = Number.POSITIVE_INFINITY): number {
   try {
-    const n = Number(localStorage.getItem(HEIGHT_KEY))
-    return Number.isFinite(n) && n >= MIN_HEIGHT ? n : DEFAULT_HEIGHT
+    const n = Number(localStorage.getItem(key))
+    return Number.isFinite(n) && n >= min && n <= max ? n : fallback
   } catch {
-    return DEFAULT_HEIGHT
+    return fallback
   }
 }
+
+function store(key: string, value: number) {
+  try {
+    localStorage.setItem(key, String(Math.round(value)))
+  } catch {
+    // Storage blocked: the size lasts until the page reloads.
+  }
+}
+
+const storedHeight = () => stored(HEIGHT_KEY, MIN_HEIGHT, DEFAULT_HEIGHT)
+const storedRunsWidth = () => stored(RUNS_WIDTH_KEY, MIN_RUNS_WIDTH, DEFAULT_RUNS_WIDTH, MAX_RUNS_WIDTH)
 
 /** The whole run, in the blocks column: its input, its response and every log line. */
 const GLOBAL = '\u0000global'
@@ -77,11 +99,7 @@ export function RunPanel() {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       setMaximized(false)
-      try {
-        localStorage.setItem(HEIGHT_KEY, String(Math.round(next)))
-      } catch {
-        // Storage blocked: the height lasts until the page reloads.
-      }
+      store(HEIGHT_KEY, next)
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
@@ -142,7 +160,10 @@ export function RunPanel() {
   )
 }
 
-/** The workflow's recent runs; the open one is highlighted. */
+/**
+ * The workflow's recent runs; the open one is highlighted. Dragging its right edge widens it, so the full date, time
+ * and target show.
+ */
 function RunsColumn() {
   const slug = useRun((s) => s.slug)
   const runId = useRun((s) => s.runId)
@@ -151,8 +172,43 @@ function RunsColumn() {
     queryKey: ['workflow-runs', slug, runId, status],
     queryFn: () => runsApi.ofWorkflow(slug, 20),
   })
+  const [width, setWidth] = useState(storedRunsWidth)
+  const nav = useRef<HTMLElement>(null)
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = nav.current?.offsetWidth ?? width
+    const room = (nav.current?.parentElement?.offsetWidth ?? window.innerWidth) - RUNS_RESERVED
+    const max = Math.max(MIN_RUNS_WIDTH, Math.min(MAX_RUNS_WIDTH, room))
+    let next = startWidth
+    const move = (ev: PointerEvent) => {
+      next = Math.min(max, Math.max(MIN_RUNS_WIDTH, startWidth + ev.clientX - startX))
+      setWidth(next)
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      store(RUNS_WIDTH_KEY, next)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
   return (
-    <nav className="flex w-56 shrink-0 flex-col border-r border-border" aria-label="Runs">
+    <nav
+      ref={nav}
+      className="relative flex shrink-0 flex-col border-r border-border"
+      style={{ width, minWidth: MIN_RUNS_WIDTH, maxWidth: `calc(100% - ${RUNS_RESERVED}px)` }}
+      aria-label="Runs"
+      data-testid="run-list-column"
+    >
+      <div
+        className="absolute inset-y-0 -right-1 z-10 w-1.5 cursor-col-resize hover:bg-accent/30"
+        title="Drag to resize"
+        data-testid="run-list-resize"
+        onPointerDown={startResize}
+      />
       <div className="flex h-8 shrink-0 items-center px-3 text-xs font-semibold">Runs</div>
       <ul className="min-h-0 flex-1 overflow-y-auto px-1 pb-1" data-testid="run-list">
         {!recent.data?.length && <li className="px-2 text-xs text-muted">No runs yet</li>}
@@ -162,13 +218,15 @@ function RunsColumn() {
               type="button"
               aria-current={r.id === runId ? 'true' : undefined}
               onClick={() => useRun.getState().open(r.id)}
+              title={`${new Date(r.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' })} · ${r.targetBlocks ? r.targetBlocks.join(', ') : r.environment}`}
               className={cn(
                 'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-canvas',
                 r.id === runId && 'bg-subtle',
               )}
             >
               <span className={cn('size-2 shrink-0 rounded-full', STATUS_DOT[r.status] ?? 'bg-muted/50')} />
-              <span className="min-w-0 flex-1 truncate font-mono">
+              {/* The time keeps its full width; it shortens only when even the target has no room left. */}
+              <span className="min-w-0 truncate font-mono" data-testid="run-time">
                 {new Date(r.createdAt).toLocaleString(undefined, {
                   month: 'short',
                   day: 'numeric',
@@ -177,7 +235,7 @@ function RunsColumn() {
                   second: '2-digit',
                 })}
               </span>
-              <span className="truncate text-muted">
+              <span className="min-w-0 flex-1 truncate text-muted">
                 {r.targetBlocks ? r.targetBlocks.join(', ') : r.environment}
               </span>
             </button>
