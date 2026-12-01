@@ -2009,6 +2009,41 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 66 (2026-12-01): a wider runs list; the customer companies proposal (paused)
+
+Ran beside session 65; both sessions' notes are in this branch's single handoff commit (the branch was rewritten
+before its PR to keep private details out of this public repo; the original commits are only in a local backup branch,
+`backup/run-list-resize-pre-rewrite`).
+
+1. **The run panel's runs list can be widened** (the user: "expand the runs table … to see better the full time
+   line"). Branch `feat/run-list-resize`, reviewed by both agents, PR opened.
+   - `apps/web/src/pages/workflows/editor/run-panel.tsx`: `RunsColumn` has its own width (default 224, 210–640),
+     dragged by a handle on its right edge (`data-testid="run-list-resize"`, like the rail's), kept per browser in
+     `localStorage` `ow.runListWidth`. It always leaves `RUNS_RESERVED` (Blocks 240 + buttons 48 + 300 for the
+     details) to the other columns: while dragging, and when shown (`maxWidth: calc(100% - 588px)`), so a width saved
+     on a wide screen still fits a narrower panel later. A shared `stored`/`store` pair also serves the panel height.
+   - Each run's time keeps its full width and shortens only when even the target (environment or blocks) has no room
+     (`min-w-0 truncate` on the time, `flex-1` on the target); each row's tooltip has the full date, time and target.
+   - No double-click reset (biome's `noStaticElementInteractions`; the rail's handle has none either).
+   - **Review** (both agents): the auditor found nothing in the code; the bug hunter 1 Medium (the saved width was only
+     limited while dragging: a narrower panel later lost its details and buttons) and 3 Low (the drag limit ignored
+     the Blocks column; en-US times didn't fit the 180 minimum; the e2e didn't check the time). All four fixed.
+   - `apps/web/e2e/m28-done-when.spec.ts`: the run panel step drags the edge, expects the column 120+ px wider, the
+     first run's time not cut before and after, and the panel's Close button in view.
+   - Checked: typecheck, biome, web unit tests (167); `m28-done-when` on a fresh web build; a walkthrough (not
+     committed) with a 640 px saved width in a 1100 px window (list shown at 382, details and buttons in view) and the
+     list dragged to its 210 minimum (en-US "Dec 1, 12:59:06 PM" whole). Shots in this session's scratchpad.
+2. **Permissions and customer companies: a proposal, no code, paused by the user** at a check that needs a customer
+   login. The decisions, findings and next steps are kept out of this public repo: they live in the private Claude Doc
+   (https://claude.ai/artifact/RTMSVpoZiuZLmA8SWKHoex) and the plan file `~/.claude/plans/goofy-twirling-pillow.md`.
+
+## 14. Session 65 (2026-12-01): the production SDK resource's setup code changed (no code)
+
+The user changed the setup code of production's SDK resource "Optiply SDK". The details (the setup code and what it
+allows) are kept out of this public repo: they live in the private specialist folder (`01-setup-notes.md`,
+`31-sdk-operations.md`) and the "Optiply SDK Operations" artifact (https://claude.ai/artifact/6FUsY86ZsH4Mp9LQYq85nD).
+The specialist folder's `00`, `01` and `31` were updated; the user re-uploads them to the Project.
+
 ## 14. Session 64 steps (2026-11-28): folders in the app editor's Code panel (branch `feat/code-folders`)
 
 The user: "in apps we should be able to organize the queries and code by folders". They chose **mixed folders**
@@ -3015,6 +3050,13 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 66 (2026-12-01):** the run panel's runs list can be widened (§14 "Session 66"; PR from
+`feat/run-list-resize`). The customer companies / permissions proposal is paused; its details are private (the Claude
+Doc and the plan file named in §14 "Session 66"). Ask what's next.
+
+**Session 65 (2026-12-01):** no code. Production's SDK resource's setup code changed (details private, §14 "Session
+65"). Open: the user re-uploads 00, 01 and 31 to the specialist Project.
 
 **Session 64 (2026-11-28):** folders in the app editor's Code panel (mixed, like Retool's), carried over from Retool
 imports (§14 "Session 64"): PR #25 merged as `9f04572` and **live: production runs `9f04572`** (rollback `fe1528c`;
