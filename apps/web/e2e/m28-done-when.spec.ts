@@ -16,9 +16,9 @@ import {
  * a filter, a branch, a loop, a wait, a function call) with the forms in the blocks; each block runs alone, including
  * one that isn't connected and one whose sibling has an error, and its result opens under it as a table and as a
  * JSON tree; a connection removed with one click on its ×, another reattached by dragging its end; the run panel
- * dragged taller, then maximized; the Outline, Functions and side editor panels open and close with one click each; a
- * full run's logs filtered by text and by level. The Python block needs the code executor (Docker): without it, the
- * rest runs.
+ * dragged taller, then maximized, and its runs list dragged wider; the Outline, Functions and side editor panels open
+ * and close with one click each; a full run's logs filtered by text and by level. The Python block needs the code
+ * executor (Docker): without it, the rest runs.
  */
 
 const RUN_ALONE = 'Run this block (earlier results are reused)'
@@ -199,7 +199,7 @@ test("M28's done-when", async ({ page }) => {
     await page.getByTestId('save-status').filter({ hasText: 'Saved' }).waitFor()
   })
 
-  await test.step('a full run; the run panel dragged taller, maximized; its logs filtered by text and level', async () => {
+  await test.step('a full run; the run panel dragged taller, maximized, its runs list wider; its logs filtered by text and level', async () => {
     await page.getByRole('button', { name: 'Run', exact: true }).click()
     const panel = page.getByTestId('run-panel')
     await expect(panel).toBeVisible()
@@ -219,6 +219,24 @@ test("M28's done-when", async ({ page }) => {
     await page.getByRole('button', { name: 'Maximize the panel' }).click()
     await expect.poll(async () => (await panel.boundingBox())!.height).toBeGreaterThan(taller + 50)
     await page.getByRole('button', { name: 'Restore the panel' }).click()
+
+    // The runs list widens by dragging its right edge; each run's time stays whole, and the panel's buttons in view.
+    const runs = page.getByTestId('run-list-column')
+    const timeWhole = () =>
+      page
+        .getByTestId('run-time')
+        .first()
+        .evaluate((el) => el.scrollWidth <= el.clientWidth)
+    expect(await timeWhole()).toBe(true)
+    const narrow = (await runs.boundingBox())!.width
+    const edge = (await page.getByTestId('run-list-resize').boundingBox())!
+    await page.mouse.move(edge.x + edge.width / 2, edge.y + 60)
+    await page.mouse.down()
+    await page.mouse.move(edge.x + edge.width / 2 + 160, edge.y + 60, { steps: 8 })
+    await page.mouse.up()
+    expect((await runs.boundingBox())!.width).toBeGreaterThan(narrow + 120)
+    expect(await timeWhole()).toBe(true)
+    await expect(page.getByRole('button', { name: 'Close run panel' })).toBeInViewport()
 
     await page
       .getByTestId('run-blocks')
