@@ -284,6 +284,21 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
 }
 
 /**
+ * A connected account's token (OAuth sign-in) goes only over https: not in cleartext to an http URL a query names.
+ * Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
+ * SSH tunnel, or to a private address on a resource allowed to reach one (an admin's choice: a local stand-in), http
+ * is still allowed; a public host never.
+ */
+export function checkTokenScheme(client: Pick<HttpClient, 'config'>, url: URL): void {
+  const { config } = client
+  if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
+  if (config.ssh !== undefined) return
+  const host = url.hostname.toLowerCase()
+  if (config.allowPrivateNetwork && (host === 'localhost' || isPrivateAddress(host))) return
+  throw new ConnectorError('blocked', "A connected account's token is only sent over https")
+}
+
+/**
  * Queries may only reach the base URL's host and `allowedHosts` (or any public host, for the built-in REST API), over
  * http(s).
  */
@@ -294,15 +309,6 @@ export function checkHost(
   const { config } = client
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new ConnectorError('blocked', `Only http and https URLs are allowed (got ${url.protocol})`)
-  }
-  // A connected account's token (OAuth sign-in) only over https: not in cleartext to an http URL a query names. A
-  // private-network resource (an admin's choice: a local stand-in) may still use http.
-  if (
-    url.protocol === 'http:' &&
-    config.auth.type === 'oauth2AuthorizationCode' &&
-    !config.allowPrivateNetwork
-  ) {
-    throw new ConnectorError('blocked', "A connected account's token is only sent over https")
   }
   const baseHost = new URL(config.baseUrl).hostname
   const allowed =
@@ -341,6 +347,7 @@ async function send(
   let previous: URL | undefined
   let { method, body } = init
   const headers = new Headers(init.headers)
+  checkTokenScheme(client, url)
   for (let hop = 0; ; hop++) {
     try {
       checkHost(client, current)
