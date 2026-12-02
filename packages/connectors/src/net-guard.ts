@@ -121,19 +121,13 @@ export async function privateHttpTarget(
 ): Promise<boolean> {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
   if (isIP(host)) return privateForCredentials(host)
-  // The system's resolver: answers kept a minute, so requests and pages don't each wait for a lookup.
-  const cached = opts.lookup ? undefined : verdicts.get(host)
-  if (cached && cached.until > Date.now()) return cached.private
+  // Looked up for each request, not cached: a cached "private" would outlive a DNS change to a public address
+  // (only http requests with a connected account's token on private-network resources pay for it).
   try {
     // A request already cancelled starts no lookup (one left running would reject with nothing to handle it).
     opts.signal?.throwIfAborted()
     const addresses = await abortable((opts.lookup ?? lookupAll)(host), opts.signal)
-    const verdict = addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
-    if (!opts.lookup) {
-      if (verdicts.size >= VERDICTS_MAX) verdicts.clear()
-      verdicts.set(host, { private: verdict, until: Date.now() + VERDICT_TTL_MS })
-    }
-    return verdict
+    return addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
   } catch (err) {
     // The query's own timeout or cancel ends the wait, as it would the request's.
     if (opts.signal?.aborted) throw opts.signal.reason
@@ -152,10 +146,6 @@ export class HostLookupError extends Error {
     super(`Could not look up ${host}`)
   }
 }
-
-const VERDICT_TTL_MS = 60_000
-const VERDICTS_MAX = 1000
-const verdicts = new Map<string, { private: boolean; until: number }>()
 
 /** `promise`, unless `signal` aborts first (with its reason). */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
