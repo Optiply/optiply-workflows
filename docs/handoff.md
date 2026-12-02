@@ -2082,6 +2082,25 @@ The user: "When a user does log in, the resources' connect account should be aut
    - **Still to confirm:** whether Auth0 gives a refresh token on these quiet connects. The access tokens last 30
      days; after that, a refresh shows as `refreshed_at` on the token rows; if there's none, the person is connected
      again at their next sign-in.
+10. **Security: the `tar` and `ws` advisories (PR #28, merged as `b4e24a6`, deployed by hand).**
+    - **`tar` (Dependabot #45, GHSA-25mm-r35j-6hgm, high):** `tar` 7.5.22 came only through `node-gyp` 13.1.0, which
+      `re2` lists for its install fallback (`install-from-cache … || node-gyp -j max rebuild`). Every `tar` 7.x has
+      high advisories, fixed only in `tar` 8, whose `extract()` without a file returns a Promise, not the stream
+      `node-gyp` 13 pipes into; no `node-gyp` release uses `tar` 8 yet. So `pnpm-workspace.yaml` overrides
+      `"re2>node-gyp": "-"`: `re2`'s fallback uses the `node-gyp` pnpm bundles for install scripts (11.5.0), and the
+      lockfile and the production image lose `tar` and 12 other packages. Checked: prebuilt `re2` loads; a clean
+      install with `RE2_DOWNLOAD_FORCE_BUILD=1` builds it with pnpm's `node-gyp`; `re2` works in production. Drop the
+      override when `node-gyp` moves to `tar` 8.
+    - **`ws` (GHSA-37g9-w4hg-h9qr, high, found by `pnpm audit`):** 8.22.0 → 8.23.1 in the server and connectors; its
+      new limits are on by default. `pnpm audit`: no known vulnerabilities.
+    - Reviews: both agents, nothing to fix. CI on the PR and on `main` green. Deploy run 46964142668: **production
+      runs `b4e24a6`**, rollback `07aad99`, health 200. Old version `dd3f1f7` removed from the registry and the VM
+      (disk 32%).
+    - **Follow-up (not done):** the `python-builder` image unpacks SDK resources' npm packages with npm's own bundled
+      `tar` 7, outside nsjail, from registries an SDK editor can name; Dependabot and `pnpm audit` can't see it.
+      Proposed: run that npm install inside nsjail like the sdist builds, or a base image whose npm has a fixed
+      `tar`. pnpm's bundled `node-gyp` also uses `tar` 7, only for the fallback build and for nodejs.org's checked
+      headers.
 
 ## 14. Session 66 (2026-12-01): a wider runs list; the customer companies proposal (paused)
 
@@ -3128,8 +3147,10 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Session 67 (2026-12-02):** resources connect people's own accounts when they sign in, admin-approved (§14
 "Session 67"): PR #27 merged as `07aad99` and **deployed by hand** (production `07aad99`, rollback `dd3f1f7`);
 production sign-in moved to `login.optiply.com` (`ow-env` version 4; rollback: disable it, rerun `deploy.sh 07aad99`);
-the Optiply SDK and BigQuery resources approved; tested live in Chrome and Safari. **Live.** Open: confirm refreshes
-work once the first quietly connected tokens expire (about 2027-01-01); the follow-ups listed in PR #27. Ask what's
+the Optiply SDK and BigQuery resources approved; tested live in Chrome and Safari. **Live.** Then PR #28 (the `tar`
+and `ws` advisories) merged as `b4e24a6` and **deployed by hand: production runs `b4e24a6`, rollback `07aad99`**;
+`pnpm audit` clean. Open: confirm refreshes work once the first quietly connected tokens expire (about 2027-01-01);
+the follow-ups listed in PR #27; the `python-builder` npm `tar` follow-up (§14 "Session 67" item 10). Ask what's
 next.
 
 **Session 66 (2026-12-01):** the run panel's runs list can be widened (§14 "Session 66"): PR #26 merged as
