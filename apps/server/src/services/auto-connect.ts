@@ -67,9 +67,9 @@ const originOf = (url: string | undefined) => {
  * Whether the tokens of this config can only reach Optiply: the sign-in's own provider (authorize, token and
  * revocation URLs on its origin) and Optiply's API hosts. A quiet connect skips the click a person would otherwise make,
  * so a resource pointed elsewhere (a base URL, an allowed host) is never connected on its own. BigQuery's Optiply
- * sign-in sends the token only to Google STS, fixed in code. Never an SDK: its code snippets get the token itself
- * (`token`), and a snippet can return it in any form (only exact copies are scrubbed), so where it goes isn't
- * up to the SDK's hosts.
+ * sign-in sends the token only to Google STS, fixed in code. An SDK too (the user's choice, 2026-12-02), with its
+ * hosts (the runner's allowed hosts, else the base URL's) on Optiply's API and no private network: its code snippets
+ * get the person's token itself and can return it in any form, a risk the admin's review states before approving.
  */
 export function onlyOptiply(type: string, config: Record<string, unknown>, signInOrigin: string): boolean {
   // Not through an SSH tunnel (one end of it is whoever set it up), whatever its settings.
@@ -113,6 +113,14 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
   if (!providerUrls.every((u) => originOf(u) === signInOrigin)) return false
   if (type === 'bigquery') return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'
+  if (type === 'sdk') {
+    // Where the runner lets it connect: its allowed hosts, else the base URL's host; never a private network (its
+    // proxy also passes plain http to an allowed host).
+    if (http.allowPrivateNetwork) return false
+    const base = new URL(http.baseUrl)
+    const hosts = http.allowedHosts.length ? http.allowedHosts : [base.host]
+    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every(optiplyHost)
+  }
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') return false
   const base = new URL(http.baseUrl)
   return base.protocol === 'https:' && optiplyHost(base.host) && http.allowedHosts.every(optiplyHost)
@@ -129,6 +137,8 @@ export interface QuietConnectSummary {
   scope: string
   audience: string | null
   sendsTo: string[]
+  /** An SDK: its code snippets get the person's token itself (said in the review before approving). */
+  codeGetsToken: boolean
 }
 
 export function quietConnectSummary(
@@ -139,10 +149,13 @@ export function quietConnectSummary(
   if (http?.auth.type !== 'oauth2AuthorizationCode') return null
   const { auth } = http
   const audience = auth.authorizeParams.find((p) => p.key === 'audience')?.value ?? null
+  const base = new URL(http.baseUrl)
   const sendsTo =
     type === 'bigquery'
       ? ['Google STS (the Optiply data platform, fixed)']
-      : [new URL(http.baseUrl).host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
+      : type === 'sdk' && !http.allowedHosts.length
+        ? [base.host]
+        : [base.host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
   return {
     provider: originOf(auth.authorizeUrl) ?? auth.authorizeUrl,
     authorizeUrl: auth.authorizeUrl,
@@ -151,6 +164,7 @@ export function quietConnectSummary(
     scope: auth.scope,
     audience,
     sendsTo,
+    codeGetsToken: type === 'sdk',
   }
 }
 

@@ -11,7 +11,7 @@ import {
 } from '@ow/db'
 import { and, eq, isNotNull } from 'drizzle-orm'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { onlyOptiply } from '../src/services/auto-connect'
+import { onlyOptiply, quietConnectSummary } from '../src/services/auto-connect'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
 
 // Connecting people's own accounts when they sign in (session 67): after a sign-in through Auth0, the browser goes
@@ -888,10 +888,28 @@ describe('which resources may connect quietly', () => {
     tokens: 'perUser',
   }
 
-  it('never an SDK, whose snippets get the token itself', () => {
+  it("an SDK, with its hosts on Optiply's API and no private network", () => {
     const sdk = (config: Record<string, unknown>) => onlyOptiply('sdk', { auth, setup: '', ...config }, login)
-    expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(false)
-    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(false)
+    // As production's Optiply SDK resource: base URL only.
+    expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(true)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(true)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', 'pypi.org'] })).toBe(
+      false,
+    )
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['*.optiply.com'] })).toBe(false)
+    expect(sdk({ baseUrl: 'https://7005486.suitetalk.api.netsuite.com' })).toBe(false)
+    expect(sdk({})).toBe(false)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowPrivateNetwork: true })).toBe(false)
+    // Its review says its snippets get the token.
+    expect(quietConnectSummary('sdk', { auth, setup: '', baseUrl: 'https://api.optiply.com' })).toMatchObject(
+      {
+        sendsTo: ['api.optiply.com'],
+        codeGetsToken: true,
+      },
+    )
+    expect(quietConnectSummary('rest', { auth, baseUrl: 'https://api.optiply.com/' })).toMatchObject({
+      codeGetsToken: false,
+    })
   })
 
   it("REST's hosts must be named Optiply hosts over https", () => {

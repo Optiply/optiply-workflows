@@ -420,6 +420,7 @@ interface AutoConnectState {
     scope: string
     audience: string | null
     sendsTo: string[]
+    codeGetsToken: boolean
   } | null
 }
 
@@ -436,6 +437,12 @@ function approvalQuestion(review: NonNullable<AutoConnectState['review']>): stri
     `Asks for: ${review.scope || '(no scopes)'}`,
     `For the API: ${review.audience ?? '(none)'}`,
     `Sends tokens to: ${review.sendsTo.join(', ')}`,
+    ...(review.codeGetsToken
+      ? [
+          '',
+          'This is an SDK: its code snippets get each person’s token itself. Anyone who can write a snippet or app query on this resource can use that token or copy it out, for everyone it connects.',
+        ]
+      : []),
     '',
     'Any change to these settings pauses it until an admin approves again.',
   ].join('\n')
