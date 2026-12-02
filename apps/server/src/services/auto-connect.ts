@@ -1,4 +1,4 @@
-import { httpConfigFor, OPTIPLY_LOGIN_URLS } from '@ow/connectors'
+import { httpConfigFor } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import {
   type Db,
@@ -30,13 +30,14 @@ export interface AutoConnectTarget {
 }
 
 /**
- * Optiply's own hosts: where a quietly connected token may be sent. A fixed list (Optiply's API and its sign-in
- * domains), not every optiply.com name: a subdomain a third party hosts, or a dangling DNS record, would receive it.
+ * Where a quietly connected token may be sent: Optiply's API, and nothing else. Not every optiply.com name (one could be
+ * a third party's, or a dangling DNS record), and not the sign-in domains: Optiply's Auth0 tenant
+ * (optiply.eu.auth0.com) serves Auth0's Management API, which a token for another audience could act on.
  */
-const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set([
-  'api.optiply.com',
-  ...OPTIPLY_LOGIN_URLS.map((url) => new URL(url).host),
-])
+const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set(['api.optiply.com'])
+
+/** The one API a quietly connected token may be for (Auth0's `audience`): Optiply's own. */
+export const OPTIPLY_AUDIENCE = 'https://api.optiply.com/internal'
 
 function optiplyHost(host: string): boolean {
   return OPTIPLY_TOKEN_HOSTS.has(host.trim().toLowerCase())
@@ -71,6 +72,10 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   // `email` it can't be, and every quiet connect would be refused.
   const scopes = new Set(auth.scope.split(/[\s,]+/).filter(Boolean))
   if (!scopes.has('openid') || !scopes.has('email')) return false
+  // A token for Optiply's API only: the audience is that one, said once (not Auth0's Management API, nor none, which
+  // leaves it to the tenant's default).
+  const audiences = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
+  if (audiences.length !== 1 || audiences[0]!.value.trim() !== OPTIPLY_AUDIENCE) return false
   // The provider is the sign-in's own, scheme included: an http:// token URL on the same host would send the code,
   // the PKCE verifier and refresh tokens in cleartext.
   const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)

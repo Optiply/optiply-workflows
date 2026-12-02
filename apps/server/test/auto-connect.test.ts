@@ -805,6 +805,7 @@ describe('which resources may connect quietly', () => {
     clientId: 'c',
     clientAuth: 'none',
     scope: 'openid email offline_access',
+    authorizeParams: [{ key: 'audience', value: 'https://api.optiply.com/internal' }],
     tokens: 'perUser',
   }
 
@@ -817,7 +818,10 @@ describe('which resources may connect quietly', () => {
   it("REST's hosts must be named Optiply hosts over https", () => {
     const rest = (config: Record<string, unknown>) => onlyOptiply('rest', { auth, ...config }, login)
     expect(rest({ baseUrl: 'https://api.optiply.com/v1/' })).toBe(true)
-    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['login.optiply.com'] })).toBe(true)
+    // Optiply's API only: not the sign-in domains (the Auth0 tenant serves its Management API).
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['api.optiply.com'] })).toBe(true)
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['login.optiply.com'] })).toBe(false)
+    expect(rest({ baseUrl: 'https://optiply.eu.auth0.com/' })).toBe(false)
     // A fixed list, not every optiply.com name (one could be a third party's), nor another port.
     expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['help.optiply.com'] })).toBe(false)
     expect(rest({ baseUrl: 'https://go.optiply.com/' })).toBe(false)
@@ -834,6 +838,20 @@ describe('which resources may connect quietly', () => {
     expect(rest({ auth: { ...auth, tokenUrl: 'http://login.optiply.com/oauth/token' } })).toBe(false)
     expect(rest({ auth: { ...auth, authorizeUrl: 'https://optiply.eu.auth0.com/authorize' } })).toBe(false)
     expect(rest({ auth, ssh: { host: 'bastion.example.com', username: 'u' } })).toBe(false)
+  })
+
+  it("only for Optiply's API audience, said once", () => {
+    const rest = (authorizeParams: { key: string; value: string }[]) =>
+      onlyOptiply('rest', { auth: { ...auth, authorizeParams }, baseUrl: 'https://api.optiply.com/' }, login)
+    expect(rest([{ key: 'audience', value: 'https://api.optiply.com/internal' }])).toBe(true)
+    expect(rest([{ key: 'audience', value: 'https://optiply.eu.auth0.com/api/v2/' }])).toBe(false)
+    expect(rest([])).toBe(false)
+    expect(
+      rest([
+        { key: 'audience', value: 'https://api.optiply.com/internal' },
+        { key: 'audience', value: 'https://optiply.eu.auth0.com/api/v2/' },
+      ]),
+    ).toBe(false)
   })
 
   it('only with openid and email in the scope (who connected is checked against the person signed in)', () => {
