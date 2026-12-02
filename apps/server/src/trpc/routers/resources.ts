@@ -36,6 +36,7 @@ import {
   type Db,
   environments,
   GRAPHQL_RESOURCE_SLUG,
+  oauthAutoConnectOptouts,
   oauthTokens,
   permissions,
   REST_API_RESOURCE_SLUG,
@@ -997,6 +998,13 @@ export const resourcesRouter = router({
         allowPrivateNetwork: target.allowPrivateNetwork,
         consent: authFingerprint(target.resource.type, effectiveConfig(target.config)),
       })
+      // One's own account disconnected stays so: signing in doesn't connect it again (until a Connect by hand).
+      if (target.userId !== null) {
+        await ctx.db
+          .insert(oauthAutoConnectOptouts)
+          .values({ userId: target.userId, resourceConfigId: target.config.id })
+          .onConflictDoNothing()
+      }
       if (removed) {
         await ctx.audit({
           action: 'resource.oauth_disconnected',

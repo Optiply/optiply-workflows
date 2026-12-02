@@ -7,6 +7,12 @@ import { z } from 'zod'
 import { recordAudit } from '../audit'
 import { type Config, isGoogle } from '../config'
 import { autoConnectTargets } from '../services/auto-connect'
+import {
+  AUTO_CONNECT_COOKIE,
+  type AutoConnectChain,
+  autoConnectCookieOptions,
+  PENDING_MAX_AGE_S,
+} from '../services/oauth-connect'
 import { notifyAdminsOfRequest, provisionUser, SignInRefused, signInDecision } from '../services/users'
 import { safeNextPath } from './next-path'
 import { verifyPassword } from './password'
@@ -232,9 +238,15 @@ export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: C
     if (user.status !== 'active') return fail('Your request to use Optiply Workflows was not approved')
     const sessionToken = await startSession(req, reply, user.id, 'oidc')
     // Their own accounts on resources signing in at the same provider connect now, quietly (session 67).
+    // The chain starts here only, in its signed cookie: a link from elsewhere can't start one.
     if (await hasAccountsToConnect(sessionToken)) {
-      const auto = `/api/oauth/auto?start=1${next ? `&next=${encodeURIComponent(next)}` : ''}`
-      return reply.redirect(auto)
+      const chain: AutoConnectChain = { userId: user.id, ...(next && { next }), tried: [] }
+      reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), {
+        ...autoConnectCookieOptions(config),
+        maxAge: PENDING_MAX_AGE_S,
+        signed: true,
+      })
+      return reply.redirect('/api/oauth/auto')
     }
     return reply.redirect(next ?? '/')
   }

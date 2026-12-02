@@ -1,6 +1,7 @@
 import { buildAuthorizeUrl, ConnectorError, createPkce, createState, exchangeCode } from '@ow/connectors'
 import { scrubSecrets } from '@ow/crypto'
-import type { Db } from '@ow/db'
+import { type Db, oauthAutoConnectOptouts } from '@ow/db'
+import { and, eq } from 'drizzle-orm'
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { recordAudit } from '../audit'
@@ -38,12 +39,6 @@ const CallbackQuery = z.object({
   code: z.string().min(1).max(4096).optional(),
   error: z.string().max(200).optional(),
   error_description: z.string().max(1000).optional(),
-})
-
-const AutoQuery = z.object({
-  /** A new chain, right after signing in, ending on `next`; without it the chain under way goes on. */
-  start: z.literal('1').optional(),
-  next: z.string().max(2000).optional(),
 })
 
 /** The token exchange gets this long. */
@@ -140,23 +135,17 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
    */
   app.get('/api/oauth/auto', async (req, reply) => {
     reply.header('cache-control', 'no-store')
-    const query = AutoQuery.safeParse(req.query)
     const user = await signedIn(req)
     if (!user) return reply.redirect('/login')
 
+    // The chain the sign-in started (only it starts one): its cookie, signed.
+    const raw = req.cookies[AUTO_CONNECT_COOKIE]
+    const unsigned = raw ? req.unsignCookie(raw) : undefined
     let chain: AutoConnectChain | undefined
-    if (query.success && query.data.start) {
-      const next = safeNextPath(query.data.next, config.PUBLIC_URL)
-      chain = { userId: user.id, ...(next && { next }), tried: [] }
-    } else {
-      const raw = req.cookies[AUTO_CONNECT_COOKIE]
-      const unsigned = raw ? req.unsignCookie(raw) : undefined
-      try {
-        chain =
-          unsigned?.valid && unsigned.value ? (JSON.parse(unsigned.value) as AutoConnectChain) : undefined
-      } catch {
-        chain = undefined
-      }
+    try {
+      chain = unsigned?.valid && unsigned.value ? (JSON.parse(unsigned.value) as AutoConnectChain) : undefined
+    } catch {
+      chain = undefined
     }
     if (!chain || chain.userId !== user.id || !Array.isArray(chain.tried)) {
       reply.clearCookie(AUTO_CONNECT_COOKIE, cookieOptions)
@@ -300,6 +289,17 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       return end(502, { ok: false, message, ...ids })
     }
 
+    // Connected by hand: the person wants it again, so signing in may connect it again.
+    if (!silent && target.userId !== null) {
+      await db
+        .delete(oauthAutoConnectOptouts)
+        .where(
+          and(
+            eq(oauthAutoConnectOptouts.userId, target.userId),
+            eq(oauthAutoConnectOptouts.resourceConfigId, target.config.id),
+          ),
+        )
+    }
     await saveTokens(db, config.keyring, {
       resourceConfigId: target.config.id,
       environmentId: target.config.environmentId,

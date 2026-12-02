@@ -1,6 +1,6 @@
 import { httpConfigFor } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
-import { type Db, oauthTokens, resourceConfigs, resources } from '@ow/db'
+import { type Db, oauthAutoConnectOptouts, oauthTokens, resourceConfigs, resources } from '@ow/db'
 import { eq } from 'drizzle-orm'
 import { authFingerprint, renewable } from './oauth-tokens'
 import { loadAccess } from './permissions'
@@ -62,8 +62,8 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
 /**
  * The accounts to connect for this person after signing in through `signInIssuer`: per-person OAuth sign-in on the
  * same provider host (its session is the one the sign-in just made), on resources they may use in environments they
- * may use, whose tokens only reach Optiply (`onlyOptiply`), and not connected yet (or connected under other settings,
- * or needing a reconnect).
+ * may use, whose tokens only reach Optiply (`onlyOptiply`), not disconnected by the person (an opt-out), and not
+ * connected yet (or connected under other settings, or needing a reconnect).
  */
 export async function autoConnectTargets(
   db: Db,
@@ -84,11 +84,20 @@ export async function autoConnectTargets(
   })
   if (!candidates.length) return []
 
-  const mine = await db.select().from(oauthTokens).where(eq(oauthTokens.userId, user.id))
+  const [mine, optouts] = await Promise.all([
+    db.select().from(oauthTokens).where(eq(oauthTokens.userId, user.id)),
+    db
+      .select({ resourceConfigId: oauthAutoConnectOptouts.resourceConfigId })
+      .from(oauthAutoConnectOptouts)
+      .where(eq(oauthAutoConnectOptouts.userId, user.id)),
+  ])
   const byConfig = new Map(mine.map((row) => [row.resourceConfigId, row]))
+  // Accounts the person disconnected stay so until they connect them again by hand.
+  const declined = new Set(optouts.map((o) => o.resourceConfigId))
   const now = Date.now()
   return candidates
     .filter(({ resource, config }) => {
+      if (declined.has(config.id)) return false
       const row = byConfig.get(config.id)
       if (row?.status !== 'active') return true
       const settings = effectiveConfig(config)

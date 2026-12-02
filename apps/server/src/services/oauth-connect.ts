@@ -175,6 +175,19 @@ export interface AutoConnectChain {
 }
 
 export const AUTO_CONNECT_COOKIE = 'ow_autoconnect'
+
+/**
+ * The chain cookie's options (the pending cookies' path): only the sign-in sets a new chain, so a link from elsewhere
+ * can't start one.
+ */
+export function autoConnectCookieOptions(config: Pick<Config, 'secureCookies'>) {
+  return {
+    path: PENDING_COOKIE_PATH,
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: config.secureCookies,
+  }
+}
 /** A chain tries this many accounts at most. */
 export const AUTO_CONNECT_MAX = 20
 

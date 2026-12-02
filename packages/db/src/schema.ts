@@ -368,6 +368,24 @@ export const oauthTokens = pgTable(
   ],
 )
 
+/**
+ * People's own accounts not to connect quietly when they sign in (session 67): written when someone disconnects
+ * their account on a resource, removed when they connect it again by hand.
+ */
+export const oauthAutoConnectOptouts = pgTable(
+  'oauth_auto_connect_optouts',
+  {
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    resourceConfigId: uuid()
+      .notNull()
+      .references(() => resourceConfigs.id, { onDelete: 'cascade' }),
+    createdAt: createdAt(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.resourceConfigId] })],
+)
+
 /** Org-wide values referenced as `{{ configVars.NAME }}`, set per environment. */
 export const configVars = pgTable(
   'config_vars',

@@ -1,7 +1,15 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { auditEvents, groups, oauthTokens, permissions, resourceConfigs } from '@ow/db'
+import {
+  auditEvents,
+  groups,
+  oauthAutoConnectOptouts,
+  oauthTokens,
+  permissions,
+  resourceConfigs,
+  resources,
+} from '@ow/db'
 import { and, eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { onlyOptiply } from '../src/services/auto-connect'
@@ -163,6 +171,9 @@ async function restResource(
   return id
 }
 
+const idOf = async (slug: string) =>
+  (await env.db.select().from(resources).where(eq(resources.slug, slug)))[0]!.id
+
 const configOf = async (resourceId: string) =>
   (await env.db.select().from(resourceConfigs).where(eq(resourceConfigs.resourceId, resourceId)))[0]!
 
@@ -204,6 +215,13 @@ const grantAll: Answer = (authorize) => ({ code: `code-${authorize.searchParams.
  * provider's /authorize answers by `answer`. Returns where it ended and the /authorize requests it made.
  */
 async function signInAndFollow(next?: string, answer: Answer = grantAll) {
+  const { jar, res } = await signIn(next)
+  const afterSignIn = String(res.headers.location)
+  return { afterSignIn, chainStarted: jar.has('ow_autoconnect'), ...(await follow(jar, res, answer)) }
+}
+
+/** Signs in as the member through the fake Auth0: the callback's response, and the browser's cookies after it. */
+async function signIn(next?: string) {
   const jar = new Jar()
   const start = await env.app.inject({
     method: 'GET',
@@ -223,8 +241,7 @@ async function signInAndFollow(next?: string, answer: Answer = grantAll) {
     headers: { cookie: jar.header },
   })
   jar.take(res)
-  const afterSignIn = String(res.headers.location)
-  return { afterSignIn, ...(await follow(jar, res, answer)) }
+  return { jar, res }
 }
 
 /** Follows the browser's redirects from `res`: our routes injected, the provider's /authorize answered by `answer`. */
@@ -256,16 +273,6 @@ async function follow(
   return { end: String(res.headers.location), status: res.statusCode, authorizes, jar }
 }
 
-/** A chain started by hand (`/api/oauth/auto?start=1…`) in a member's session, followed to its end. */
-async function startChain(query: string, answer?: Answer) {
-  const jar = new Jar()
-  const cookie = await login(env.app, 'member@optiply.nl')
-  jar.take({ cookies: [{ name: 'ow_session', value: cookie.slice('ow_session='.length) }] })
-  const res = await env.app.inject({ method: 'GET', url: `/api/oauth/auto?${query}`, headers: { cookie } })
-  jar.take(res)
-  return { res, ...(await follow(jar, res, answer)) }
-}
-
 describe('connecting own accounts after signing in', () => {
   let sdkApi: string
 
@@ -288,7 +295,8 @@ describe('connecting own accounts after signing in', () => {
     await restResource('not_shared', {}, false)
 
     const run = await signInAndFollow('/apps/abc?page=1')
-    expect(run.afterSignIn).toBe('/api/oauth/auto?start=1&next=%2Fapps%2Fabc%3Fpage%3D1')
+    expect(run.afterSignIn).toBe('/api/oauth/auto')
+    expect(run.chainStarted).toBe(true)
     expect(run.end).toBe('/apps/abc?page=1')
     // One quiet request, for the one resource: no screen, the resource's own settings otherwise.
     expect(run.authorizes).toHaveLength(1)
@@ -315,6 +323,7 @@ describe('connecting own accounts after signing in', () => {
   it('goes straight to the page when everything is connected', async () => {
     const run = await signInAndFollow('/apps/abc')
     expect(run.afterSignIn).toBe('/apps/abc')
+    expect(run.chainStarted).toBe(false)
     expect(run.authorizes).toHaveLength(0)
   })
 
@@ -324,7 +333,7 @@ describe('connecting own accounts after signing in', () => {
       .set({ status: 'reconnect' })
       .where(eq(oauthTokens.resourceConfigId, (await configOf(sdkApi)).id))
     const run = await signInAndFollow()
-    expect(run.afterSignIn).toBe('/api/oauth/auto?start=1')
+    expect(run.afterSignIn).toBe('/api/oauth/auto')
     expect(run.authorizes).toHaveLength(1)
     expect(run.end).toBe('/')
     expect((await memberTokens(sdkApi))[0]!.status).toBe('active')
@@ -362,6 +371,48 @@ describe('connecting own accounts after signing in', () => {
   })
 })
 
+describe('an account the person disconnected', () => {
+  it("isn't connected again by signing in, until they connect it by hand", async () => {
+    const api = await idOf('optiply_api')
+    const { jar } = await signIn()
+    const member = trpc(env.app, jar.header)
+    const res = await member.mutate('resources.oauthDisconnect', {
+      resourceId: api,
+      environmentId: prodId,
+      account: 'mine',
+    })
+    expect(res.status, JSON.stringify(res.body)).toBe(200)
+    expect(await memberTokens(api)).toHaveLength(0)
+    const config = await configOf(api)
+    const optedOut = () =>
+      env.db
+        .select()
+        .from(oauthAutoConnectOptouts)
+        .where(
+          and(
+            eq(oauthAutoConnectOptouts.userId, memberId),
+            eq(oauthAutoConnectOptouts.resourceConfigId, config.id),
+          ),
+        )
+    expect(await optedOut()).toHaveLength(1)
+
+    await signInAndFollow()
+    expect(await memberTokens(api)).toHaveLength(0)
+
+    // Connect by hand: the opt-out goes, the account is there.
+    const start = await env.app.inject({
+      method: 'GET',
+      url: `/api/oauth/start?resourceId=${api}&environmentId=${prodId}&account=mine`,
+      headers: { cookie: jar.header },
+    })
+    jar.take(start)
+    const manual = await follow(jar, start)
+    expect(manual.status).toBe(200)
+    expect(await memberTokens(api)).toHaveLength(1)
+    expect(await optedOut()).toHaveLength(0)
+  })
+})
+
 describe('the chain route', () => {
   it('sends a signed-out browser to sign in, and a browser with no chain home', async () => {
     const signedOut = await env.app.inject({ method: 'GET', url: '/api/oauth/auto' })
@@ -371,21 +422,31 @@ describe('the chain route', () => {
     expect(noChain.headers.location).toBe('/')
   })
 
-  it('only ends on a page of this site', async () => {
+  it("can't be started by a link from elsewhere", async () => {
     await restResource('optiply_api_4')
+    const cookie = await login(env.app, 'member@optiply.nl')
+    const res = await env.app.inject({
+      method: 'GET',
+      url: '/api/oauth/auto?start=1&next=/apps',
+      headers: { cookie },
+    })
+    expect(res.headers.location).toBe('/')
+    expect(res.cookies.find((c) => c.name === 'ow_autoconnect')?.value ?? '').toBe('')
+  })
+
+  it('only ends on a page of this site', async () => {
     for (const next of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '/apps/ok']) {
-      const run = await startChain(`start=1&next=${encodeURIComponent(next)}`, () => ({
-        error: 'login_required',
-      }))
+      const run = await signInAndFollow(next, () => ({ error: 'login_required' }))
       expect(run.authorizes.length, next).toBeGreaterThan(0)
       expect(run.end, next).toBe(next === '/apps/ok' ? '/apps/ok' : '/')
     }
   })
 
   it("doesn't go on with another person's chain", async () => {
-    const started = await startChain('start=1&next=/apps', () => ({ error: 'login_required' }))
-    const chain = started.res.cookies.find((c) => c.name === 'ow_autoconnect')
-    expect(chain, 'the chain is in its cookie').toBeDefined()
+    const { res: signedIn } = await signIn('/apps')
+    const chain = signedIn.cookies.find((c) => c.name === 'ow_autoconnect')
+    expect(chain, 'the sign-in started a chain').toBeDefined()
+    expect(chain).toMatchObject({ path: '/api/oauth', httpOnly: true, sameSite: 'Lax' })
     const adminCookie = await login(env.app, 'admin@optiply.nl')
     const res = await env.app.inject({
       method: 'GET',
