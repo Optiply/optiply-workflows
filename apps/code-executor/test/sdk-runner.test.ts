@@ -259,6 +259,16 @@ describe.skipIf(!available)('the SDK runner', () => {
       level: 'warn',
       message: "Blocked: example.com:443 isn't in this resource's allowed hosts",
     })
+    // Plain http to port 443 (a host allowed for https only) never goes through: its headers would be in cleartext.
+    const cleartext = await python({
+      mode: 'code',
+      code: 'import urllib.request\nreturn urllib.request.urlopen("http://example.com:443/", timeout=5).status',
+      allowedHosts: ['example.com:443'],
+    })
+    expect(cleartext.ok).toBe(false)
+    expect(cleartext.blocked).toEqual([
+      { host: 'example.com:443', reason: "plain http:// to port 443 doesn't go through: use https://" },
+    ])
     const privateRefused = await python({ mode: 'call', method: 'items.list', allowPrivate: false })
     expect(privateRefused.blocked[0]?.reason).toMatch(/is on a private network/)
     const wildcard = await python({

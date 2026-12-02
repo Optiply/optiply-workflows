@@ -316,6 +316,14 @@ export const resourceConfigs = pgTable(
      * Never returned to the browser.
      */
     secrets: text(),
+    /**
+     * The OAuth sign-in settings (consent fingerprint) an admin approved for connecting people's own accounts quietly
+     * when they sign in (session 67). Quiet connects run only while the current settings still have this
+     * fingerprint: any change to them pauses it until an admin approves again. Null: not approved.
+     */
+    autoConnectHash: text(),
+    autoConnectApprovedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    autoConnectApprovedAt: timestamp({ withTimezone: true }),
     updatedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -366,6 +374,27 @@ export const oauthTokens = pgTable(
     index('oauth_tokens_user_idx').on(t.userId),
     check('oauth_tokens_status_ck', sql`${t.status} in ('active', 'reconnect')`),
   ],
+)
+
+/**
+ * People's own accounts not to connect quietly when they sign in (session 67): when someone disconnected their account
+ * on a resource (`retry_after` null: until they connect it again by hand, which removes the row), or a quiet connect
+ * of it failed (`retry_after` set: tried again after then).
+ */
+export const oauthAutoConnectOptouts = pgTable(
+  'oauth_auto_connect_optouts',
+  {
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    resourceConfigId: uuid()
+      .notNull()
+      .references(() => resourceConfigs.id, { onDelete: 'cascade' }),
+    /** Null: the person disconnected it. Set: a quiet connect failed; signing in tries again after this. */
+    retryAfter: timestamp({ withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.resourceConfigId] })],
 )
 
 /** Org-wide values referenced as `{{ configVars.NAME }}`, set per environment. */

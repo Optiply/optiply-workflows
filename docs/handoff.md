@@ -2009,6 +2009,60 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 67 (2026-12-02): resources connect people's accounts when they sign in
+
+The user: "When a user does log in, the resources' connect account should be automatic." Branch
+`feat/auto-connect-on-sign-in` (51 commits, one per step or review fix), PR opened at the end.
+
+1. **How it works.** After an Auth0 sign-in, the OIDC callback (`auth/routes.ts`) starts a chain in a signed cookie
+   (`ow_autoconnect`) and sends the browser to `/api/oauth/auto` (`api/oauth.ts`). Each hop runs the usual connect
+   flow for one eligible resource with `prompt=none` and `response_mode=query`: Auth0's session from the sign-in
+   answers at once, with no screen; the callback stores the tokens (its own grant per resource) and goes back to the
+   chain, which ends on the page the person opened. Tested by hand against production Auth0 first: a `prompt=none`
+   authorize on the sign-in's own domain returns a code with the API audience and `offline_access`, no consent; on
+   the other domain (`login.optiply.com` vs `optiply.eu.auth0.com`) it returns `login_required` (separate sessions).
+   - At most 3 accounts per sign-in (browsers stop at 16–20 redirects; 3 is 13); the rest at the next sign-in.
+   - A failure (a screen needed, another account, an error, a provider that never answers) is held back a day
+     (`oauth_auto_connect_optouts.retry_after`); Disconnect is remembered (`retry_after` null) until a Connect by hand.
+   - The connected account must be the person signed in: the ID token's `email` with `email_verified`.
+   - Every error in the chain is caught; the sign-in always lands on its page.
+2. **Which resources** (`services/auto-connect.ts`, `quietConnectProblem`): per-person OAuth on the sign-in's own
+   origin (authorize, token, revoke URLs), scope with `openid` and `email`, PKCE on, only `audience` (exactly
+   `https://api.optiply.com/internal`) and `prompt` as parameters, no query or fragment on the authorize URL, no
+   control/format/odd-space characters in what the review shows, no SSH tunnel; tokens only to `api.optiply.com` over
+   https (REST/GraphQL/OpenAPI base URL and allowed hosts; an SDK's runner hosts exactly `api.optiply.com:443`, no
+   private network), or BigQuery's Optiply sign-in (token only to Google STS).
+3. **Admin approval** (the user's choice for the review's Medium): quiet connects run only while a config's settings
+   match what an admin approved (`resource_configs.auto_connect_hash`, migration 0054). The resource's "Your account"
+   card shows admins what is approved (fields), the reason when a resource doesn't qualify, Approve / Stop / Withdraw;
+   the approval is bound to the fingerprint the admin was shown (CONFLICT otherwise) and audited. An SDK's approval
+   also covers its setup code, packages, package index and options. Any change pauses it; people stay connected.
+4. **SDK resources included, by the user's choice (an accepted risk):** an SDK's code (snippets, setup code, packages)
+   gets each person's token and can copy it out. Shown options: calls only for auto-connected accounts, a token kept
+   out of the sandbox (TLS-terminating proxy), or the SDK in a follow-up; the user chose no restrictions. The approval
+   dialog says it plainly.
+5. **Hardening that touches every resource:** a connected account's token only over https on queries
+   (`checkTokenScheme`) and in the code exchange, refresh and revocation (`requireHttpsForAccount`), except through an
+   SSH tunnel or, on a private-network resource, to a host whose addresses are all private (`privateHttpTarget`, a DNS
+   check per request, abortable); an SDK's https base URL host goes to the runner as `host:443`, and its proxy refuses
+   plain http to port 443; sign-out at Auth0's `/v2/logout` also on Optiply's own Auth0 domains (`login.optiply.com`
+   has no `end_session_endpoint`).
+6. **Reviews:** both agents, seven full or narrow rounds; every finding fixed (one commit each) or accepted by the user.
+   Accepted, listed as follow-ups in the PR: the SDK token risk (4); the proxy doesn't inspect TLS names inside
+   CONNECT tunnels; the DNS check and the connection resolve separately; custom sign-in forms can send typed
+   passwords over plain http (older); the SDK proxy forwards plain http to port 80 for SDKs that list hosts without
+   a port (older).
+7. **Production (read-only check by the user):** the Optiply SDK and BigQuery resources both qualify as configured;
+   no OAuth resource uses http; the SDK's allowed hosts are empty, so nobody has to reconnect at the deploy.
+   **Nothing connects quietly until** production sign-in moves to `login.optiply.com` (a new `ow-env` version:
+   `OIDC_ISSUER=https://login.optiply.com/`, done with the user after the merge; rollback = the previous version) and
+   an admin approves each resource in its panel.
+8. **Not done:** the approval panel hasn't been seen in a browser (it needs an OIDC sign-in, which the local stack
+   doesn't have); the SDK's token exchange isn't run end to end in tests (the fake provider is plain http on
+   127.0.0.1, which an eligible SDK may not reach); a Safari sign-in with 3 accounts would confirm the redirect count.
+   Checks at the end: server 803 pass / 38 skipped, connectors 438 / 67, db and web pass, typecheck (server,
+   connectors, db, web, code-executor) exits 0, lint at main's 43 warnings.
+
 ## 14. Session 66 (2026-12-01): a wider runs list; the customer companies proposal (paused)
 
 Ran beside session 65; both sessions' notes are in this branch's single handoff commit (the branch was rewritten
@@ -3051,8 +3105,14 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 
 ## 15. How to start the next session
 
-**Session 66 (2026-12-01):** the run panel's runs list can be widened (§14 "Session 66"; PR from
-`feat/run-list-resize`). The customer companies / permissions proposal is paused; its details are private (the Claude
+**Session 67 (2026-12-02):** resources connect people's own accounts when they sign in, admin-approved (§14
+"Session 67"; PR from `feat/auto-connect-on-sign-in`). After the merge and its deploy: move production sign-in to
+`login.optiply.com` (new `ow-env` version, with the user), then an admin approves the SDK and BigQuery resources in
+their panels; check a sign-in connects them (and one in Safari). Follow-ups are listed in the PR.
+
+**Session 66 (2026-12-01):** the run panel's runs list can be widened (§14 "Session 66"): PR #26 merged as
+`dd3f1f7`, for the weekday 18:00 deploy of 2026-12-01 (rollback `9f04572`; a dump taken before it:
+`gs://optiply-workflows-backups/ow-2026-12-01T1324-pre-dd3f1f7.dump`). Check that the deploy landed. The customer companies / permissions proposal is paused; its details are private (the Claude
 Doc and the plan file named in §14 "Session 66"). Ask what's next.
 
 **Session 65 (2026-12-01):** no code. Production's SDK resource's setup code changed (details private, §14 "Session

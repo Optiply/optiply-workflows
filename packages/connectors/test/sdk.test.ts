@@ -97,7 +97,8 @@ describe('the SDK connector', () => {
         options: { tenant: 'x' },
         secrets: {},
       },
-      allowedHosts: ['api.acme.com'],
+      // The base URL's host, https on 443 only.
+      allowedHosts: ['api.acme.com:443'],
       allowPrivate: false,
     })
     expect(result.data).toEqual({ echoed: '[REDACTED]' })
@@ -314,6 +315,11 @@ describe('the SDK connector', () => {
       '*.acme.com',
     ])
     expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: undefined })).toEqual([])
+    // An https base URL without a port: 443 only (the proxy would otherwise also pass plain http on 80).
+    expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: 'https://api.optiply.com' })).toEqual([
+      'api.optiply.com:443',
+    ])
+    expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: 'http://api.acme.com' })).toEqual(['api.acme.com'])
     expect(() => sdkConnector.configSchema.parse({ auth: { type: 'apiKey', name: 'x' } })).toThrow(
       /An SDK signs in/,
     )

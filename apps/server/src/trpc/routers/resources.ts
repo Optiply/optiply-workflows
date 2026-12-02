@@ -36,10 +36,12 @@ import {
   type Db,
   environments,
   GRAPHQL_RESOURCE_SLUG,
+  oauthAutoConnectOptouts,
   oauthTokens,
   permissions,
   REST_API_RESOURCE_SLUG,
   type Resource,
+  type ResourceConfig,
   resourceConfigs,
   resources,
 } from '@ow/db'
@@ -48,6 +50,16 @@ import { TRPCError } from '@trpc/server'
 import { and, asc, count, eq, isNotNull, sql } from 'drizzle-orm'
 import { v7 as uuidv7 } from 'uuid'
 import { z } from 'zod'
+import {
+  approvalFingerprint,
+  onlyOptiply,
+  type QuietConnectSummary,
+  quietConnectApproved,
+  quietConnectProblem,
+  quietConnectSummary,
+  signInOriginOf,
+  signsInAtOptiply,
+} from '../../services/auto-connect'
 import { awsIdentityView, awsSettingsProblem } from '../../services/aws'
 import {
   type CustomFlowStatus,
@@ -443,6 +455,45 @@ async function oauthTarget(
 
 function levelsByEnv(access: Access, resource: Resource, envIds: string[]) {
   return Object.fromEntries(envIds.map((e) => [e, access.level(resource, e)]))
+}
+
+/** Whether a per-user config can, and may, connect people's accounts when they sign in (see `autoConnectApproval`). */
+function autoConnectState(
+  ctx: Pick<Context, 'config'>,
+  type: string,
+  row: ResourceConfig,
+  /** For admins: what approving would approve (the settings' fingerprint, sent back with the approval). */
+  forAdmin = false,
+): AutoConnectState {
+  const origin = ctx.config.oidcEnabled ? signInOriginOf(ctx.config.OIDC_ISSUER) : undefined
+  const settings = effectiveConfig(row)
+  const eligible = !!origin && onlyOptiply(type, settings, origin)
+  const approved = quietConnectApproved(type, row)
+  const summary = forAdmin ? quietConnectSummary(type, settings) : null
+  // For admins, on a resource signing people in where Optiply Workflows does: why it doesn't qualify.
+  const problem =
+    forAdmin && origin && !eligible && signsInAtOptiply(type, settings, origin)
+      ? quietConnectProblem(type, settings, origin)
+      : null
+  return {
+    eligible,
+    approved,
+    // What actually happens: approved settings that still qualify.
+    active: approved && eligible,
+    changed: row.autoConnectHash !== null && !approved,
+    review: summary && { fingerprint: approvalFingerprint(type, settings)!, ...summary },
+    problem,
+  }
+}
+
+interface AutoConnectState {
+  eligible: boolean
+  approved: boolean
+  active: boolean
+  changed: boolean
+  review: (QuietConnectSummary & { fingerprint: string }) | null
+  /** Admins only: why a resource signing in where Optiply Workflows does can't connect automatically. */
+  problem: string | null
 }
 
 export const resourcesRouter = router({
@@ -936,6 +987,12 @@ export const resourcesRouter = router({
       canConnect: boolean
       /** Per-user resources, for people with Edit: how many people have connected. */
       connectedPeople: number | null
+      /**
+       * Per-user resources: connecting people's accounts when they sign in (session 67). `eligible`: its tokens only
+       * reach Optiply through the sign-in's own provider; `approved`: an admin approved the current settings;
+       * `changed`: an admin approved earlier settings (paused until approved again).
+       */
+      autoConnect: AutoConnectState | null
     }[] = []
     for (const environmentId of envIds) {
       const level = access.level(resource, environmentId)
@@ -949,6 +1006,7 @@ export const resourcesRouter = router({
           connection: null,
           canConnect: false,
           connectedPeople: null,
+          autoConnect: null,
         })
         continue
       }
@@ -968,10 +1026,69 @@ export const resourcesRouter = router({
         connection: await connectionStatus(ctx.db, row.id, shared ? null : ctx.user.id, consent),
         canConnect: shared ? atLeast(level, 'edit') : true,
         connectedPeople,
+        autoConnect: shared ? null : autoConnectState(ctx, resource.type, row, ctx.user.isAdmin),
       })
     }
     return { redirectUri: oauthRedirectUri(ctx.config), environments }
   }),
+
+  /**
+   * Approves (or withdraws) connecting people's own accounts on this resource quietly when they sign in (session 67):
+   * admins only, since it reaches everyone's account with no click. Approves the current OAuth settings: any change to
+   * them pauses it until approved again. Only for resources whose tokens reach nothing but Optiply through the
+   * sign-in's own provider.
+   */
+  autoConnectApproval: authedProcedure
+    .input(
+      z.object({
+        resourceId: Id,
+        environmentId: Id,
+        approved: z.boolean(),
+        /** Approving: the settings' fingerprint the admin was shown; refused if they changed since. */
+        fingerprint: z.string().max(200).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!ctx.user.isAdmin) throw new TRPCError({ code: 'FORBIDDEN', message: 'Only admins approve this' })
+      const [resource] = await ctx.db.select().from(resources).where(eq(resources.id, input.resourceId))
+      if (!resource) throw new TRPCError({ code: 'NOT_FOUND', message: 'Resource not found' })
+      const row = await getConfigRow(ctx.db, resource.id, input.environmentId)
+      if (!row)
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'This resource is not set up in this environment',
+        })
+      if (input.approved && !autoConnectState(ctx, resource.type, row)?.eligible) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message:
+            "This resource can't connect accounts on its own: it must sign each person in through the same provider as Optiply Workflows (asking for openid and email), and send tokens only to Optiply's API over https.",
+        })
+      }
+      const fingerprint = input.approved ? approvalFingerprint(resource.type, effectiveConfig(row)) : null
+      if (input.approved && input.fingerprint !== fingerprint) {
+        throw new TRPCError({
+          code: 'CONFLICT',
+          message: 'The settings changed since you opened this page. Look at them again before approving.',
+        })
+      }
+      await ctx.db
+        .update(resourceConfigs)
+        .set({
+          autoConnectHash: fingerprint,
+          autoConnectApprovedBy: input.approved ? ctx.user.id : null,
+          autoConnectApprovedAt: input.approved ? new Date() : null,
+        })
+        .where(eq(resourceConfigs.id, row.id))
+      await ctx.audit({
+        action: input.approved ? 'resource.auto_connect_approved' : 'resource.auto_connect_withdrawn',
+        objectType: 'resource',
+        objectId: resource.id,
+        environmentId: input.environmentId,
+        metadata: input.approved ? { fingerprint } : { previous: row.autoConnectHash },
+      })
+      return { approved: input.approved }
+    }),
 
   /**
    * Disconnects the shared account (Edit) or the user's own (Use, or through `appId` like connecting): revoked at the
@@ -997,6 +1114,16 @@ export const resourcesRouter = router({
         allowPrivateNetwork: target.allowPrivateNetwork,
         consent: authFingerprint(target.resource.type, effectiveConfig(target.config)),
       })
+      // One's own account disconnected stays so: signing in doesn't connect it again (until a Connect by hand).
+      if (target.userId !== null) {
+        await ctx.db
+          .insert(oauthAutoConnectOptouts)
+          .values({ userId: target.userId, resourceConfigId: target.config.id, retryAfter: null })
+          .onConflictDoUpdate({
+            target: [oauthAutoConnectOptouts.userId, oauthAutoConnectOptouts.resourceConfigId],
+            set: { retryAfter: null },
+          })
+      }
       if (removed) {
         await ctx.audit({
           action: 'resource.oauth_disconnected',

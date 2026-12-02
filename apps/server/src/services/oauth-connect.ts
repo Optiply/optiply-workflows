@@ -160,7 +160,51 @@ export interface PendingConnect {
   userId: string
   /** The consent settings at the start: if they change before the callback, the code is for other settings. */
   consent: string
+  /** A quiet connect after signing in (`prompt=none`): the callback goes on with the chain, showing no page. */
+  silent?: true
 }
+
+/** The chain of quiet connects after signing in (`/api/oauth/auto`), in a signed cookie at the pending cookies' path. */
+export interface AutoConnectChain {
+  /** Who signed in: another person's session doesn't go on with it. */
+  userId: string
+  /** The page they opened, where the chain ends. */
+  next?: string
+  /** The resource configs tried, each once whatever came of it. */
+  tried: string[]
+  /** How many went to the provider (what the redirect limit counts; one failing before it doesn't). */
+  sent?: number
+  /**
+   * The quiet connect under way: its state and config. Only a callback with this state goes back to the chain (a
+   * manual Connect's never does), and a failure holds this config back.
+   */
+  current?: { state: string; configId: string }
+}
+
+export const AUTO_CONNECT_COOKIE = 'ow_autoconnect'
+
+/**
+ * The chain cookie's options (the pending cookies' path): only the sign-in sets a new chain, so a link from elsewhere
+ * can't start one.
+ */
+export function autoConnectCookieOptions(config: Pick<Config, 'secureCookies'>) {
+  return {
+    path: PENDING_COOKIE_PATH,
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: config.secureCookies,
+  }
+}
+/**
+ * A sign-in connects this many accounts at most: browsers give up after a run of redirects (Chrome and Firefox at 20,
+ * Safari possibly at 16), and the sign-in takes 4 (to the provider, back, to the chain, to the page) and each account 3
+ * (to the provider, back to the callback, back to the chain): 13 with 3 accounts, room for the provider's own hops
+ * (`/authorize/resume`, a tenant Action). The rest connect at the next sign-in.
+ */
+export const AUTO_CONNECT_MAX = 3
+
+/** A quiet connect that failed (a screen needed, another account, an error) isn't tried again for this long. */
+export const AUTO_CONNECT_RETRY_MS = 24 * 60 * 60 * 1000
 
 export const PENDING_COOKIE_PREFIX = 'ow_oauth_'
 export const PENDING_COOKIE_PATH = '/api/oauth'

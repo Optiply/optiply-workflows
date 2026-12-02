@@ -1669,3 +1669,35 @@ folder holds queries, transformers and variables) over folders per section.
   HTML5 drag and drop (items onto folders or sections; folders onto folders to reorder); folded state per app in
   localStorage, unfolded when an item inside is opened.
 - **Retool import:** each datasource's, State's and Function's `folder` (a `/` becomes `-`).
+
+## 2.49 Connecting people's accounts when they sign in (session 67)
+
+The user asked that resources' "Connect account" happen automatically when someone signs in.
+
+- **Flow:** the OIDC callback (`apps/server/src/auth/routes.ts`) starts a chain in a signed cookie
+  (`ow_autoconnect`, path `/api/oauth`, 10 minutes) when the person has accounts to connect, and redirects to
+  `/api/oauth/auto` (`apps/server/src/api/oauth.ts`). Each hop runs M9's connect flow for one resource with
+  `prompt=none` and `response_mode=query`: the provider's session from the sign-in answers without a screen, each
+  resource gets its own grant (a refresh token shared between resources would break under Auth0's rotation). The
+  callback, for a quiet connect, never shows the popup page: it goes back to the chain, which ends on `next`. Only a
+  callback whose state is the chain's current one goes back to it; a manual Connect ends on its own page.
+- **Limits:** 3 provider trips per sign-in (redirect limits); a failed quiet connect is held back a day, written
+  before the redirect (`oauth_auto_connect_optouts.retry_after`); Disconnect writes an opt-out (`retry_after` null),
+  removed by a Connect by hand. The stored account must be the person signed in (the ID token's verified email,
+  `TokenSet.verifiedEmail`).
+- **Eligibility** (`apps/server/src/services/auto-connect.ts`, `quietConnectProblem`): per-person OAuth on the
+  sign-in issuer's origin; `openid` and `email`; PKCE; authorize parameters `audience` (exactly
+  `https://api.optiply.com/internal`) and `prompt` only; no query or fragment on the authorize URL; no control, format
+  or non-plain space characters in what the review shows; no SSH; tokens only to `api.optiply.com` over https (an
+  SDK: runner hosts exactly `api.optiply.com:443`, no private network), or BigQuery's Optiply sign-in. Checked when
+  listing, at the start and before the code exchange.
+- **Approval:** an admin approves a config's settings (`resource_configs.auto_connect_hash`: the consent fingerprint,
+  plus an SDK's code: setup, packages, package index, options); quiet connects run only while they match. The panel
+  shows admins the settings as fields and why a resource doesn't qualify; the approval carries the fingerprint the
+  admin was shown. An SDK's code gets each person's token (the user's accepted risk), and its approval says so.
+- **https for connected accounts:** queries (`checkTokenScheme`, first request of `send()`, after the host check) and
+  the code exchange, refresh and revocation (`requireHttpsForAccount`) refuse http, except through an SSH tunnel or,
+  with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`). The SDK runner gets
+  an https base URL's host as `host:443`, and its proxy refuses plain http to port 443.
+- **Production:** needs the sign-in issuer on the same domain as the resources (`login.optiply.com`); Auth0 keeps a
+  separate session per domain.

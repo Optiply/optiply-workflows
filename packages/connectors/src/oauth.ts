@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Agent, type Dispatcher, fetch, Headers, type Response } from 'undici'
-import { networkError } from './http'
-import { guardedLookup, isPrivateAddress } from './net-guard'
+import { networkError, privateTarget } from './http'
+import { guardedLookup, isPrivateAddress, type LookupAll } from './net-guard'
 import type { OAuthProviderId } from './oauth-presets'
 import { ConnectorError } from './types'
 
@@ -29,6 +29,11 @@ export interface TokenSet {
   scope: string | null
   /** Who was connected, for display: an email, a workspace name… Null when the response doesn't say. */
   account: string | null
+  /**
+   * The ID token's `email` when its `email_verified` is true (an identity, unlike `account`'s display label, which
+   * falls back to a name). Null or absent otherwise.
+   */
+  verifiedEmail?: string | null
 }
 
 export interface TokenRequestOptions {
@@ -38,6 +43,25 @@ export interface TokenRequestOptions {
   /** Used instead of the module's shared agents (the REST connector passes its client's). */
   dispatcher?: Dispatcher
   now?: Date
+  /** How a token URL's name is resolved for the https rule (`requireHttpsForAccount`); tests pass their own. */
+  lookup?: LookupAll
+}
+
+/**
+ * A connected account's grant (the code exchange, refreshes, revocation) goes only over https: the code, the PKCE
+ * verifier, the refresh token and any client secret in cleartext would let anyone on the path take the account. On a
+ * resource allowed to reach private networks, http to a host that is private by where it is (an IP literal, or every
+ * address a name resolves to) is still allowed: a local stand-in.
+ */
+async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Promise<void> {
+  if (url.protocol === 'https:') return
+  if (
+    opts.allowPrivateNetwork &&
+    (await privateTarget(url, { ...(opts.lookup && { lookup: opts.lookup }), signal: opts.signal }))
+  ) {
+    return
+  }
+  throw new ConnectorError('blocked', "A connected account's tokens are only exchanged over https")
 }
 
 /** The provider no longer accepts the grant (revoked, expired, or a rotated refresh token reused): reconnect. */
@@ -66,10 +90,25 @@ export function createState(): string {
  */
 export function buildAuthorizeUrl(
   auth: AuthorizationCodeSettings,
-  opts: { redirectUri: string; state: string; codeChallenge?: string },
+  opts: {
+    redirectUri: string
+    state: string
+    codeChallenge?: string
+    /**
+     * `none`: the provider answers at once, without a screen (a sign-in or consent it would need is an error), back
+     * at the redirect URI as a GET (`response_mode=query`, whatever the resource's own parameters ask).
+     */
+    prompt?: 'none'
+  },
 ): URL {
   const url = new URL(auth.authorizeUrl)
   for (const { key, value } of auth.authorizeParams) if (key) url.searchParams.set(key, value)
+  // After the resource's own parameters: a quiet connect replaces a `prompt=consent` they ask for.
+  if (opts.prompt) {
+    url.searchParams.set('prompt', opts.prompt)
+    // A `web_message` or `form_post` answer would strand the browser: the callback takes a GET with the code.
+    url.searchParams.set('response_mode', 'query')
+  }
   url.searchParams.set('response_type', 'code')
   url.searchParams.set('client_id', auth.clientId)
   url.searchParams.set('redirect_uri', opts.redirectUri)
@@ -99,7 +138,7 @@ export async function exchangeCode(
     redirect_uri: grant.redirectUri,
   })
   if (grant.codeVerifier) form.set('code_verifier', grant.codeVerifier)
-  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts)
+  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts, true)
   return parseTokenSet(auth.provider, body, opts.now ?? new Date())
 }
 
@@ -116,7 +155,7 @@ export async function refreshAccessToken(
   const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken })
   // Entra ID wants the scopes again on a refresh; elsewhere the original grant's scopes apply.
   if (auth.provider === 'microsoft' && auth.scope.trim()) form.set('scope', auth.scope.trim())
-  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts)
+  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts, true)
   const tokens = parseTokenSet(auth.provider, body, opts.now ?? new Date())
   return { ...tokens, refreshToken: tokens.refreshToken ?? refreshToken }
 }
@@ -215,6 +254,7 @@ export async function revokeToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
+  await requireHttpsForAccount(url, opts)
   const form = new URLSearchParams({ token: token.value, token_type_hint: token.type })
   const headers = clientRequest(form, { ...auth, clientSecret })
   let res: Response
@@ -251,6 +291,8 @@ async function requestToken(
   form: URLSearchParams,
   client: OAuthClient,
   opts: TokenRequestOptions,
+  /** A connected account's grant (code exchange, refresh): https only (`requireHttpsForAccount`). */
+  account = false,
 ): Promise<Record<string, unknown>> {
   const headers = clientRequest(form, client)
 
@@ -262,6 +304,7 @@ async function requestToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
+  if (account) await requireHttpsForAccount(url, opts)
   const dispatcher = opts.dispatcher ?? sharedAgent(opts.allowPrivateNetwork)
 
   // Redirects are followed by hand, and only on the same origin: the request carries the client secret, and a
@@ -337,6 +380,7 @@ export function parseTokenSet(provider: OAuthProviderId, body: Record<string, un
     throw new ConnectorError('http', 'OAuth2 token response has no access_token')
   }
   const expiresIn = Number(source.expires_in)
+  const verifiedEmail = verifiedEmailOf(body)
   return {
     accessToken,
     refreshToken:
@@ -347,6 +391,23 @@ export function parseTokenSet(provider: OAuthProviderId, body: Record<string, un
         : null,
     scope: typeof source.scope === 'string' ? source.scope : null,
     account: accountOf(provider, body),
+    ...(verifiedEmail && { verifiedEmail }),
+  }
+}
+
+/**
+ * The ID token's email, when the provider says it's verified. Read without checking the signature, like `accountOf`:
+ * it came straight from the token endpoint over the connection we opened.
+ */
+function verifiedEmailOf(body: Record<string, unknown>): string | null {
+  if (typeof body.id_token !== 'string') return null
+  try {
+    const claims = JSON.parse(Buffer.from(body.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'))
+    return typeof claims?.email === 'string' && claims.email && claims.email_verified === true
+      ? claims.email
+      : null
+  } catch {
+    return null
   }
 }
 

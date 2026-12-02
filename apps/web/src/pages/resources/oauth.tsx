@@ -1,5 +1,6 @@
 import { fillPlaceholders, type OAuthProviderId, oauthPresets } from '@ow/connectors/oauth-presets'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import { ExternalLink, KeyRound } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { confirmDialog } from '@/components/confirm'
@@ -9,6 +10,8 @@ import { useTRPC } from '@/lib/trpc'
 import { type KeyValue, KeyValueEditor, type ResourceDetail } from './shared'
 
 type Auth = { type: string; [key: string]: unknown }
+
+const appRoute = getRouteApi('/app')
 
 const PROVIDER_ORDER: OAuthProviderId[] = ['custom', 'google', 'hubspot', 'slack', 'microsoft']
 const providerLabel = (id: OAuthProviderId) => (id === 'custom' ? 'Other (custom)' : oauthPresets[id].label)
@@ -349,6 +352,15 @@ export function OAuthConnections({
         </p>
       )}
 
+      {env.autoConnect && (
+        <AutoConnect
+          state={env.autoConnect}
+          resourceId={resource.id}
+          environmentId={environmentId}
+          onChange={refresh}
+        />
+      )}
+
       {env.canConnect ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="primary" loading={connect.isPending} onClick={() => connect.mutate()}>
@@ -389,5 +401,163 @@ export function OAuthConnections({
       )}
       <ErrorNote error={disconnect.error} />
     </Card>
+  )
+}
+
+/** What the panel gets about connecting people's accounts when they sign in (resources.oauthConnections). */
+interface AutoConnectState {
+  eligible: boolean
+  approved: boolean
+  active: boolean
+  changed: boolean
+  /** Admins only: what approving approves. */
+  review: {
+    fingerprint: string
+    provider: string
+    authorizeUrl: string
+    authorizeParams: string[]
+    clientId: string
+    scope: string
+    audience: string | null
+    sendsTo: string[]
+    codeGetsToken: boolean
+  } | null
+  /** Admins only: why a resource signing in where Optiply Workflows does can't connect automatically. */
+  problem: string | null
+}
+
+/**
+ * The confirmation: fixed words only. What is approved is shown as fields on the page (`ReviewFields`), so no setting an
+ * editor writes can lay out text in the question (fake lines, or real ones pushed out of view).
+ */
+function approvalQuestion(codeGetsToken: boolean): string {
+  return [
+    'Connect everyone’s own Optiply account to this resource when they sign in, with the settings shown on the page, without asking them?',
+    '',
+    'From then on, any app or query on this resource, whoever wrote it, acts as the person who opens or runs it, with their account.',
+    ...(codeGetsToken
+      ? [
+          '',
+          'This is an SDK: its setup code, its installed packages and its code snippets get each person’s token itself. Anyone who can write a snippet or app query on this resource, or change its code or packages, can use that token or copy it out, for everyone it connects.',
+        ]
+      : []),
+    '',
+    'Any change to the settings shown pauses it until an admin approves again.',
+  ].join('\n')
+}
+
+/**
+ * What approving approves, one field per row: values wrap as plain text (line breaks and runs of spaces collapse), so a
+ * value can't pose as another row.
+ */
+function ReviewFields({ review }: { review: NonNullable<AutoConnectState['review']> }) {
+  const rows: [string, string][] = [
+    ['Signs in at', review.authorizeUrl],
+    ['Parameters', review.authorizeParams.join(', ') || '(none)'],
+    ['Client', review.clientId],
+    ['Asks for', review.scope || '(no scopes)'],
+    ['For the API', review.audience ?? '(none)'],
+    ['Sends tokens to', review.sendsTo.join(', ')],
+  ]
+  return (
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted">{label}</dt>
+          <dd className="font-mono break-all whitespace-normal">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/**
+ * Connecting people's own accounts quietly when they sign in (session 67): whether it's on here, and for admins what
+ * approving approves, the approval of the current settings (any change pauses it until approved again), withdrawing
+ * it, and why a resource signing in where Optiply Workflows does can't.
+ */
+function AutoConnect({
+  state,
+  resourceId,
+  environmentId,
+  onChange,
+}: {
+  state: AutoConnectState
+  resourceId: string
+  environmentId: string
+  onChange: () => Promise<void>
+}) {
+  const trpc = useTRPC()
+  const { me } = appRoute.useRouteContext()
+  // Refused too (the settings changed meanwhile, or no longer qualify): reloaded, so the admin sees what's there now.
+  const approval = useMutation(
+    trpc.resources.autoConnectApproval.mutationOptions({ onSuccess: onChange, onError: () => onChange() }),
+  )
+  // An approval on record, for the current settings or earlier ones: an admin can always withdraw it.
+  const onRecord = state.approved || state.changed
+  // Kept while a refused approval's error is there, or to tell an admin why it can't.
+  if (!state.eligible && !onRecord && !approval.error && !state.problem) return null
+  const text =
+    !state.eligible && !onRecord
+      ? 'These settings can’t connect people’s accounts automatically.'
+      : state.active
+        ? 'Connects automatically when people sign in: an admin approved these settings.'
+        : state.approved
+          ? 'Automatic connecting is paused: these settings no longer qualify.'
+          : state.changed
+            ? state.review?.codeGetsToken
+              ? 'Automatic connecting is paused: its sign-in settings, setup code or packages changed since an admin approved them.'
+              : 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
+            : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
+  const review = state.review
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
+      <p className="text-sm text-muted">{text}</p>
+      {state.problem && <p className="text-sm text-muted">{state.problem}</p>}
+      {me.isAdmin && state.changed && !state.eligible && !state.problem && (
+        <p className="text-sm text-muted">The new settings can’t connect automatically.</p>
+      )}
+      {me.isAdmin && review && state.eligible && <ReviewFields review={review} />}
+      {me.isAdmin && review?.codeGetsToken && state.eligible && (
+        <p className="text-xs text-muted">
+          An SDK’s setup code, installed packages and code snippets get each person’s token itself.
+        </p>
+      )}
+      {me.isAdmin && (
+        <div className="flex flex-wrap items-center gap-2">
+          {state.eligible && !state.approved && review && (
+            <Button
+              loading={approval.isPending}
+              onClick={async () => {
+                if (
+                  await confirmDialog(approvalQuestion(review.codeGetsToken), {
+                    title: 'Connect accounts automatically?',
+                    confirm: 'Approve',
+                  })
+                ) {
+                  approval.mutate({
+                    resourceId,
+                    environmentId,
+                    approved: true,
+                    fingerprint: review.fingerprint,
+                  })
+                }
+              }}
+            >
+              {state.changed ? 'Approve the new settings' : 'Approve connecting automatically'}
+            </Button>
+          )}
+          {onRecord && (
+            <Button
+              loading={approval.isPending}
+              onClick={() => approval.mutate({ resourceId, environmentId, approved: false })}
+            >
+              {state.approved ? 'Stop connecting automatically' : 'Withdraw the earlier approval'}
+            </Button>
+          )}
+        </div>
+      )}
+      <ErrorNote error={approval.error} />
+    </div>
   )
 }

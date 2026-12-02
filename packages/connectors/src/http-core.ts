@@ -2,8 +2,14 @@ import { isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { renderJson, renderTemplate, renderText } from '@ow/expressions'
 import { Agent, type buildConnector, FormData, fetch, Headers, type Response } from 'undici'
-import { networkError, readBody } from './http'
-import { guardedLookup, guardedLookupExcept, hostMatches, isPrivateAddress } from './net-guard'
+import { networkError, privateTarget, readBody } from './http'
+import {
+  guardedLookup,
+  guardedLookupExcept,
+  hostMatches,
+  isPrivateAddress,
+  type LookupAll,
+} from './net-guard'
 import { clientCredentialsToken } from './oauth'
 import type { RestConfig, RestQuery, RestSecrets } from './rest'
 import { sshConnectionError, tunnelFor } from './ssh/client'
@@ -284,6 +290,25 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
 }
 
 /**
+ * A connected account's token (OAuth sign-in) goes only over https: not in cleartext to an http URL a query names.
+ * Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
+ * SSH tunnel, or on a resource allowed to reach private networks (an admin's choice: a local stand-in) to a host that
+ * is private by where it is (an IP literal, or every address a name resolves to), http is still allowed; a public host
+ * never, whatever its name.
+ */
+export async function checkTokenScheme(
+  client: Pick<HttpClient, 'config'>,
+  url: URL,
+  opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
+): Promise<void> {
+  const { config } = client
+  if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
+  if (config.ssh !== undefined) return
+  if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return
+  throw new ConnectorError('blocked', "A connected account's token is only sent over https")
+}
+
+/**
  * Queries may only reach the base URL's host and `allowedHosts` (or any public host, for the built-in REST API), over
  * http(s).
  */
@@ -344,6 +369,9 @@ async function send(
         `${previous.host} redirected to ${current.origin}${current.pathname}. ${err.message}`,
       )
     }
+    // The token's request (the first; a hop to another origin drops it), once its host is one it may reach: no
+    // lookup of a name the resource may not reach at all.
+    if (hop === 0) await checkTokenScheme(client, current, { signal })
     let res: Response
     try {
       res = await fetch(current, {

@@ -91,3 +91,81 @@ export function hostMatches(hostname: string, pattern: string): boolean {
   if (p.startsWith('*.')) return host.endsWith(p.slice(1))
   return host === p
 }
+
+/** How `privateHttpTarget` resolves a name: every address it has. Tests pass their own. */
+export type LookupAll = (hostname: string) => Promise<{ address: string }[]>
+
+const lookupAll: LookupAll = (hostname) =>
+  new Promise((resolve, reject) =>
+    dnsLookup(hostname, { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses))),
+  )
+
+/**
+ * An address credentials may reach over plain http: a private one (loopback, private ranges, link-local, ULA), but
+ * not NAT64's 64:ff9b::/96, which reaches the public internet on networks that have it.
+ */
+function privateForCredentials(address: string): boolean {
+  const host = address.replace(/^\[|\]$/g, '').toLowerCase()
+  if (/^64:ff9b:/.test(host)) return false
+  return isPrivateAddress(host)
+}
+
+/**
+ * Whether a host is on a private network, by where it actually is: an IP literal as it is, a name by every address it
+ * resolves to (one public, and it isn't; one that doesn't resolve throws `HostLookupError`). What sending credentials over plain http needs on a resource
+ * allowed to reach private networks: a name alone (`internal-api`, `ai`) says nothing about where it goes.
+ */
+export async function privateHttpTarget(
+  hostname: string,
+  opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (isIP(host)) return privateForCredentials(host)
+  // Looked up for each request, not cached: a cached "private" would outlive a DNS change to a public address
+  // (only http requests with a connected account's token on private-network resources pay for it).
+  try {
+    // A request already cancelled starts no lookup (one left running would reject with nothing to handle it).
+    opts.signal?.throwIfAborted()
+    const addresses = await abortable((opts.lookup ?? lookupAll)(host), opts.signal)
+    return addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
+  } catch (err) {
+    // The query's own timeout or cancel ends the wait, as it would the request's.
+    if (opts.signal?.aborted) throw opts.signal.reason
+    // A name that doesn't resolve (a stopped container, a typo) is that, not an https problem: the caller says so.
+    throw new HostLookupError(host, err)
+  }
+}
+
+/** The name behind an http URL couldn't be looked up; `cause` is the resolver's error (`ENOTFOUND`…). */
+export class HostLookupError extends Error {
+  override name = 'HostLookupError'
+  constructor(
+    readonly host: string,
+    override readonly cause: unknown,
+  ) {
+    super(`Could not look up ${host}`)
+  }
+}
+
+/** `promise`, unless `signal` aborts first (with its reason). */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise
+  // Handled whatever happens: if the signal wins, the lookup may still reject later, and an unhandled rejection ends
+  // the process.
+  promise.catch(() => {})
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}

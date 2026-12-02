@@ -1,3 +1,4 @@
+import { OPTIPLY_LOGIN_URLS } from '@ow/connectors'
 import { type Db, users } from '@ow/db'
 import { eq } from 'drizzle-orm'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
@@ -5,10 +6,17 @@ import * as oidc from 'openid-client'
 import { z } from 'zod'
 import { recordAudit } from '../audit'
 import { type Config, isGoogle } from '../config'
+import { autoConnectTargets } from '../services/auto-connect'
+import {
+  AUTO_CONNECT_COOKIE,
+  type AutoConnectChain,
+  autoConnectCookieOptions,
+  PENDING_MAX_AGE_S,
+} from '../services/oauth-connect'
 import { notifyAdminsOfRequest, provisionUser, SignInRefused, signInDecision } from '../services/users'
 import { safeNextPath } from './next-path'
 import { verifyPassword } from './password'
-import { createSession, deleteSession, SESSION_COOKIE } from './sessions'
+import { createSession, deleteSession, lookupSession, SESSION_COOKIE } from './sessions'
 
 const OIDC_STATE_COOKIE = 'ow_oidc'
 
@@ -39,10 +47,11 @@ function oidcClient(config: Config) {
 
 /**
  * Where signing out sends the browser so the provider's own session ends too (else Sign in lets the person straight
- * back in): its end_session_endpoint (OIDC RP-initiated logout), or Auth0's /v2/logout; none for Google.
+ * back in): its end_session_endpoint (OIDC RP-initiated logout), or Auth0's /v2/logout (an `*.auth0.com` tenant, or
+ * one of Optiply's own Auth0 domains: login.optiply.com doesn't advertise an end_session_endpoint); none for Google.
  */
-async function providerLogoutUrl(
-  config: Config,
+export async function providerLogoutUrl(
+  config: Pick<Config, 'OIDC_ISSUER' | 'OIDC_CLIENT_ID' | 'PUBLIC_URL'>,
   getOidc: () => Promise<oidc.Configuration>,
 ): Promise<string | null> {
   if (isGoogle(config.OIDC_ISSUER)) return null
@@ -59,13 +68,20 @@ async function providerLogoutUrl(
     // The provider unreachable: its session stays, ours is gone anyway.
     return null
   }
-  if (/\.auth0\.com$/.test(new URL(config.OIDC_ISSUER).hostname)) {
+  if (isAuth0(config.OIDC_ISSUER)) {
     const url = new URL('/v2/logout', config.OIDC_ISSUER)
     url.searchParams.set('client_id', config.OIDC_CLIENT_ID!)
     url.searchParams.set('returnTo', returnTo)
     return url.toString()
   }
   return null
+}
+
+/** An Auth0 tenant: by its Auth0 name, or one of Optiply's Auth0 sign-in domains (a custom domain, login.optiply.com). */
+function isAuth0(issuer: string): boolean {
+  const url = new URL(issuer)
+  if (/\.auth0\.com$/.test(url.hostname)) return true
+  return url.protocol === 'https:' && OPTIPLY_LOGIN_URLS.some((known) => new URL(known).host === url.host)
 }
 
 export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: Config }) {
@@ -91,6 +107,19 @@ export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: C
     const { token, expiresAt } = await createSession(db, userId, config.SESSION_TTL_HOURS, meta(req))
     reply.setCookie(SESSION_COOKIE, token, { ...cookieBase, expires: expiresAt })
     await recordAudit(db, { actorUserId: userId, action: 'auth.login', metadata: { method }, ...meta(req) })
+    return token
+  }
+
+  /** Whether the person has own accounts to connect quietly after this sign-in; a failure never stops the sign-in. */
+  async function hasAccountsToConnect(sessionToken: string): Promise<boolean> {
+    try {
+      const user = await lookupSession(db, sessionToken)
+      if (!user) return false
+      return (await autoConnectTargets(db, config.keyring, user, config.OIDC_ISSUER)).length > 0
+    } catch (err) {
+      app.log.error({ err }, 'Listing the accounts to connect after sign-in failed')
+      return false
+    }
   }
 
   app.get('/api/auth/oidc/start', async (req, reply) => {
@@ -207,7 +236,18 @@ export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: C
       return reply.redirect(keepNext('/login?pending=1'))
     }
     if (user.status !== 'active') return fail('Your request to use Optiply Workflows was not approved')
-    await startSession(req, reply, user.id, 'oidc')
+    const sessionToken = await startSession(req, reply, user.id, 'oidc')
+    // Their own accounts on resources signing in at the same provider connect now, quietly (session 67).
+    // The chain starts here only, in its signed cookie: a link from elsewhere can't start one.
+    if (await hasAccountsToConnect(sessionToken)) {
+      const chain: AutoConnectChain = { userId: user.id, ...(next && { next }), tried: [] }
+      reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), {
+        ...autoConnectCookieOptions(config),
+        maxAge: PENDING_MAX_AGE_S,
+        signed: true,
+      })
+      return reply.redirect('/api/oauth/auto')
+    }
     return reply.redirect(next ?? '/')
   }
 

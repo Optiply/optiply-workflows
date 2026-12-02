@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { users } from '@ow/db'
 import { eq } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { providerLogoutUrl } from '../src/auth/routes'
 import { createLocalUser, startTestApp, type TestEnv, trpc } from './helpers'
 
 // Signing in through Optiply's Auth0 (session 58), as the feedback app does: a public client (no secret: Auth0's
@@ -271,5 +272,41 @@ describe('with the callback at the site’s root (an Auth0 app that allows only 
     expect(new URL(out.json().redirect).searchParams.get('post_logout_redirect_uri')).toMatch(
       /^http:\/\/[^/]+\/$/,
     )
+  })
+})
+
+describe('signing out at the provider', () => {
+  const config = (issuer: string) => ({
+    OIDC_ISSUER: issuer,
+    OIDC_CLIENT_ID: 'spa-client',
+    PUBLIC_URL: 'https://workflows.example',
+  })
+  /** A provider whose discovery advertises no end_session_endpoint, as login.optiply.com's doesn't. */
+  const noEndSession = async () => ({ serverMetadata: () => ({}) }) as never
+  const unreachable = async () => {
+    throw new Error('ECONNREFUSED')
+  }
+
+  it("uses Auth0's /v2/logout on Optiply's own domain and on any *.auth0.com tenant", async () => {
+    for (const issuer of [
+      'https://login.optiply.com/',
+      'https://optiply.eu.auth0.com/',
+      'https://optiply-staging.eu.auth0.com/',
+      'https://other-tenant.us.auth0.com/',
+    ]) {
+      const url = new URL((await providerLogoutUrl(config(issuer), noEndSession))!)
+      expect(`${url.origin}${url.pathname}`, issuer).toBe(`${new URL(issuer).origin}/v2/logout`)
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        client_id: 'spa-client',
+        returnTo: 'https://workflows.example/',
+      })
+    }
+  })
+
+  it('none for another provider without an end_session_endpoint, for Google, or when unreachable', async () => {
+    expect(await providerLogoutUrl(config('https://login.example.com/'), noEndSession)).toBeNull()
+    expect(await providerLogoutUrl(config('https://optiply.com.example.com/'), noEndSession)).toBeNull()
+    expect(await providerLogoutUrl(config('https://accounts.google.com'), noEndSession)).toBeNull()
+    expect(await providerLogoutUrl(config('https://login.optiply.com/'), unreachable)).toBeNull()
   })
 })

@@ -189,6 +189,10 @@ class Proxy:
             port = int(port)
         except ValueError:
             return self._refuse(conn, host, "no port", 400)
+        # Port 443 is TLS: a plain http request there (http://host:443/) would carry its headers, a token included, in
+        # cleartext to a host allowed for https only. It never works anyway: the server expects TLS.
+        if not tunnel and port == 443:
+            return self._refuse(conn, f"{host}:{port}", "plain http:// to port 443 doesn't go through: use https://")
         if not host_allowed(host, port, self.allowed):
             return self._refuse(conn, f"{host}:{port}", f"{host}:{port} isn't in this resource's allowed hosts")
         try:

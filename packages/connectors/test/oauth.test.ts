@@ -15,6 +15,7 @@ import {
   restConnector,
   revokeToken,
 } from '../src'
+import { clientCredentialsToken } from '../src/oauth'
 
 interface TokenRequest {
   form: URLSearchParams
@@ -268,7 +269,41 @@ describe('exchanging the code', () => {
         { ...opts(), allowPrivateNetwork: false },
       ),
     )
-    expect(named).toMatchObject({ code: 'blocked', message: expect.stringMatching(/private address/) })
+    // A name over http: refused before any request, by the https rule for a connected account's grant (it can't
+    // be told private without the resource allowing private networks).
+    expect(named).toMatchObject({
+      code: 'blocked',
+      message: expect.stringMatching(/only exchanged over https/),
+    })
+    expect(requests).toHaveLength(0)
+  })
+
+  it('refuses a token URL name that resolves to a private address (the connect-time guard)', async () => {
+    // https: past the https rule, so the guarded agent's lookup is what refuses it.
+    const exchange = await failure(
+      exchangeCode(
+        settings({ tokenUrl: `${origin.replace('http://127.0.0.1', 'https://localhost')}/token` }),
+        'cs',
+        { code: 'c', redirectUri: 'r' },
+        { ...opts(), allowPrivateNetwork: false },
+      ),
+    )
+    expect(exchange).toMatchObject({
+      code: 'blocked',
+      message: expect.stringMatching(/resolves to a private address/),
+    })
+    // Client credentials (no https rule): http to a name is refused by the same guard.
+    const credentials = await failure(
+      clientCredentialsToken(
+        { tokenUrl: `${origin.replace('127.0.0.1', 'localhost')}/token`, clientId: 'id', clientAuth: 'body' },
+        'cs',
+        { ...opts(), allowPrivateNetwork: false },
+      ),
+    )
+    expect(credentials).toMatchObject({
+      code: 'blocked',
+      message: expect.stringMatching(/resolves to a private address/),
+    })
     expect(requests).toHaveLength(0)
   })
 
