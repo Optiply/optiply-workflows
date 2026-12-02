@@ -458,7 +458,10 @@ function AutoConnect({
 }) {
   const trpc = useTRPC()
   const { me } = appRoute.useRouteContext()
-  const approval = useMutation(trpc.resources.autoConnectApproval.mutationOptions({ onSuccess: onChange }))
+  // Refused too (the settings changed meanwhile, or no longer qualify): reloaded, so the admin sees what's there now.
+  const approval = useMutation(
+    trpc.resources.autoConnectApproval.mutationOptions({ onSuccess: onChange, onError: () => onChange() }),
+  )
   // An approval on record, for the current settings or earlier ones: an admin can always withdraw it.
   const onRecord = state.approved || state.changed
   if (!state.eligible && !onRecord) return null
