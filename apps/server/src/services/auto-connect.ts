@@ -55,6 +55,10 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   const http = httpConfigFor(type, config)
   if (http?.auth.type !== 'oauth2AuthorizationCode' || http.auth.tokens !== 'perUser') return false
   const { auth } = http
+  // Who was connected is checked against the person signed in (the ID token's verified email): without `openid` and
+  // `email` it can't be, and every quiet connect would be refused.
+  const scopes = new Set(auth.scope.split(/[\s,]+/).filter(Boolean))
+  if (!scopes.has('openid') || !scopes.has('email')) return false
   const providerHosts = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
   if (!providerHosts.every((u) => hostOf(u) === signInHost)) return false
   if (type === 'bigquery') return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'

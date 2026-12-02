@@ -634,6 +634,7 @@ describe('which resources may connect quietly', () => {
     tokenUrl: 'https://login.optiply.com/oauth/token',
     clientId: 'c',
     clientAuth: 'none',
+    scope: 'openid email offline_access',
     tokens: 'perUser',
   }
 
@@ -654,6 +655,16 @@ describe('which resources may connect quietly', () => {
     expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['*.optiply.com'] })).toBe(false)
     expect(rest({ baseUrl: 'http://api.optiply.com/v1/' })).toBe(false)
     expect(rest({ baseUrl: 'https://optiply.com.evil.example/' })).toBe(false)
+  })
+
+  it('only with openid and email in the scope (who connected is checked against the person signed in)', () => {
+    const rest = (scope: string) =>
+      onlyOptiply('rest', { auth: { ...auth, scope }, baseUrl: 'https://api.optiply.com/' }, login)
+    expect(rest('openid email')).toBe(true)
+    expect(rest('openid profile email offline_access')).toBe(true)
+    expect(rest('offline_access')).toBe(false)
+    expect(rest('openid profile')).toBe(false)
+    expect(rest('email')).toBe(false)
   })
 
   it("BigQuery's Optiply sign-in, on the same provider", () => {
