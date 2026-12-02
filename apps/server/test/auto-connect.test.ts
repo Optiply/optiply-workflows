@@ -646,9 +646,11 @@ describe('which resources may connect quietly', () => {
   it("REST's hosts must be named Optiply hosts over https", () => {
     const rest = (config: Record<string, unknown>) => onlyOptiply('rest', { auth, ...config }, login)
     expect(rest({ baseUrl: 'https://api.optiply.com/v1/' })).toBe(true)
-    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['dashboard.optiply.com'] })).toBe(
-      true,
-    )
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['login.optiply.com'] })).toBe(true)
+    // A fixed list, not every optiply.com name (one could be a third party's), nor another port.
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['help.optiply.com'] })).toBe(false)
+    expect(rest({ baseUrl: 'https://go.optiply.com/' })).toBe(false)
+    expect(rest({ baseUrl: 'https://api.optiply.com:8443/' })).toBe(false)
     expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['*.optiply.com'] })).toBe(false)
     expect(rest({ baseUrl: 'http://api.optiply.com/v1/' })).toBe(false)
     expect(rest({ baseUrl: 'https://optiply.com.evil.example/' })).toBe(false)

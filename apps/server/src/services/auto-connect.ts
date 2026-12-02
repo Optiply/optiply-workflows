@@ -1,4 +1,4 @@
-import { httpConfigFor } from '@ow/connectors'
+import { httpConfigFor, OPTIPLY_LOGIN_URLS } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import { type Db, oauthAutoConnectOptouts, oauthTokens, resourceConfigs, resources } from '@ow/db'
 import { eq, isNotNull } from 'drizzle-orm'
@@ -23,13 +23,16 @@ export interface AutoConnectTarget {
 }
 
 /**
- * Optiply's own hosts: where a quietly connected token may be sent. Named hosts only: a wildcard (`*.optiply.com`)
- * would let it reach any subdomain, one a third party hosts or a dangling DNS record included.
+ * Optiply's own hosts: where a quietly connected token may be sent. A fixed list (Optiply's API and its sign-in
+ * domains), not every optiply.com name: a subdomain a third party hosts, or a dangling DNS record, would receive it.
  */
+const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set([
+  'api.optiply.com',
+  ...OPTIPLY_LOGIN_URLS.map((url) => new URL(url).host),
+])
+
 function optiplyHost(host: string): boolean {
-  const name = host.trim().toLowerCase().replace(/:\d+$/, '')
-  if (name.includes('*')) return false
-  return name === 'optiply.com' || name.endsWith('.optiply.com')
+  return OPTIPLY_TOKEN_HOSTS.has(host.trim().toLowerCase())
 }
 
 const hostOf = (url: string | undefined) => {
