@@ -505,13 +505,18 @@ function AutoConnect({
         : state.approved
           ? 'Automatic connecting is paused: these settings no longer qualify.'
           : state.changed
-            ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
+            ? state.review?.codeGetsToken
+              ? 'Automatic connecting is paused: its sign-in settings, setup code or packages changed since an admin approved them.'
+              : 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
             : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
   const review = state.review
   return (
     <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
       <p className="text-sm text-muted">{text}</p>
       {state.problem && <p className="text-sm text-muted">{state.problem}</p>}
+      {me.isAdmin && state.changed && !state.eligible && !state.problem && (
+        <p className="text-sm text-muted">The new settings can’t connect automatically.</p>
+      )}
       {me.isAdmin && review && state.eligible && <ReviewFields review={review} />}
       {me.isAdmin && review?.codeGetsToken && state.eligible && (
         <p className="text-xs text-muted">
