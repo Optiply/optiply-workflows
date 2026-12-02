@@ -8,7 +8,13 @@ import { recordAudit } from '../audit'
 import { safeNextPath } from '../auth/next-path'
 import { lookupSession, SESSION_COOKIE, type SessionUser } from '../auth/sessions'
 import type { Config } from '../config'
-import { autoConnectTargets, clearQuietHoldBack, deferQuietConnect } from '../services/auto-connect'
+import {
+  autoConnectTargets,
+  clearQuietHoldBack,
+  deferQuietConnect,
+  quietConnectAllowed,
+  signInOriginOf,
+} from '../services/auto-connect'
 import {
   AUTO_CONNECT_COOKIE,
   AUTO_CONNECT_MAX,
@@ -71,6 +77,15 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
   const signedIn = (req: FastifyRequest): Promise<SessionUser | null> =>
     lookupSession(db, req.cookies[SESSION_COOKIE])
 
+  /** Whether this connect target may be connected quietly (its tokens only reach Optiply, an admin approved it). */
+  const mayConnectQuietly = (target: {
+    resource: { type: string }
+    config: Parameters<typeof quietConnectAllowed>[1]
+  }) => {
+    const origin = config.oidcEnabled ? signInOriginOf(config.OIDC_ISSUER) : undefined
+    return !!origin && quietConnectAllowed(target.resource.type, target.config, origin)
+  }
+
   /**
    * Sends the browser to the provider for one account, keeping state and the PKCE verifier in the pending cookie.
    * `silent`: a quiet connect after signing in (`prompt=none`), whose callback goes on with the chain.
@@ -83,6 +98,10 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     state = createState(),
   ) {
     const target = await connectTarget(db, config.keyring, user, input)
+    // Checked again on the config actually used: it may have changed since the chain listed it.
+    if (silent && !mayConnectQuietly(target)) {
+      throw new OAuthConnectError(400, 'This resource no longer connects accounts automatically')
+    }
     const pkce = target.auth.pkce ? createPkce() : undefined
     const pending: PendingConnect = {
       state,
@@ -323,6 +342,15 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       return end(400, {
         ok: false,
         message: "The resource's OAuth settings changed while you were signing in. Connect again.",
+        ...ids,
+      })
+    }
+
+    // And once more before the code is traded for tokens, on the config they'd be stored for.
+    if (silent && !mayConnectQuietly(target)) {
+      return end(400, {
+        ok: false,
+        message: 'This resource no longer connects accounts automatically',
         ...ids,
       })
     }

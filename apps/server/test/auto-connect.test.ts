@@ -747,6 +747,22 @@ describe('admin approval', () => {
   })
 })
 
+describe('the config actually used', () => {
+  it('is checked again before the code is traded: an approval withdrawn meanwhile stores nothing', async () => {
+    await clearHoldBacks()
+    await signInAndFollow()
+    const id = await restResource('optiply_withdrawn_midway')
+    const before = fake.resourceCodes.length
+    const run = await signInAndFollow('/apps', async (authorize) => {
+      await approval(id, false)
+      return grantAll(authorize)
+    })
+    expect(run.end).toBe('/apps')
+    expect(fake.resourceCodes.length).toBe(before)
+    expect(await memberTokens(id)).toHaveLength(0)
+  })
+})
+
 describe('which resources may connect quietly', () => {
   const login = 'https://login.optiply.com'
   const auth = {
