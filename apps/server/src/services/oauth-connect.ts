@@ -194,11 +194,12 @@ export function autoConnectCookieOptions(config: Pick<Config, 'secureCookies'>) 
   }
 }
 /**
- * A sign-in connects this many accounts at most: browsers give up after 20 redirects in a row, and the sign-in takes
- * about 4 (to the provider, back, to the chain, to the page, one more if the provider's own pages redirect) and each
- * account 3 (to the provider, back to the callback, back to the chain). The rest connect at the next sign-in.
+ * A sign-in connects this many accounts at most: browsers give up after a run of redirects (Chrome and Firefox at 20,
+ * Safari possibly at 16), and the sign-in takes 4 (to the provider, back, to the chain, to the page) and each account 3
+ * (to the provider, back to the callback, back to the chain): 13 with 3 accounts, room for the provider's own hops
+ * (`/authorize/resume`, a tenant Action). The rest connect at the next sign-in.
  */
-export const AUTO_CONNECT_MAX = 4
+export const AUTO_CONNECT_MAX = 3
 
 /** A quiet connect that failed (a screen needed, another account, an error) isn't tried again for this long. */
 export const AUTO_CONNECT_RETRY_MS = 24 * 60 * 60 * 1000

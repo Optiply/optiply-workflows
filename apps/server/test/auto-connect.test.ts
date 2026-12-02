@@ -612,17 +612,17 @@ describe('the browser’s redirect budget and stray answers', () => {
     expect((await signInAndFollow('/x')).afterSignIn).toBe('/x')
   }
 
-  it('connects at most 4 accounts per sign-in (browsers stop after 20 redirects), the rest at the next', async () => {
+  it('connects at most 3 accounts per sign-in (browsers stop after 16-20 redirects), the rest at the next', async () => {
     await settle()
     const ids: string[] = []
-    for (let i = 1; i <= 6; i++) ids.push(await restResource(`optiply_many_${i}`))
+    for (let i = 1; i <= 5; i++) ids.push(await restResource(`optiply_many_${i}`))
     const first = await signInAndFollow('/apps')
-    expect(first.authorizes).toHaveLength(4)
+    expect(first.authorizes).toHaveLength(3)
     expect(first.end).toBe('/apps')
-    // Redirects the browser followed in a row, counted: start → provider → callback → chain (3), 3 per account (12),
-    // then the page (1). Browsers stop at 20.
-    expect(first.redirects).toBe(16)
-    expect(first.redirects).toBeLessThanOrEqual(20)
+    // Redirects the browser followed in a row, counted: start → provider → callback → chain (3), 3 per account (9),
+    // then the page (1). Chrome and Firefox stop at 20, Safari possibly at 16.
+    expect(first.redirects).toBe(13)
+    expect(first.redirects).toBeLessThanOrEqual(16)
     const second = await signInAndFollow()
     expect(second.authorizes).toHaveLength(2)
     for (const id of ids) expect(await memberTokens(id)).toHaveLength(1)
