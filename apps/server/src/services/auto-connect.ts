@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { httpConfigFor } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import {
@@ -210,12 +211,31 @@ export function quietConnectSummary(
   }
 }
 
+/**
+ * What an admin's approval is for: the OAuth settings' consent fingerprint, and for an SDK also its code (setup code,
+ * packages, package index, options, language), which gets each person's token: changing it pauses quiet connects
+ * until approved again. People's connections stay (only the consent fingerprint decides those).
+ */
+export function approvalFingerprint(type: string, settings: Record<string, unknown>): string | null {
+  const consent = authFingerprint(type, settings)
+  if (consent === null || type !== 'sdk') return consent
+  const { setup, packages, pythonIndex, options, language } = settings as Record<string, unknown>
+  const code = createHash('sha256')
+    .update(
+      JSON.stringify([language ?? null, packages ?? [], pythonIndex ?? null, options ?? {}, setup ?? '']),
+    )
+    .digest('base64url')
+  return `${consent}.${code}`
+}
+
 /** Whether an admin approved quiet connects for this config's current OAuth settings (their fingerprint). */
 export function quietConnectApproved(
   type: string,
   row: Pick<ResourceConfig, 'config' | 'overrides' | 'autoConnectHash'>,
 ) {
-  return row.autoConnectHash !== null && row.autoConnectHash === authFingerprint(type, effectiveConfig(row))
+  return (
+    row.autoConnectHash !== null && row.autoConnectHash === approvalFingerprint(type, effectiveConfig(row))
+  )
 }
 
 /**

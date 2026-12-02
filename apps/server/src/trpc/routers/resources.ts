@@ -51,6 +51,7 @@ import { and, asc, count, eq, isNotNull, sql } from 'drizzle-orm'
 import { v7 as uuidv7 } from 'uuid'
 import { z } from 'zod'
 import {
+  approvalFingerprint,
   onlyOptiply,
   type QuietConnectSummary,
   quietConnectApproved,
@@ -480,7 +481,7 @@ function autoConnectState(
     // What actually happens: approved settings that still qualify.
     active: approved && eligible,
     changed: row.autoConnectHash !== null && !approved,
-    review: summary && { fingerprint: authFingerprint(type, settings)!, ...summary },
+    review: summary && { fingerprint: approvalFingerprint(type, settings)!, ...summary },
     problem,
   }
 }
@@ -1064,7 +1065,7 @@ export const resourcesRouter = router({
             "This resource can't connect accounts on its own: it must sign each person in through the same provider as Optiply Workflows (asking for openid and email), and send tokens only to Optiply's API over https.",
         })
       }
-      const fingerprint = input.approved ? authFingerprint(resource.type, effectiveConfig(row)) : null
+      const fingerprint = input.approved ? approvalFingerprint(resource.type, effectiveConfig(row)) : null
       if (input.approved && input.fingerprint !== fingerprint) {
         throw new TRPCError({
           code: 'CONFLICT',

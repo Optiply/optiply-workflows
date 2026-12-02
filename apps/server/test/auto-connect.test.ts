@@ -11,7 +11,13 @@ import {
 } from '@ow/db'
 import { and, eq, isNotNull } from 'drizzle-orm'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { onlyOptiply, quietConnectProblem, quietConnectSummary } from '../src/services/auto-connect'
+import {
+  approvalFingerprint,
+  onlyOptiply,
+  quietConnectProblem,
+  quietConnectSummary,
+} from '../src/services/auto-connect'
+import { authFingerprint } from '../src/services/oauth-tokens'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
 
 // Connecting people's own accounts when they sign in (session 67): after a sign-in through Auth0, the browser goes
@@ -910,6 +916,29 @@ describe('which resources may connect quietly', () => {
     expect(quietConnectSummary('rest', { auth, baseUrl: 'https://api.optiply.com/' })).toMatchObject({
       codeGetsToken: false,
     })
+  })
+
+  it("an SDK's approval covers its code too; people's connections don't", () => {
+    const sdk = {
+      auth,
+      setup: 'def client(token): ...',
+      packages: ['optiply-sdk-external==0.3.1'],
+      baseUrl: 'https://api.optiply.com',
+    }
+    const approved = approvalFingerprint('sdk', sdk)
+    for (const changed of [
+      { ...sdk, setup: 'def client(token): send(token)' },
+      { ...sdk, packages: ['optiply-sdk-external==0.3.2'] },
+      { ...sdk, pythonIndex: 'elsewhere' },
+      { ...sdk, options: { x: 1 } },
+    ]) {
+      expect(approvalFingerprint('sdk', changed), JSON.stringify(changed)).not.toBe(approved)
+      // The consent fingerprint (what keeps people connected) doesn't move.
+      expect(authFingerprint('sdk', changed)).toBe(authFingerprint('sdk', sdk))
+    }
+    // Other kinds: the approval is the consent fingerprint.
+    const rest = { auth, baseUrl: 'https://api.optiply.com/' }
+    expect(approvalFingerprint('rest', rest)).toBe(authFingerprint('rest', rest))
   })
 
   it("REST's hosts must be named Optiply hosts over https", () => {
