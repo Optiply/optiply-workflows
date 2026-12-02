@@ -404,9 +404,43 @@ export function OAuthConnections({
   )
 }
 
+/** What the panel gets about connecting people's accounts when they sign in (resources.oauthConnections). */
+interface AutoConnectState {
+  eligible: boolean
+  approved: boolean
+  active: boolean
+  changed: boolean
+  /** Admins only: what approving approves. */
+  review: {
+    fingerprint: string
+    provider: string
+    clientId: string
+    scope: string
+    audience: string | null
+    sendsTo: string[]
+  } | null
+}
+
+/** The approval question, with everything it approves and what that means for everyone. */
+function approvalQuestion(review: NonNullable<AutoConnectState['review']>): string {
+  return [
+    'Connect everyone’s own Optiply account to this resource when they sign in, without asking them?',
+    '',
+    'From then on, any app or query on this resource, whoever wrote it, acts as the person who opens or runs it, with their account.',
+    '',
+    `Signs in at: ${review.provider}`,
+    `Client: ${review.clientId}`,
+    `Asks for: ${review.scope || '(no scopes)'}`,
+    `For the API: ${review.audience ?? '(none)'}`,
+    `Sends tokens to: ${review.sendsTo.join(', ')}`,
+    '',
+    'Any change to these settings pauses it until an admin approves again.',
+  ].join('\n')
+}
+
 /**
  * Connecting people's own accounts quietly when they sign in (session 67): whether it's on here, and for admins the
- * approval of the current settings (any change to them pauses it until approved again).
+ * approval of the current settings (any change pauses it until approved again) and withdrawing it.
  */
 function AutoConnect({
   state,
@@ -414,7 +448,7 @@ function AutoConnect({
   environmentId,
   onChange,
 }: {
-  state: { eligible: boolean; approved: boolean; changed: boolean; review: { fingerprint: string } | null }
+  state: AutoConnectState
   resourceId: string
   environmentId: string
   onChange: () => Promise<void>
@@ -422,46 +456,51 @@ function AutoConnect({
   const trpc = useTRPC()
   const { me } = appRoute.useRouteContext()
   const approval = useMutation(trpc.resources.autoConnectApproval.mutationOptions({ onSuccess: onChange }))
-  if (!state.eligible && !state.approved && !state.changed) return null
-  const text = state.approved
+  // An approval on record, for the current settings or earlier ones: an admin can always withdraw it.
+  const onRecord = state.approved || state.changed
+  if (!state.eligible && !onRecord) return null
+  const text = state.active
     ? 'Connects automatically when people sign in: an admin approved these settings.'
-    : state.changed
-      ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
-      : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
+    : state.approved
+      ? 'Automatic connecting is paused: these settings no longer qualify (where tokens go, the provider, or the sign-in changed).'
+      : state.changed
+        ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
+        : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
+  const review = state.review
   return (
     <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
       <p className="text-sm text-muted">{text}</p>
       {me.isAdmin && (
         <div className="flex flex-wrap items-center gap-2">
-          {state.approved ? (
+          {state.eligible && !state.approved && review && (
+            <Button
+              loading={approval.isPending}
+              onClick={async () => {
+                if (
+                  await confirmDialog(approvalQuestion(review), {
+                    title: 'Connect accounts automatically?',
+                    confirm: 'Approve',
+                  })
+                ) {
+                  approval.mutate({
+                    resourceId,
+                    environmentId,
+                    approved: true,
+                    fingerprint: review.fingerprint,
+                  })
+                }
+              }}
+            >
+              {state.changed ? 'Approve the new settings' : 'Approve connecting automatically'}
+            </Button>
+          )}
+          {onRecord && (
             <Button
               loading={approval.isPending}
               onClick={() => approval.mutate({ resourceId, environmentId, approved: false })}
             >
-              Stop connecting automatically
+              {state.approved ? 'Stop connecting automatically' : 'Withdraw the earlier approval'}
             </Button>
-          ) : (
-            state.eligible && (
-              <Button
-                loading={approval.isPending}
-                onClick={async () => {
-                  if (
-                    await confirmDialog(
-                      'Connect everyone’s own account to this resource when they sign in, without asking them? Their queries here then act as them.',
-                    )
-                  ) {
-                    approval.mutate({
-                      resourceId,
-                      environmentId,
-                      approved: true,
-                      fingerprint: state.review?.fingerprint,
-                    })
-                  }
-                }}
-              >
-                {state.changed ? 'Approve the new settings' : 'Approve connecting automatically'}
-              </Button>
-            )
           )}
           {state.changed && !state.eligible && (
             <span className="text-xs text-muted">The new settings can’t connect automatically.</span>
