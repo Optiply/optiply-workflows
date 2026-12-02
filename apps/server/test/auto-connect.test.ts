@@ -28,6 +28,8 @@ interface Fake {
   claims: Record<string, unknown>
   /** The codes exchanged for a resource (not the sign-in's). */
   resourceCodes: string[]
+  /** Whose account a resource's code connects (its ID token's email). */
+  resourceEmail: string
   stop(): Promise<void>
 }
 
@@ -35,7 +37,7 @@ async function startFakeAuth0(): Promise<Fake> {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' }
   const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
-  const fake = { claims: {}, resourceCodes: [] } as unknown as Fake
+  const fake = { claims: {}, resourceCodes: [], resourceEmail: 'member@optiply.nl' } as unknown as Fake
   const server: Server = createServer(async (req, res) => {
     const json = (status: number, body: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json' })
@@ -69,6 +71,7 @@ async function startFakeAuth0(): Promise<Fake> {
           refresh_token: `Refresh-${code}`,
           token_type: 'Bearer',
           expires_in: 3600,
+          id_token: `${b64({ alg: 'none' })}.${b64({ email: fake.resourceEmail })}.x`,
         })
       }
       const header = b64({ alg: 'RS256', typ: 'JWT', kid: 'k1' })
@@ -368,6 +371,28 @@ describe('connecting own accounts after signing in', () => {
     expect(run.end).toBe('/apps')
     expect(run.status).toBe(302)
     expect(await memberTokens(third)).toHaveLength(0)
+  })
+})
+
+describe('the account a quiet connect brings', () => {
+  it("is kept only when it's the person signed in", async () => {
+    const other = await restResource('optiply_api_5')
+    fake.resourceEmail = 'support-login@optiply.nl'
+    try {
+      const run = await signInAndFollow('/apps')
+      expect(run.end).toBe('/apps')
+      expect(await memberTokens(other)).toHaveLength(0)
+    } finally {
+      fake.resourceEmail = 'member@optiply.nl'
+    }
+    // Their own account (any case) is kept.
+    fake.resourceEmail = 'Member@Optiply.nl'
+    try {
+      await signInAndFollow()
+      expect(await memberTokens(other)).toHaveLength(1)
+    } finally {
+      fake.resourceEmail = 'member@optiply.nl'
+    }
   })
 })
 

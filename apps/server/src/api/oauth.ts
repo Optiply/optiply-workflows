@@ -289,6 +289,11 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       return end(502, { ok: false, message, ...ids })
     }
 
+    // A quiet connect takes whatever account the provider's session is: kept only when it's the person signed in
+    // (the ID token's email), not a second login (a test or support account) in the same browser.
+    if (silent && tokens.account?.trim().toLowerCase() !== user.email.trim().toLowerCase()) {
+      return end(400, { ok: false, message: 'The provider connected a different account', ...ids })
+    }
     // Connected by hand: the person wants it again, so signing in may connect it again.
     if (!silent && target.userId !== null) {
       await db
