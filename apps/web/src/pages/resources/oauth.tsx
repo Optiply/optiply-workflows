@@ -414,7 +414,7 @@ function AutoConnect({
   environmentId,
   onChange,
 }: {
-  state: { eligible: boolean; approved: boolean; changed: boolean }
+  state: { eligible: boolean; approved: boolean; changed: boolean; review: { fingerprint: string } | null }
   resourceId: string
   environmentId: string
   onChange: () => Promise<void>
@@ -450,7 +450,12 @@ function AutoConnect({
                       'Connect everyone’s own account to this resource when they sign in, without asking them? Their queries here then act as them.',
                     )
                   ) {
-                    approval.mutate({ resourceId, environmentId, approved: true })
+                    approval.mutate({
+                      resourceId,
+                      environmentId,
+                      approved: true,
+                      fingerprint: state.review?.fingerprint,
+                    })
                   }
                 }}
               >

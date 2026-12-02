@@ -50,7 +50,13 @@ import { TRPCError } from '@trpc/server'
 import { and, asc, count, eq, isNotNull, sql } from 'drizzle-orm'
 import { v7 as uuidv7 } from 'uuid'
 import { z } from 'zod'
-import { onlyOptiply, quietConnectApproved, signInOriginOf } from '../../services/auto-connect'
+import {
+  onlyOptiply,
+  type QuietConnectSummary,
+  quietConnectApproved,
+  quietConnectSummary,
+  signInOriginOf,
+} from '../../services/auto-connect'
 import { awsIdentityView, awsSettingsProblem } from '../../services/aws'
 import {
   type CustomFlowStatus,
@@ -453,11 +459,30 @@ function autoConnectState(
   ctx: Pick<Context, 'config'>,
   type: string,
   row: ResourceConfig,
-): { eligible: boolean; approved: boolean; changed: boolean } {
+  /** For admins: what approving would approve (the settings' fingerprint, sent back with the approval). */
+  forAdmin = false,
+): AutoConnectState {
   const origin = ctx.config.oidcEnabled ? signInOriginOf(ctx.config.OIDC_ISSUER) : undefined
-  const eligible = !!origin && onlyOptiply(type, effectiveConfig(row), origin)
+  const settings = effectiveConfig(row)
+  const eligible = !!origin && onlyOptiply(type, settings, origin)
   const approved = quietConnectApproved(type, row)
-  return { eligible, approved, changed: row.autoConnectHash !== null && !approved }
+  const summary = forAdmin ? quietConnectSummary(type, settings) : null
+  return {
+    eligible,
+    approved,
+    // What actually happens: approved settings that still qualify.
+    active: approved && eligible,
+    changed: row.autoConnectHash !== null && !approved,
+    review: summary && { fingerprint: authFingerprint(type, settings)!, ...summary },
+  }
+}
+
+interface AutoConnectState {
+  eligible: boolean
+  approved: boolean
+  active: boolean
+  changed: boolean
+  review: (QuietConnectSummary & { fingerprint: string }) | null
 }
 
 export const resourcesRouter = router({
@@ -956,7 +981,7 @@ export const resourcesRouter = router({
        * reach Optiply through the sign-in's own provider; `approved`: an admin approved the current settings;
        * `changed`: an admin approved earlier settings (paused until approved again).
        */
-      autoConnect: { eligible: boolean; approved: boolean; changed: boolean } | null
+      autoConnect: AutoConnectState | null
     }[] = []
     for (const environmentId of envIds) {
       const level = access.level(resource, environmentId)
@@ -990,7 +1015,7 @@ export const resourcesRouter = router({
         connection: await connectionStatus(ctx.db, row.id, shared ? null : ctx.user.id, consent),
         canConnect: shared ? atLeast(level, 'edit') : true,
         connectedPeople,
-        autoConnect: shared ? null : autoConnectState(ctx, resource.type, row),
+        autoConnect: shared ? null : autoConnectState(ctx, resource.type, row, ctx.user.isAdmin),
       })
     }
     return { redirectUri: oauthRedirectUri(ctx.config), environments }
@@ -1003,7 +1028,15 @@ export const resourcesRouter = router({
    * sign-in's own provider.
    */
   autoConnectApproval: authedProcedure
-    .input(z.object({ resourceId: Id, environmentId: Id, approved: z.boolean() }))
+    .input(
+      z.object({
+        resourceId: Id,
+        environmentId: Id,
+        approved: z.boolean(),
+        /** Approving: the settings' fingerprint the admin was shown; refused if they changed since. */
+        fingerprint: z.string().max(200).optional(),
+      }),
+    )
     .mutation(async ({ ctx, input }) => {
       if (!ctx.user.isAdmin) throw new TRPCError({ code: 'FORBIDDEN', message: 'Only admins approve this' })
       const [resource] = await ctx.db.select().from(resources).where(eq(resources.id, input.resourceId))
@@ -1022,6 +1055,12 @@ export const resourcesRouter = router({
         })
       }
       const fingerprint = input.approved ? authFingerprint(resource.type, effectiveConfig(row)) : null
+      if (input.approved && input.fingerprint !== fingerprint) {
+        throw new TRPCError({
+          code: 'CONFLICT',
+          message: 'The settings changed since you opened this page. Look at them again before approving.',
+        })
+      }
       await ctx.db
         .update(resourceConfigs)
         .set({
@@ -1035,6 +1074,7 @@ export const resourcesRouter = router({
         objectType: 'resource',
         objectId: resource.id,
         environmentId: input.environmentId,
+        metadata: input.approved ? { fingerprint } : { previous: row.autoConnectHash },
       })
       return { approved: input.approved }
     }),

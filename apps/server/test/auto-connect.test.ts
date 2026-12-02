@@ -179,9 +179,22 @@ async function restResource(
   return id
 }
 
-/** An admin approves (or withdraws) quiet connects on a resource in production. */
-const approval = (resourceId: string, approved: boolean, as = admin) =>
-  as.mutate('resources.autoConnectApproval', { resourceId, environmentId: prodId, approved })
+/**
+ * An admin approves (or withdraws) quiet connects on a resource in production, sending back the settings'
+ * fingerprint the panel showed (or `fingerprint`).
+ */
+async function approval(resourceId: string, approved: boolean, as = admin, fingerprint?: string) {
+  const shown =
+    approved && fingerprint === undefined
+      ? (await autoConnectOf(resourceId))?.review?.fingerprint
+      : fingerprint
+  return as.mutate('resources.autoConnectApproval', {
+    resourceId,
+    environmentId: prodId,
+    approved,
+    ...(shown && { fingerprint: shown }),
+  })
+}
 
 /** The resource's OAuth state in production, as the panel reads it (as the admin). */
 async function autoConnectOf(resourceId: string) {
@@ -713,15 +726,29 @@ describe('admin approval', () => {
     await clearHoldBacks()
     await signInAndFollow()
     const id = await restResource('optiply_unapproved', {}, true, false)
-    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: false })
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: true, approved: false, changed: false })
     expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
     expect(await memberTokens(id)).toHaveLength(0)
 
     const member = trpc(env.app, await login(env.app, 'member@optiply.nl'))
     expect((await approval(id, true, member)).status).toBe(403)
 
+    // The admin is shown what they approve: the provider, client, scope, audience and where tokens go.
+    expect((await autoConnectOf(id)).review).toMatchObject({
+      provider: fake.base,
+      clientId: CLIENT_ID,
+      scope: 'openid profile email offline_access',
+      audience: 'https://api.optiply.com/internal',
+      sendsTo: ['api.optiply.com'],
+      fingerprint: expect.any(String),
+    })
     expect((await approval(id, true)).status).toBe(200)
-    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: true, changed: false })
+    expect(await autoConnectOf(id)).toMatchObject({
+      eligible: true,
+      approved: true,
+      active: true,
+      changed: false,
+    })
     await signInAndFollow()
     expect(await memberTokens(id)).toHaveLength(1)
     const audits = await env.db
@@ -729,6 +756,43 @@ describe('admin approval', () => {
       .from(auditEvents)
       .where(and(eq(auditEvents.action, 'resource.auto_connect_approved'), eq(auditEvents.objectId, id)))
     expect(audits).toHaveLength(1)
+    expect(audits[0]!.metadata).toMatchObject({ fingerprint: expect.any(String) })
+  })
+
+  it('approves only the settings the admin was shown', async () => {
+    const id = await restResource('optiply_shown', {}, true, false)
+    const shown = (await autoConnectOf(id)).review.fingerprint
+    // An editor saves other settings before the admin clicks.
+    await admin.mutate('resources.saveConfig', {
+      resourceId: id,
+      environmentId: prodId,
+      config: {
+        baseUrl: 'https://api.optiply.com/v1/',
+        allowedHosts: [],
+        auth: optiplyAuth({ scope: 'openid email offline_access write:everything' }),
+        allowPrivateNetwork: true,
+      },
+      secrets: {},
+    })
+    const res = await approval(id, true, admin, shown)
+    expect(res.status).toBe(409)
+    expect(JSON.stringify(res.body)).toContain('The settings changed since you opened this page')
+    expect((await approval(id, true, admin, 'x'.repeat(10))).status).toBe(409)
+    expect(await autoConnectOf(id)).toMatchObject({ approved: false })
+  })
+
+  it('needs PKCE on', async () => {
+    const id = await restResource('optiply_no_pkce', { auth: optiplyAuth({ pkce: false }) }, true, false)
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: false })
+  })
+
+  it("shows non-admins whether it's on, not the settings", async () => {
+    const id = await idOf('optiply_shown')
+    const member = trpc(env.app, await login(env.app, 'member@optiply.nl'))
+    const res = await member.query('resources.oauthConnections', { resourceId: id })
+    // biome-ignore lint/suspicious/noExplicitAny: test JSON
+    const state = (data(res).environments as any[]).find((e) => e.environmentId === prodId).autoConnect
+    expect(state).toMatchObject({ eligible: true, approved: false, review: null })
   })
 
   it("can't be approved for a resource whose tokens could go elsewhere", async () => {
@@ -738,7 +802,7 @@ describe('admin approval', () => {
       true,
       false,
     )
-    expect(await autoConnectOf(id)).toEqual({ eligible: false, approved: false, changed: false })
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: false, approved: false, changed: false })
     const res = await approval(id, true)
     expect(res.status).toBe(400)
     expect(JSON.stringify(res.body)).toContain("can't connect accounts on its own")
@@ -763,7 +827,7 @@ describe('admin approval', () => {
     expect(await memberTokens(id)).toHaveLength(1)
     // A new scope: accounts go (as before), and nobody is connected again quietly with it.
     expect((await save('openid profile email offline_access read:everything')).status).toBe(200)
-    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: true })
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: true, approved: false, changed: true })
     expect(await memberTokens(id)).toHaveLength(0)
     expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
     expect(await memberTokens(id)).toHaveLength(0)
@@ -773,7 +837,7 @@ describe('admin approval', () => {
     expect(await memberTokens(id)).toHaveLength(1)
     // Withdrawn, then settings change again: nothing connects.
     expect((await approval(id, false)).status).toBe(200)
-    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: false })
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: true, approved: false, changed: false })
     await save('openid email offline_access')
     expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
     expect(await memberTokens(id)).toHaveLength(0)

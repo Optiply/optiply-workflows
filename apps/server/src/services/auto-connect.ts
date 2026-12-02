@@ -72,6 +72,8 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   // `email` it can't be, and every quiet connect would be refused.
   const scopes = new Set(auth.scope.split(/[\s,]+/).filter(Boolean))
   if (!scopes.has('openid') || !scopes.has('email')) return false
+  // PKCE on: a code that leaks from the callback can't be traded without the verifier (a public client has no secret).
+  if (!auth.pkce) return false
   // A token for Optiply's API only: the audience is that one, said once (not Auth0's Management API, nor none, which
   // leaves it to the tenant's default).
   const audiences = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
@@ -84,6 +86,36 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') return false
   const base = new URL(http.baseUrl)
   return base.protocol === 'https:' && optiplyHost(base.host) && http.allowedHosts.every(optiplyHost)
+}
+
+/** What an admin approves, shown before they do: the client, what it asks for, and where the tokens go. */
+export interface QuietConnectSummary {
+  provider: string
+  clientId: string
+  scope: string
+  audience: string | null
+  sendsTo: string[]
+}
+
+export function quietConnectSummary(
+  type: string,
+  config: Record<string, unknown>,
+): QuietConnectSummary | null {
+  const http = httpConfigFor(type, config)
+  if (http?.auth.type !== 'oauth2AuthorizationCode') return null
+  const { auth } = http
+  const audience = auth.authorizeParams.find((p) => p.key.trim().toLowerCase() === 'audience')?.value ?? null
+  const sendsTo =
+    type === 'bigquery'
+      ? ['Google STS (the Optiply data platform, fixed)']
+      : [new URL(http.baseUrl).host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
+  return {
+    provider: originOf(auth.authorizeUrl) ?? auth.authorizeUrl,
+    clientId: auth.clientId,
+    scope: auth.scope,
+    audience,
+    sendsTo,
+  }
 }
 
 /** Whether an admin approved quiet connects for this config's current OAuth settings (their fingerprint). */
