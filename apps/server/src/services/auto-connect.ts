@@ -1,7 +1,8 @@
 import { httpConfigFor } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import { type Db, oauthAutoConnectOptouts, oauthTokens, resourceConfigs, resources } from '@ow/db'
-import { eq } from 'drizzle-orm'
+import { eq, isNotNull } from 'drizzle-orm'
+import { AUTO_CONNECT_RETRY_MS } from './oauth-connect'
 import { authFingerprint, renewable } from './oauth-tokens'
 import { loadAccess } from './permissions'
 import { effectiveConfig } from './resources'
@@ -92,14 +93,19 @@ export async function autoConnectTargets(
   const [mine, optouts] = await Promise.all([
     db.select().from(oauthTokens).where(eq(oauthTokens.userId, user.id)),
     db
-      .select({ resourceConfigId: oauthAutoConnectOptouts.resourceConfigId })
+      .select({
+        resourceConfigId: oauthAutoConnectOptouts.resourceConfigId,
+        retryAfter: oauthAutoConnectOptouts.retryAfter,
+      })
       .from(oauthAutoConnectOptouts)
       .where(eq(oauthAutoConnectOptouts.userId, user.id)),
   ])
   const byConfig = new Map(mine.map((row) => [row.resourceConfigId, row]))
-  // Accounts the person disconnected stay so until they connect them again by hand.
-  const declined = new Set(optouts.map((o) => o.resourceConfigId))
   const now = Date.now()
+  // Accounts the person disconnected stay so until they connect them again by hand; a failed quiet connect waits.
+  const declined = new Set(
+    optouts.filter((o) => !o.retryAfter || o.retryAfter.getTime() > now).map((o) => o.resourceConfigId),
+  )
   return candidates
     .filter(({ resource, config }) => {
       if (declined.has(config.id)) return false
@@ -120,4 +126,20 @@ export async function autoConnectTargets(
       environmentId: config.environmentId,
       configId: config.id,
     }))
+}
+
+/**
+ * Holds back a quiet connect that failed (a screen needed, another account, an error), so signing in doesn't try it
+ * again for a day, nor spend the sign-in's redirects on it. A disconnect (no retry time) stays as it is.
+ */
+export async function deferQuietConnect(db: Db, userId: string, resourceConfigId: string): Promise<void> {
+  const retryAfter = new Date(Date.now() + AUTO_CONNECT_RETRY_MS)
+  await db
+    .insert(oauthAutoConnectOptouts)
+    .values({ userId, resourceConfigId, retryAfter })
+    .onConflictDoUpdate({
+      target: [oauthAutoConnectOptouts.userId, oauthAutoConnectOptouts.resourceConfigId],
+      set: { retryAfter },
+      setWhere: isNotNull(oauthAutoConnectOptouts.retryAfter),
+    })
 }

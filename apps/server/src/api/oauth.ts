@@ -8,7 +8,7 @@ import { recordAudit } from '../audit'
 import { safeNextPath } from '../auth/next-path'
 import { lookupSession, SESSION_COOKIE, type SessionUser } from '../auth/sessions'
 import type { Config } from '../config'
-import { autoConnectTargets } from '../services/auto-connect'
+import { autoConnectTargets, deferQuietConnect } from '../services/auto-connect'
 import {
   AUTO_CONNECT_COOKIE,
   AUTO_CONNECT_MAX,
@@ -80,9 +80,9 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     user: SessionUser,
     input: z.output<typeof StartQuery>,
     silent = false,
+    state = createState(),
   ) {
     const target = await connectTarget(db, config.keyring, user, input)
-    const state = createState()
     const pkce = target.auth.pkce ? createPkce() : undefined
     const pending: PendingConnect = {
       state,
@@ -127,6 +127,43 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
 
   const autoCookieOptions = { ...cookieOptions, maxAge: PENDING_MAX_AGE_S, signed: true }
 
+  /** The chain the sign-in started (only it starts one), from its signed cookie. */
+  function readChain(req: FastifyRequest): AutoConnectChain | undefined {
+    const raw = req.cookies[AUTO_CONNECT_COOKIE]
+    const unsigned = raw ? req.unsignCookie(raw) : undefined
+    try {
+      const chain =
+        unsigned?.valid && unsigned.value ? (JSON.parse(unsigned.value) as AutoConnectChain) : undefined
+      return chain && typeof chain.userId === 'string' && Array.isArray(chain.tried) ? chain : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The chain's quiet connect this callback answers (by its state), if it is one: only then does the callback go back
+   * to the chain. A manual Connect's callback never does, even with a chain cookie left over.
+   */
+  function chainAnswer(req: FastifyRequest): { userId: string; configId: string } | undefined {
+    const state = (req.query as { state?: unknown } | undefined)?.state
+    const chain = readChain(req)
+    if (typeof state !== 'string' || !chain?.current || chain.current.state !== state) return undefined
+    return { userId: chain.userId, configId: chain.current.configId }
+  }
+
+  /** Back to the chain after a quiet connect; one that failed is held back a day (`deferQuietConnect`). */
+  async function backToChain(req: FastifyRequest, reply: FastifyReply, failed: boolean) {
+    const answer = failed ? chainAnswer(req) : undefined
+    if (answer) {
+      try {
+        await deferQuietConnect(db, answer.userId, answer.configId)
+      } catch (err) {
+        req.log.error({ err }, 'Holding back a failed connect after sign-in failed')
+      }
+    }
+    return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+  }
+
   /**
    * Connecting the person's own accounts after signing in (session 67): each call connects the next account
    * `autoConnectTargets` lists and this chain hasn't tried (a quiet connect, whose callback comes back here), then
@@ -138,16 +175,8 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     const user = await signedIn(req)
     if (!user) return reply.redirect('/login')
 
-    // The chain the sign-in started (only it starts one): its cookie, signed.
-    const raw = req.cookies[AUTO_CONNECT_COOKIE]
-    const unsigned = raw ? req.unsignCookie(raw) : undefined
-    let chain: AutoConnectChain | undefined
-    try {
-      chain = unsigned?.valid && unsigned.value ? (JSON.parse(unsigned.value) as AutoConnectChain) : undefined
-    } catch {
-      chain = undefined
-    }
-    if (!chain || chain.userId !== user.id || !Array.isArray(chain.tried)) {
+    const chain = readChain(req)
+    if (!chain || chain.userId !== user.id) {
       reply.clearCookie(AUTO_CONNECT_COOKIE, cookieOptions)
       return reply.redirect('/')
     }
@@ -169,6 +198,8 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     for (const target of targets) {
       if (tried.has(target.configId)) continue
       chain.tried.push(target.configId)
+      const state = createState()
+      chain.current = { state, configId: target.configId }
       reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), autoCookieOptions)
       try {
         return await beginConnect(
@@ -176,8 +207,12 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
           user,
           { resourceId: target.resourceId, environmentId: target.environmentId, account: 'mine' },
           true,
+          state,
         )
       } catch (err) {
+        await deferQuietConnect(db, user.id, target.configId).catch((deferErr: unknown) =>
+          req.log.error({ err: deferErr }, 'Holding back a failed connect after sign-in failed'),
+        )
         // Whatever it is (a config whose secrets won't decrypt, a database blip), the chain goes on.
         if (err instanceof OAuthConnectError) {
           req.log.info(
@@ -198,17 +233,20 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       return await callback(req, reply, flow)
     } catch (err) {
       // A quiet connect after signing in never ends on an error page: the chain goes on.
-      if (!flow.silent) throw err
+      if (!flow.silent && !chainAnswer(req)) throw err
       req.log.error({ err }, 'Connecting after sign-in failed')
-      return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+      return backToChain(req, reply, true)
     }
   })
 
   /** The provider's answer: stores the tokens; `flow.silent` is set once the pending connect is known to be quiet. */
   async function callback(req: FastifyRequest, reply: FastifyReply, flow: { silent: boolean }) {
     const query = CallbackQuery.safeParse(req.query)
-    if (!query.success)
+    if (!query.success) {
+      // The chain's quiet connect with an answer we can't read (an over-long error description): the chain goes on.
+      if (chainAnswer(req)) return backToChain(req, reply, true)
       return finish(reply, 400, { ok: false, message: 'The provider sent back an incomplete answer' })
+    }
     const { state } = query.data
 
     // The cookie is single-use: cleared whatever happens next.
@@ -223,9 +261,8 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       pending = undefined
     }
     if (!pending || pending.state !== state) {
-      // A quiet connect whose cookie got lost: the chain goes on rather than ending on this page.
-      if (req.cookies[AUTO_CONNECT_COOKIE])
-        return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+      // The chain's quiet connect whose cookie got lost: the chain goes on rather than ending on this page.
+      if (chainAnswer(req)) return backToChain(req, reply, true)
       return finish(reply, 400, {
         ok: false,
         message: 'This sign-in expired or was started elsewhere. Connect again.',
@@ -245,7 +282,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
         { resourceId: pending.resourceId, ok: result.ok, reason: result.ok ? undefined : result.message },
         'Connect after sign-in',
       )
-      return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+      return backToChain(req, reply, !result.ok)
     }
 
     const user = await signedIn(req)

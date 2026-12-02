@@ -10,7 +10,7 @@ import {
   resourceConfigs,
   resources,
 } from '@ow/db'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNotNull } from 'drizzle-orm'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { onlyOptiply } from '../src/services/auto-connect'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
@@ -177,6 +177,19 @@ async function restResource(
 const idOf = async (slug: string) =>
   (await env.db.select().from(resources).where(eq(resources.slug, slug)))[0]!.id
 
+/** The member's held-back (failed) quiet connects. */
+const holdBacks = () =>
+  env.db
+    .select()
+    .from(oauthAutoConnectOptouts)
+    .where(and(eq(oauthAutoConnectOptouts.userId, memberId), isNotNull(oauthAutoConnectOptouts.retryAfter)))
+
+/** As if the day were over: failed quiet connects are tried again. */
+const clearHoldBacks = () =>
+  env.db
+    .delete(oauthAutoConnectOptouts)
+    .where(and(eq(oauthAutoConnectOptouts.userId, memberId), isNotNull(oauthAutoConnectOptouts.retryAfter)))
+
 const configOf = async (resourceId: string) =>
   (await env.db.select().from(resourceConfigs).where(eq(resourceConfigs.resourceId, resourceId)))[0]!
 
@@ -201,6 +214,13 @@ class Jar {
       else this.cookies.set(c.name, c.value)
     }
   }
+  /** Forgets the cookies whose name starts so (a cookie the browser lost). */
+  drop(prefix: string) {
+    for (const name of [...this.cookies.keys()]) if (name.startsWith(prefix)) this.cookies.delete(name)
+  }
+  get(name: string) {
+    return this.cookies.get(name)
+  }
   has(name: string) {
     return this.cookies.has(name)
   }
@@ -210,9 +230,8 @@ class Jar {
 }
 
 /** How the provider answers a quiet /authorize: a code, or an error. */
-type Answer = (
-  authorize: URL,
-) => { code: string } | { error: string } | Promise<{ code: string } | { error: string }>
+type Answered = { code: string } | { error: string; error_description?: string }
+type Answer = (authorize: URL, jar: Jar) => Answered | Promise<Answered>
 const grantAll: Answer = (authorize) => ({ code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}` })
 
 /**
@@ -264,7 +283,7 @@ async function follow(
     if (location.startsWith(`${fake.base}/authorize`)) {
       const authorize = new URL(location)
       authorizes.push(authorize)
-      const answered = await answer(authorize)
+      const answered = await answer(authorize, jar)
       const query = new URLSearchParams({ ...answered, state: authorize.searchParams.get('state')! })
       url = `/api/oauth/callback?${query}`
     } else if (location.startsWith('/api/')) {
@@ -345,7 +364,7 @@ describe('connecting own accounts after signing in', () => {
     expect((await memberTokens(sdkApi))[0]!.status).toBe('active')
   })
 
-  it("skips what the provider can't answer without a screen, trying each account once", async () => {
+  it("skips what the provider can't answer without a screen, and holds it back a day", async () => {
     const second = await restResource('optiply_api_2')
     const before = fake.resourceCodes.length
     const run = await signInAndFollow('/workflows', () => ({ error: 'login_required' }))
@@ -354,20 +373,26 @@ describe('connecting own accounts after signing in', () => {
     expect(new URL(run.authorizes[0]!.href).searchParams.get('prompt')).toBe('none')
     expect(fake.resourceCodes.length).toBe(before)
     expect(await memberTokens(second)).toHaveLength(0)
-    // The next sign-in tries again, and connects it.
-    const again = await signInAndFollow()
-    expect(again.authorizes).toHaveLength(1)
+    const [held] = await holdBacks()
+    expect(held!.retryAfter!.getTime() - Date.now()).toBeGreaterThan(23 * 3600_000)
+    // The next sign-in doesn't try it again (straight to the page)...
+    const soon = await signInAndFollow('/apps')
+    expect(soon.afterSignIn).toBe('/apps')
+    // ...until the day is over.
+    await clearHoldBacks()
+    const later = await signInAndFollow()
+    expect(later.authorizes).toHaveLength(1)
     expect(await memberTokens(second)).toHaveLength(1)
   })
 
   it('goes on with the chain when a quiet callback lost its pending cookie', async () => {
     const third = await restResource('optiply_api_3')
     let lost = true
-    const run = await signInAndFollow('/apps', (authorize) => {
-      // The first answer comes back with a state whose pending cookie is gone.
+    const run = await signInAndFollow('/apps', (authorize, jar) => {
+      // The first answer comes back after the browser lost its pending cookie.
       if (lost) {
         lost = false
-        authorize.searchParams.set('state', 'unknown-state-value')
+        jar.drop('ow_oauth_')
       }
       return grantAll(authorize)
     })
@@ -389,6 +414,7 @@ describe('the account a quiet connect brings', () => {
       fake.resourceEmail = 'member@optiply.nl'
     }
     // Their own account (any case) is kept.
+    await clearHoldBacks()
     fake.resourceEmail = 'Member@Optiply.nl'
     try {
       await signInAndFollow()
@@ -507,6 +533,7 @@ describe('the chain route', () => {
 
   it('only ends on a page of this site', async () => {
     for (const next of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '/apps/ok']) {
+      await clearHoldBacks()
       const run = await signInAndFollow(next, () => ({ error: 'login_required' }))
       expect(run.authorizes.length, next).toBeGreaterThan(0)
       expect(run.end, next).toBe(next === '/apps/ok' ? '/apps/ok' : '/')
@@ -514,6 +541,7 @@ describe('the chain route', () => {
   })
 
   it("doesn't go on with another person's chain", async () => {
+    await clearHoldBacks()
     const { res: signedIn } = await signIn('/apps')
     const chain = signedIn.cookies.find((c) => c.name === 'ow_autoconnect')
     expect(chain, 'the sign-in started a chain').toBeDefined()
@@ -526,6 +554,73 @@ describe('the chain route', () => {
     })
     expect(res.headers.location).toBe('/')
     expect(res.cookies.find((c) => c.name === 'ow_autoconnect')?.value).toBe('')
+  })
+})
+
+describe('the browser’s redirect budget and stray answers', () => {
+  /** Connects whatever is left, so a test starts from nothing to connect. */
+  async function settle() {
+    await clearHoldBacks()
+    await signInAndFollow()
+    expect((await signInAndFollow('/x')).afterSignIn).toBe('/x')
+  }
+
+  it('connects at most 4 accounts per sign-in (browsers stop after 20 redirects), the rest at the next', async () => {
+    await settle()
+    const ids: string[] = []
+    for (let i = 1; i <= 6; i++) ids.push(await restResource(`optiply_many_${i}`))
+    const first = await signInAndFollow('/apps')
+    expect(first.authorizes).toHaveLength(4)
+    expect(first.end).toBe('/apps')
+    // Redirects the browser follows: start → provider → callback → chain, 3 per account, then the page.
+    expect(4 + 3 * first.authorizes.length).toBeLessThanOrEqual(20)
+    const second = await signInAndFollow()
+    expect(second.authorizes).toHaveLength(2)
+    for (const id of ids) expect(await memberTokens(id)).toHaveLength(1)
+  })
+
+  it("leaves a manual Connect's answer alone, even with a chain cookie left over", async () => {
+    await settle()
+    const manualOnly = await restResource('optiply_manual')
+    const leftover = await restResource('optiply_leftover')
+    // A sign-in whose chain stopped at its first quiet connect: its cookie stays.
+    const { jar, res } = await signIn()
+    jar.take(res)
+    const hop = await env.app.inject({
+      method: 'GET',
+      url: '/api/oauth/auto',
+      headers: { cookie: jar.header },
+    })
+    jar.take(hop)
+    expect(jar.has('ow_autoconnect')).toBe(true)
+    // A manual Connect whose pending cookie got lost comes back.
+    const start = await env.app.inject({
+      method: 'GET',
+      url: `/api/oauth/start?resourceId=${manualOnly}&environmentId=${prodId}&account=mine`,
+      headers: { cookie: jar.header },
+    })
+    const state = new URL(String(start.headers.location)).searchParams.get('state')!
+    const back = await env.app.inject({
+      method: 'GET',
+      url: `/api/oauth/callback?code=manual-code&state=${state}`,
+      headers: { cookie: jar.header },
+    })
+    expect(back.statusCode).toBe(400)
+    expect(back.body).toContain('This sign-in expired or was started elsewhere')
+    expect(await memberTokens(leftover)).toHaveLength(0)
+  })
+
+  it('goes on to the page when a quiet answer is unreadable, and holds that account back', async () => {
+    await settle()
+    const id = await restResource('optiply_unreadable')
+    const run = await signInAndFollow('/apps', () => ({
+      error: 'login_required',
+      error_description: 'x'.repeat(1500),
+    }))
+    expect(run.status).toBe(302)
+    expect(run.end).toBe('/apps')
+    const config = await configOf(id)
+    expect((await holdBacks()).map((h) => h.resourceConfigId)).toContain(config.id)
   })
 })
 

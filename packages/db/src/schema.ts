@@ -369,8 +369,9 @@ export const oauthTokens = pgTable(
 )
 
 /**
- * People's own accounts not to connect quietly when they sign in (session 67): written when someone disconnects
- * their account on a resource, removed when they connect it again by hand.
+ * People's own accounts not to connect quietly when they sign in (session 67): when someone disconnected their account
+ * on a resource (`retry_after` null: until they connect it again by hand, which removes the row), or a quiet connect
+ * of it failed (`retry_after` set: tried again after then).
  */
 export const oauthAutoConnectOptouts = pgTable(
   'oauth_auto_connect_optouts',
@@ -381,6 +382,8 @@ export const oauthAutoConnectOptouts = pgTable(
     resourceConfigId: uuid()
       .notNull()
       .references(() => resourceConfigs.id, { onDelete: 'cascade' }),
+    /** Null: the person disconnected it. Set: a quiet connect failed; signing in tries again after this. */
+    retryAfter: timestamp({ withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [primaryKey({ columns: [t.userId, t.resourceConfigId] })],

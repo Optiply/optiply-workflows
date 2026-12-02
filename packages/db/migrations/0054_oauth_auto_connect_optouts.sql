@@ -1,6 +1,7 @@
 CREATE TABLE "oauth_auto_connect_optouts" (
 	"user_id" uuid NOT NULL,
 	"resource_config_id" uuid NOT NULL,
+	"retry_after" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "oauth_auto_connect_optouts_user_id_resource_config_id_pk" PRIMARY KEY("user_id","resource_config_id")
 );

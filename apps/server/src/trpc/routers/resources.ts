@@ -1002,8 +1002,11 @@ export const resourcesRouter = router({
       if (target.userId !== null) {
         await ctx.db
           .insert(oauthAutoConnectOptouts)
-          .values({ userId: target.userId, resourceConfigId: target.config.id })
-          .onConflictDoNothing()
+          .values({ userId: target.userId, resourceConfigId: target.config.id, retryAfter: null })
+          .onConflictDoUpdate({
+            target: [oauthAutoConnectOptouts.userId, oauthAutoConnectOptouts.resourceConfigId],
+            set: { retryAfter: null },
+          })
       }
       if (removed) {
         await ctx.audit({

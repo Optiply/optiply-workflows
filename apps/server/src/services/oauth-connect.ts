@@ -172,6 +172,11 @@ export interface AutoConnectChain {
   next?: string
   /** The resource configs tried, each once whatever came of it. */
   tried: string[]
+  /**
+   * The quiet connect under way: its state and config. Only a callback with this state goes back to the chain (a
+   * manual Connect's never does), and a failure holds this config back.
+   */
+  current?: { state: string; configId: string }
 }
 
 export const AUTO_CONNECT_COOKIE = 'ow_autoconnect'
@@ -188,8 +193,15 @@ export function autoConnectCookieOptions(config: Pick<Config, 'secureCookies'>) 
     secure: config.secureCookies,
   }
 }
-/** A chain tries this many accounts at most. */
-export const AUTO_CONNECT_MAX = 20
+/**
+ * A sign-in connects this many accounts at most: browsers give up after 20 redirects in a row, and the sign-in takes
+ * about 4 (to the provider, back, to the chain, to the page, one more if the provider's own pages redirect) and each
+ * account 3 (to the provider, back to the callback, back to the chain). The rest connect at the next sign-in.
+ */
+export const AUTO_CONNECT_MAX = 4
+
+/** A quiet connect that failed (a screen needed, another account, an error) isn't tried again for this long. */
+export const AUTO_CONNECT_RETRY_MS = 24 * 60 * 60 * 1000
 
 export const PENDING_COOKIE_PREFIX = 'ow_oauth_'
 export const PENDING_COOKIE_PATH = '/api/oauth'
