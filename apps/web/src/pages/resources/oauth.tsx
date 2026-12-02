@@ -422,35 +422,59 @@ interface AutoConnectState {
     sendsTo: string[]
     codeGetsToken: boolean
   } | null
+  /** Admins only: why a resource signing in where Optiply Workflows does can't connect automatically. */
+  problem: string | null
 }
 
-/** The approval question, with everything it approves and what that means for everyone. */
-function approvalQuestion(review: NonNullable<AutoConnectState['review']>): string {
+/**
+ * The confirmation: fixed words only. What is approved is shown as fields on the page (`ReviewFields`), so no setting an
+ * editor writes can lay out text in the question (fake lines, or real ones pushed out of view).
+ */
+function approvalQuestion(codeGetsToken: boolean): string {
   return [
-    'Connect everyone’s own Optiply account to this resource when they sign in, without asking them?',
+    'Connect everyone’s own Optiply account to this resource when they sign in, with the settings shown on the page, without asking them?',
     '',
     'From then on, any app or query on this resource, whoever wrote it, acts as the person who opens or runs it, with their account.',
-    '',
-    `Signs in at: ${review.authorizeUrl}`,
-    `With: ${review.authorizeParams.join(', ') || '(no other parameters)'}`,
-    `Client: ${review.clientId}`,
-    `Asks for: ${review.scope || '(no scopes)'}`,
-    `For the API: ${review.audience ?? '(none)'}`,
-    `Sends tokens to: ${review.sendsTo.join(', ')}`,
-    ...(review.codeGetsToken
+    ...(codeGetsToken
       ? [
           '',
-          'This is an SDK: its code snippets get each person’s token itself. Anyone who can write a snippet or app query on this resource can use that token or copy it out, for everyone it connects.',
+          'This is an SDK: its setup code, its installed packages and its code snippets get each person’s token itself. Anyone who can write a snippet or app query on this resource, or change its code or packages, can use that token or copy it out, for everyone it connects.',
         ]
       : []),
     '',
-    'Any change to these settings pauses it until an admin approves again.',
+    'Any change to the settings shown pauses it until an admin approves again.',
   ].join('\n')
 }
 
 /**
- * Connecting people's own accounts quietly when they sign in (session 67): whether it's on here, and for admins the
- * approval of the current settings (any change pauses it until approved again) and withdrawing it.
+ * What approving approves, one field per row: values wrap as plain text (line breaks and runs of spaces collapse), so a
+ * value can't pose as another row.
+ */
+function ReviewFields({ review }: { review: NonNullable<AutoConnectState['review']> }) {
+  const rows: [string, string][] = [
+    ['Signs in at', review.authorizeUrl],
+    ['Parameters', review.authorizeParams.join(', ') || '(none)'],
+    ['Client', review.clientId],
+    ['Asks for', review.scope || '(no scopes)'],
+    ['For the API', review.audience ?? '(none)'],
+    ['Sends tokens to', review.sendsTo.join(', ')],
+  ]
+  return (
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-xs">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted">{label}</dt>
+          <dd className="font-mono break-all whitespace-normal">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/**
+ * Connecting people's own accounts quietly when they sign in (session 67): whether it's on here, and for admins what
+ * approving approves, the approval of the current settings (any change pauses it until approved again), withdrawing
+ * it, and why a resource signing in where Optiply Workflows does can't.
  */
 function AutoConnect({
   state,
@@ -471,15 +495,15 @@ function AutoConnect({
   )
   // An approval on record, for the current settings or earlier ones: an admin can always withdraw it.
   const onRecord = state.approved || state.changed
-  // Kept while a refused approval's error is there: the reload may have made the settings ineligible meanwhile.
-  if (!state.eligible && !onRecord && !approval.error) return null
+  // Kept while a refused approval's error is there, or to tell an admin why it can't.
+  if (!state.eligible && !onRecord && !approval.error && !state.problem) return null
   const text =
     !state.eligible && !onRecord
-      ? 'These settings can’t connect people’s accounts automatically (they changed since this page was opened).'
+      ? 'These settings can’t connect people’s accounts automatically.'
       : state.active
         ? 'Connects automatically when people sign in: an admin approved these settings.'
         : state.approved
-          ? 'Automatic connecting is paused: these settings no longer qualify (where tokens go, the provider, or the sign-in changed).'
+          ? 'Automatic connecting is paused: these settings no longer qualify.'
           : state.changed
             ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
             : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
@@ -487,6 +511,13 @@ function AutoConnect({
   return (
     <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
       <p className="text-sm text-muted">{text}</p>
+      {state.problem && <p className="text-sm text-muted">{state.problem}</p>}
+      {me.isAdmin && review && state.eligible && <ReviewFields review={review} />}
+      {me.isAdmin && review?.codeGetsToken && state.eligible && (
+        <p className="text-xs text-muted">
+          An SDK’s setup code, installed packages and code snippets get each person’s token itself.
+        </p>
+      )}
       {me.isAdmin && (
         <div className="flex flex-wrap items-center gap-2">
           {state.eligible && !state.approved && review && (
@@ -494,7 +525,7 @@ function AutoConnect({
               loading={approval.isPending}
               onClick={async () => {
                 if (
-                  await confirmDialog(approvalQuestion(review), {
+                  await confirmDialog(approvalQuestion(review.codeGetsToken), {
                     title: 'Connect accounts automatically?',
                     confirm: 'Approve',
                   })
@@ -518,9 +549,6 @@ function AutoConnect({
             >
               {state.approved ? 'Stop connecting automatically' : 'Withdraw the earlier approval'}
             </Button>
-          )}
-          {state.changed && !state.eligible && (
-            <span className="text-xs text-muted">The new settings can’t connect automatically.</span>
           )}
         </div>
       )}
