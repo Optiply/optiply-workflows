@@ -172,6 +172,8 @@ export interface AutoConnectChain {
   next?: string
   /** The resource configs tried, each once whatever came of it. */
   tried: string[]
+  /** How many went to the provider (what the redirect limit counts; one failing before it doesn't). */
+  sent?: number
   /**
    * The quiet connect under way: its state and config. Only a callback with this state goes back to the chain (a
    * manual Connect's never does), and a failure holds this config back.

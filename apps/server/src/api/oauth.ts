@@ -203,7 +203,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       reply.clearCookie(AUTO_CONNECT_COOKIE, cookieOptions)
       return reply.redirect(safeNextPath(chain.next, config.PUBLIC_URL) ?? '/')
     }
-    if (!config.oidcEnabled || chain.tried.length >= AUTO_CONNECT_MAX) return done()
+    if (!config.oidcEnabled || (chain.sent ?? 0) >= AUTO_CONNECT_MAX) return done()
 
     let targets: Awaited<ReturnType<typeof autoConnectTargets>>
     try {
@@ -219,6 +219,8 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       chain.tried.push(target.configId)
       const state = createState()
       chain.current = { state, configId: target.configId }
+      // Counted as going to the provider; taken back if it fails before (the cookie is set again, or cleared, after).
+      chain.sent = (chain.sent ?? 0) + 1
       reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), autoCookieOptions)
       try {
         // Held back before the browser goes: a provider that never sends it back (its own error page, an outage)
@@ -232,6 +234,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
           state,
         )
       } catch (err) {
+        chain.sent -= 1
         await deferQuietConnect(db, user.id, target.configId).catch((deferErr: unknown) =>
           req.log.error({ err: deferErr }, 'Holding back a failed connect after sign-in failed'),
         )

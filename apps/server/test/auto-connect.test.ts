@@ -644,6 +644,25 @@ describe('the browser’s redirect budget and stray answers', () => {
     expect(await holdBacks()).toHaveLength(0)
   })
 
+  it('counts only the accounts that went to the provider towards the limit', async () => {
+    await settle()
+    const broken: string[] = []
+    for (let i = 1; i <= 3; i++) {
+      const id = await restResource(`optiply_aa_broken_${i}`)
+      await env.db
+        .update(resourceConfigs)
+        .set({ secrets: 'not-a-sealed-value' })
+        .where(eq(resourceConfigs.resourceId, id))
+      broken.push(id)
+    }
+    const fine = [await restResource('optiply_zz_fine_1'), await restResource('optiply_zz_fine_2')]
+    const run = await signInAndFollow('/apps')
+    expect(run.end).toBe('/apps')
+    expect(run.authorizes).toHaveLength(2)
+    for (const id of fine) expect(await memberTokens(id)).toHaveLength(1)
+    for (const id of broken) await env.db.delete(resourceConfigs).where(eq(resourceConfigs.resourceId, id))
+  })
+
   it("leaves a manual Connect's answer alone, even with a chain cookie left over", async () => {
     await settle()
     const manualOnly = await restResource('optiply_manual')
