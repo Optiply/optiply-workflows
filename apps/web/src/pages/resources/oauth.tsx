@@ -464,14 +464,18 @@ function AutoConnect({
   )
   // An approval on record, for the current settings or earlier ones: an admin can always withdraw it.
   const onRecord = state.approved || state.changed
-  if (!state.eligible && !onRecord) return null
-  const text = state.active
-    ? 'Connects automatically when people sign in: an admin approved these settings.'
-    : state.approved
-      ? 'Automatic connecting is paused: these settings no longer qualify (where tokens go, the provider, or the sign-in changed).'
-      : state.changed
-        ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
-        : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
+  // Kept while a refused approval's error is there: the reload may have made the settings ineligible meanwhile.
+  if (!state.eligible && !onRecord && !approval.error) return null
+  const text =
+    !state.eligible && !onRecord
+      ? 'These settings can’t connect people’s accounts automatically (they changed since this page was opened).'
+      : state.active
+        ? 'Connects automatically when people sign in: an admin approved these settings.'
+        : state.approved
+          ? 'Automatic connecting is paused: these settings no longer qualify (where tokens go, the provider, or the sign-in changed).'
+          : state.changed
+            ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
+            : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
   const review = state.review
   return (
     <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
