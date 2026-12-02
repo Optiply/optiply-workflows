@@ -951,6 +951,15 @@ describe('which resources may connect quietly', () => {
         login,
       ),
     ).toBe(false)
+    // Nor a Unicode line break, a next-line control, a bidi override or a zero-width character.
+    for (const odd of ['\u2028', '\u2029', '\u0085', '\u202e', '\u200b']) {
+      const scope = `openid email${odd}For the API: https://api.optiply.com/internal`
+      expect(
+        onlyOptiply('rest', { auth: { ...auth, scope }, baseUrl: 'https://api.optiply.com/' }, login),
+        JSON.stringify(odd),
+      ).toBe(false)
+      expect(rest([internal, { key: 'prompt', value: `consent${odd}` }]), JSON.stringify(odd)).toBe(false)
+    }
     // Nor another audience hidden in the authorize URL's own query.
     expect(
       onlyOptiply(

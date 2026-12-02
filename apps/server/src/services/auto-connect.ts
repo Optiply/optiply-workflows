@@ -39,8 +39,11 @@ const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set(['api.optiply.com'])
 /** The only authorize parameters a quiet connect may carry (exact names). */
 const QUIET_PARAMS: ReadonlySet<string> = new Set(['audience', 'prompt'])
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
-const CONTROL = /[\u0000-\u001f\u007f]/
+/**
+ * What could forge or hide a line of the admin's review: control characters (C0, C1 with U+0085, DEL), format
+ * characters (bidi overrides, zero-width) and the line and paragraph separators (U+2028, U+2029).
+ */
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 
 /** The one API a quietly connected token may be for (Auth0's `audience`): Optiply's own. */
 export const OPTIPLY_AUDIENCE = 'https://api.optiply.com/internal'
