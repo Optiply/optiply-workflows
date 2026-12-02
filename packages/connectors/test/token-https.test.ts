@@ -77,6 +77,44 @@ describe("a connected account's token", () => {
     await expect(refused).rejects.toMatchObject({ code: 'connection', details: { code: 'ENOTFOUND' } })
   })
 
+  it('never leaves a lookup unhandled when the query was already cancelled (it would crash the process)', async () => {
+    const c = client({ auth: signIn, baseUrl: 'http://127.0.0.1:8080/', allowPrivateNetwork: true })
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let started = 0
+      const failsLater = () => {
+        started++
+        return new Promise<{ address: string }[]>((_, reject) =>
+          setTimeout(
+            () => reject(Object.assign(new Error('getaddrinfo ENOTFOUND keycloak'), { code: 'ENOTFOUND' })),
+            5,
+          ),
+        )
+      }
+      const cancelled = AbortSignal.abort(new Error('the query was cancelled'))
+      await expect(
+        checkTokenScheme(c, new URL('http://keycloak:8080/x'), { lookup: failsLater, signal: cancelled }),
+      ).rejects.toThrow('the query was cancelled')
+      // No lookup started for a request already cancelled.
+      expect(started).toBe(0)
+      // Cancelled while the lookup runs, which then fails: the cancel wins, the failure is handled.
+      const controller = new AbortController()
+      const waiting = checkTokenScheme(c, new URL('http://keycloak:8080/x'), {
+        lookup: failsLater,
+        signal: controller.signal,
+      })
+      controller.abort(new Error('cancelled midway'))
+      await expect(waiting).rejects.toThrow('cancelled midway')
+      expect(started).toBe(1)
+      await new Promise((r) => setTimeout(r, 30))
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
   it("stops waiting for a name when the query's own timeout or cancel ends", async () => {
     const c = client({ auth: signIn, baseUrl: 'http://127.0.0.1:8080/', allowPrivateNetwork: true })
     const never = () => new Promise<{ address: string }[]>(() => {})

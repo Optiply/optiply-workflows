@@ -125,6 +125,8 @@ export async function privateHttpTarget(
   const cached = opts.lookup ? undefined : verdicts.get(host)
   if (cached && cached.until > Date.now()) return cached.private
   try {
+    // A request already cancelled starts no lookup (one left running would reject with nothing to handle it).
+    opts.signal?.throwIfAborted()
     const addresses = await abortable((opts.lookup ?? lookupAll)(host), opts.signal)
     const verdict = addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
     if (!opts.lookup) {
@@ -158,6 +160,9 @@ const verdicts = new Map<string, { private: boolean; until: number }>()
 /** `promise`, unless `signal` aborts first (with its reason). */
 function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return promise
+  // Handled whatever happens: if the signal wins, the lookup may still reject later, and an unhandled rejection ends
+  // the process.
+  promise.catch(() => {})
   signal.throwIfAborted()
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason)
