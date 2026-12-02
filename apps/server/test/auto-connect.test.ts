@@ -865,6 +865,73 @@ describe('admin approval', () => {
   })
 })
 
+describe('an SDK resource', () => {
+  it('is approved and sent to the provider quietly like the others', async () => {
+    const created = await admin.mutate('resources.create', {
+      type: 'sdk',
+      name: 'optiply_sdk_e2e',
+      slug: 'optiply_sdk_e2e',
+    })
+    expect(created.status, JSON.stringify(created.body)).toBe(200)
+    const id = data(created).id as string
+    const saved = await admin.mutate('resources.saveConfig', {
+      resourceId: id,
+      environmentId: prodId,
+      config: {
+        language: 'python',
+        packages: [],
+        baseUrl: 'https://api.optiply.com',
+        allowedHosts: [],
+        setup: 'def client(token):\n    return token',
+        auth: optiplyAuth(),
+      },
+      secrets: {},
+    })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    await env.db.insert(permissions).values({
+      groupId: allUsersId,
+      objectType: 'resource',
+      objectId: id,
+      environmentId: prodId,
+      level: 'use',
+    })
+    expect(await autoConnectOf(id)).toMatchObject({
+      eligible: true,
+      approved: false,
+      review: { sendsTo: ['api.optiply.com:443'], codeGetsToken: true },
+    })
+    expect((await approval(id, true)).status).toBe(200)
+    // Sent to the provider quietly with its own settings. (The token exchange isn't run here: the test's provider is
+    // plain http on 127.0.0.1, which an SDK without private networks rightly may not reach; that code is the same for
+    // every kind of resource and the REST tests run it.)
+    const run = await signInAndFollow('/apps', () => ({ error: 'login_required' }))
+    expect(run.end).toBe('/apps')
+    expect(run.authorizes).toHaveLength(1)
+    expect(Object.fromEntries(run.authorizes[0]!.searchParams)).toMatchObject({
+      prompt: 'none',
+      response_mode: 'query',
+      client_id: CLIENT_ID,
+      audience: 'https://api.optiply.com/internal',
+    })
+    // Changing its setup code pauses it (an admin approves again); nobody is disconnected for it.
+    const changed = await admin.mutate('resources.saveConfig', {
+      resourceId: id,
+      environmentId: prodId,
+      config: {
+        language: 'python',
+        packages: [],
+        baseUrl: 'https://api.optiply.com',
+        allowedHosts: [],
+        setup: 'def client(token):\n    return {"t": token}',
+        auth: optiplyAuth(),
+      },
+      secrets: {},
+    })
+    expect(changed.status).toBe(200)
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: true, approved: false, changed: true })
+  })
+})
+
 describe('the config actually used', () => {
   it('is checked again before the code is traded: an approval withdrawn meanwhile stores nothing', async () => {
     await clearHoldBacks()
