@@ -3,7 +3,14 @@ import { connect as tlsConnect } from 'node:tls'
 import { renderJson, renderTemplate, renderText } from '@ow/expressions'
 import { Agent, type buildConnector, FormData, fetch, Headers, type Response } from 'undici'
 import { networkError, readBody } from './http'
-import { guardedLookup, guardedLookupExcept, hostMatches, isPrivateAddress } from './net-guard'
+import {
+  guardedLookup,
+  guardedLookupExcept,
+  hostMatches,
+  isPrivateAddress,
+  type LookupAll,
+  privateHttpTarget,
+} from './net-guard'
 import { clientCredentialsToken } from './oauth'
 import type { RestConfig, RestQuery, RestSecrets } from './rest'
 import { sshConnectionError, tunnelFor } from './ssh/client'
@@ -286,25 +293,19 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
 /**
  * A connected account's token (OAuth sign-in) goes only over https: not in cleartext to an http URL a query names.
  * Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
- * SSH tunnel, or to a private address on a resource allowed to reach one (an admin's choice: a local stand-in), http
- * is still allowed; a public host never.
+ * SSH tunnel, or on a resource allowed to reach private networks (an admin's choice: a local stand-in) to a host that
+ * is private by where it is (an IP literal, or every address a name resolves to), http is still allowed; a public host
+ * never, whatever its name.
  */
-/**
- * A name that can't be on the public internet: one label (`internal-api`), or under a suffix kept for private use
- * (`.internal`, `.local`, `.lan`, `.localhost`; `host.docker.internal` included).
- */
-function privateName(host: string): boolean {
-  if (isIP(host.replace(/^\[|\]$/g, ''))) return false
-  if (host === 'localhost' || !host.includes('.')) return true
-  return /\.(internal|local|lan|localhost)\.?$/.test(host)
-}
-
-export function checkTokenScheme(client: Pick<HttpClient, 'config'>, url: URL): void {
+export async function checkTokenScheme(
+  client: Pick<HttpClient, 'config'>,
+  url: URL,
+  lookup?: LookupAll,
+): Promise<void> {
   const { config } = client
   if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
   if (config.ssh !== undefined) return
-  const host = url.hostname.toLowerCase()
-  if (config.allowPrivateNetwork && (isPrivateAddress(host) || privateName(host))) return
+  if (config.allowPrivateNetwork && (await privateHttpTarget(url.hostname, lookup))) return
   throw new ConnectorError('blocked', "A connected account's token is only sent over https")
 }
 
@@ -357,7 +358,7 @@ async function send(
   let previous: URL | undefined
   let { method, body } = init
   const headers = new Headers(init.headers)
-  checkTokenScheme(client, url)
+  await checkTokenScheme(client, url)
   for (let hop = 0; ; hop++) {
     try {
       checkHost(client, current)

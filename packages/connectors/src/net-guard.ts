@@ -91,3 +91,37 @@ export function hostMatches(hostname: string, pattern: string): boolean {
   if (p.startsWith('*.')) return host.endsWith(p.slice(1))
   return host === p
 }
+
+/** How `privateHttpTarget` resolves a name: every address it has. Tests pass their own. */
+export type LookupAll = (hostname: string) => Promise<{ address: string }[]>
+
+const lookupAll: LookupAll = (hostname) =>
+  new Promise((resolve, reject) =>
+    dnsLookup(hostname, { all: true }, (err, addresses) => (err ? reject(err) : resolve(addresses))),
+  )
+
+/**
+ * An address credentials may reach over plain http: a private one (loopback, private ranges, link-local, ULA), but
+ * not NAT64's 64:ff9b::/96, which reaches the public internet on networks that have it.
+ */
+function privateForCredentials(address: string): boolean {
+  const host = address.replace(/^\[|\]$/g, '').toLowerCase()
+  if (/^64:ff9b:/.test(host)) return false
+  return isPrivateAddress(host)
+}
+
+/**
+ * Whether a host is on a private network, by where it actually is: an IP literal as it is, a name by every address it
+ * resolves to (none, or one public, and it isn't). What sending credentials over plain http needs on a resource
+ * allowed to reach private networks: a name alone (`internal-api`, `ai`) says nothing about where it goes.
+ */
+export async function privateHttpTarget(hostname: string, lookup: LookupAll = lookupAll): Promise<boolean> {
+  const host = hostname.replace(/^\[|\]$/g, '')
+  if (isIP(host)) return privateForCredentials(host)
+  try {
+    const addresses = await lookup(host)
+    return addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
+  } catch {
+    return false
+  }
+}

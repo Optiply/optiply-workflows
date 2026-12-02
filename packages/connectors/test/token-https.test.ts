@@ -19,48 +19,69 @@ const client = (config: Record<string, unknown>) => ({
 })
 
 describe("a connected account's token", () => {
-  it('only goes over https', () => {
+  it('only goes over https', async () => {
     const c = client({ auth: signIn })
-    expect(() => checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).not.toThrow()
-    expect(() => checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).toThrow(
+    await expect(checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).rejects.toThrow(
       /only sent over https/,
     )
   })
 
-  it('may use http to a private address or name on a private-network resource, never to a public host', () => {
+  it('may use http to a host that is private by where it resolves, on a private-network resource', async () => {
     const c = client({ auth: signIn, baseUrl: 'http://127.0.0.1:8080/', allowPrivateNetwork: true })
-    expect(() => checkTokenScheme(c, new URL('http://127.0.0.1:8080/x'))).not.toThrow()
-    expect(() => checkTokenScheme(c, new URL('http://localhost:8080/x'))).not.toThrow()
-    expect(() => checkTokenScheme(c, new URL('http://10.1.2.3/x'))).not.toThrow()
-    // Names that can't be public: one label, or a private-use suffix.
-    for (const host of [
-      'internal-api:8080',
-      'host.docker.internal:3001',
-      'erp.corp.internal',
-      'nas.local',
-      'box.lan',
-    ]) {
-      expect(() => checkTokenScheme(c, new URL(`http://${host}/x`)), host).not.toThrow()
+    // A made-up DNS: names resolve where the test says.
+    const dns: Record<string, string[]> = {
+      'internal-api': ['172.18.0.5'],
+      'host.docker.internal': ['192.168.65.254'],
+      ai: ['209.59.119.34'],
+      'mixed.lan': ['10.0.0.2', '8.8.8.8'],
+      'nat64.internal': ['64:ff9b::808:808'],
+      'v6.internal': ['fd00::5'],
     }
-    expect(() => checkTokenScheme(c, new URL('http://api.optiply.com/x'))).toThrow(/only sent over https/)
-    expect(() => checkTokenScheme(c, new URL('http://internal.example.com/x'))).toThrow(
+    const lookup = async (host: string) => {
+      const found = dns[host]
+      if (!found) throw new Error('ENOTFOUND')
+      return found.map((address) => ({ address }))
+    }
+    const check = (url: string) => checkTokenScheme(c, new URL(url), lookup)
+    for (const url of [
+      'http://127.0.0.1:8080/x',
+      'http://10.1.2.3/x',
+      'http://[fd00::1]/x',
+      'http://internal-api:8080/x',
+      'http://host.docker.internal:3001/x',
+      'http://v6.internal/x',
+    ]) {
+      await expect(check(url), url).resolves.toBeUndefined()
+    }
+    // A name says nothing: a one-label name on a public address, one address public, NAT64, or nowhere.
+    for (const url of [
+      'http://ai/x',
+      'http://mixed.lan/x',
+      'http://nat64.internal/x',
+      'http://nowhere.internal/x',
+      'http://8.8.8.8/x',
+      'http://[64:ff9b::808:808]/x',
+    ]) {
+      await expect(check(url), url).rejects.toThrow(/only sent over https/)
+    }
+  })
+
+  it('may use http through an SSH tunnel (what is reached is the SSH server’s network)', async () => {
+    const c = { config: { ...client({ auth: signIn }).config, ssh: { hops: [] } as never } }
+    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBeUndefined()
+  })
+
+  it('never over http on a resource that may not reach private networks', async () => {
+    const c = client({ auth: signIn })
+    const lookup = async () => [{ address: '172.18.0.5' }]
+    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'), lookup)).rejects.toThrow(
       /only sent over https/,
     )
-    expect(() => checkTokenScheme(c, new URL('http://8.8.8.8/x'))).toThrow(/only sent over https/)
   })
 
-  it('may use http through an SSH tunnel (what is reached is the SSH server’s network)', () => {
-    const c = { config: { ...client({ auth: signIn }).config, ssh: { hops: [] } as never } }
-    expect(() => checkTokenScheme(c, new URL('http://internal-api:8080/x'))).not.toThrow()
-  })
-
-  it('never to a private name on a resource that may not reach private networks', () => {
-    const c = client({ auth: signIn })
-    expect(() => checkTokenScheme(c, new URL('http://internal-api:8080/x'))).toThrow(/only sent over https/)
-  })
-
-  it("leaves other sign-ins' http as it was", () => {
+  it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
-    expect(() => checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).not.toThrow()
+    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
   })
 })
