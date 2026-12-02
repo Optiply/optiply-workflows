@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { checkTokenScheme } from '../src/http-core'
+import { exchangeCode, refreshAccessToken, revokeToken } from '../src/oauth'
 import { restConfigSchema } from '../src/rest'
 
 // A connected account's token (OAuth sign-in) goes only over https, even to an allowed host a query names with
@@ -83,5 +84,44 @@ describe("a connected account's token", () => {
   it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
     await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+  })
+})
+
+describe("a connected account's grant (code exchange, refresh, revocation)", () => {
+  const auth = {
+    ...signIn,
+    provider: 'custom' as const,
+    scope: 'openid',
+    authorizeParams: [],
+    clientAuth: 'none' as const,
+    pkce: true,
+  }
+  const opts = (allowPrivateNetwork: boolean) => ({
+    signal: AbortSignal.timeout(5_000),
+    allowPrivateNetwork,
+    lookup: async () => [{ address: '8.8.8.8' }],
+  })
+
+  it('is only exchanged over https', async () => {
+    const http = { ...auth, tokenUrl: 'http://login.example.com/oauth/token' }
+    await expect(
+      exchangeCode(
+        http,
+        undefined,
+        { code: 'c', redirectUri: 'https://x/cb', codeVerifier: 'v' },
+        opts(false),
+      ),
+    ).rejects.toThrow(/only exchanged over https/)
+    await expect(refreshAccessToken(http, undefined, 'refresh', opts(false))).rejects.toThrow(
+      /only exchanged over https/,
+    )
+    // A public host stays refused even on a private-network resource.
+    await expect(refreshAccessToken(http, undefined, 'refresh', opts(true))).rejects.toThrow(
+      /only exchanged over https/,
+    )
+    const revoke = { ...http, revokeUrl: 'http://login.example.com/oauth/revoke' }
+    await expect(
+      revokeToken(revoke, undefined, { value: 'refresh', type: 'refresh_token' }, opts(false)),
+    ).rejects.toThrow(/only exchanged over https/)
   })
 })

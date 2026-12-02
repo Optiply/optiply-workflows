@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Agent, type Dispatcher, fetch, Headers, type Response } from 'undici'
 import { networkError } from './http'
-import { guardedLookup, isPrivateAddress } from './net-guard'
+import { guardedLookup, isPrivateAddress, type LookupAll, privateHttpTarget } from './net-guard'
 import type { OAuthProviderId } from './oauth-presets'
 import { ConnectorError } from './types'
 
@@ -43,6 +43,20 @@ export interface TokenRequestOptions {
   /** Used instead of the module's shared agents (the REST connector passes its client's). */
   dispatcher?: Dispatcher
   now?: Date
+  /** How a token URL's name is resolved for the https rule (`requireHttpsForAccount`); tests pass their own. */
+  lookup?: LookupAll
+}
+
+/**
+ * A connected account's grant (the code exchange, refreshes, revocation) goes only over https: the code, the PKCE
+ * verifier, the refresh token and any client secret in cleartext would let anyone on the path take the account. On a
+ * resource allowed to reach private networks, http to a host that is private by where it is (an IP literal, or every
+ * address a name resolves to) is still allowed: a local stand-in.
+ */
+async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Promise<void> {
+  if (url.protocol === 'https:') return
+  if (opts.allowPrivateNetwork && (await privateHttpTarget(url.hostname, opts.lookup))) return
+  throw new ConnectorError('blocked', "A connected account's tokens are only exchanged over https")
 }
 
 /** The provider no longer accepts the grant (revoked, expired, or a rotated refresh token reused): reconnect. */
@@ -119,7 +133,7 @@ export async function exchangeCode(
     redirect_uri: grant.redirectUri,
   })
   if (grant.codeVerifier) form.set('code_verifier', grant.codeVerifier)
-  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts)
+  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts, true)
   return parseTokenSet(auth.provider, body, opts.now ?? new Date())
 }
 
@@ -136,7 +150,7 @@ export async function refreshAccessToken(
   const form = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken })
   // Entra ID wants the scopes again on a refresh; elsewhere the original grant's scopes apply.
   if (auth.provider === 'microsoft' && auth.scope.trim()) form.set('scope', auth.scope.trim())
-  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts)
+  const body = await requestToken(auth.tokenUrl, form, { ...auth, clientSecret }, opts, true)
   const tokens = parseTokenSet(auth.provider, body, opts.now ?? new Date())
   return { ...tokens, refreshToken: tokens.refreshToken ?? refreshToken }
 }
@@ -235,6 +249,7 @@ export async function revokeToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
+  await requireHttpsForAccount(url, opts)
   const form = new URLSearchParams({ token: token.value, token_type_hint: token.type })
   const headers = clientRequest(form, { ...auth, clientSecret })
   let res: Response
@@ -271,6 +286,8 @@ async function requestToken(
   form: URLSearchParams,
   client: OAuthClient,
   opts: TokenRequestOptions,
+  /** A connected account's grant (code exchange, refresh): https only (`requireHttpsForAccount`). */
+  account = false,
 ): Promise<Record<string, unknown>> {
   const headers = clientRequest(form, client)
 
@@ -282,6 +299,7 @@ async function requestToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
+  if (account) await requireHttpsForAccount(url, opts)
   const dispatcher = opts.dispatcher ?? sharedAgent(opts.allowPrivateNetwork)
 
   // Redirects are followed by hand, and only on the same origin: the request carries the client secret, and a

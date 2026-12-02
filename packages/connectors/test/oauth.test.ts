@@ -268,7 +268,12 @@ describe('exchanging the code', () => {
         { ...opts(), allowPrivateNetwork: false },
       ),
     )
-    expect(named).toMatchObject({ code: 'blocked', message: expect.stringMatching(/private address/) })
+    // A name over http: refused before any request, by the https rule for a connected account's grant (it can't
+    // be told private without the resource allowing private networks).
+    expect(named).toMatchObject({
+      code: 'blocked',
+      message: expect.stringMatching(/only exchanged over https/),
+    })
     expect(requests).toHaveLength(0)
   })
 
