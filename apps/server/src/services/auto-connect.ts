@@ -1,7 +1,7 @@
 import { httpConfigFor, OPTIPLY_LOGIN_URLS } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import { type Db, oauthAutoConnectOptouts, oauthTokens, resourceConfigs, resources } from '@ow/db'
-import { eq, isNotNull } from 'drizzle-orm'
+import { and, eq, isNotNull } from 'drizzle-orm'
 import { AUTO_CONNECT_RETRY_MS } from './oauth-connect'
 import { authFingerprint, renewable } from './oauth-tokens'
 import { loadAccess } from './permissions'
@@ -153,4 +153,17 @@ export async function deferQuietConnect(db: Db, userId: string, resourceConfigId
       set: { retryAfter },
       setWhere: isNotNull(oauthAutoConnectOptouts.retryAfter),
     })
+}
+
+/** A quiet connect that worked: its hold-back (written before the browser went to the provider) goes. */
+export async function clearQuietHoldBack(db: Db, userId: string, resourceConfigId: string): Promise<void> {
+  await db
+    .delete(oauthAutoConnectOptouts)
+    .where(
+      and(
+        eq(oauthAutoConnectOptouts.userId, userId),
+        eq(oauthAutoConnectOptouts.resourceConfigId, resourceConfigId),
+        isNotNull(oauthAutoConnectOptouts.retryAfter),
+      ),
+    )
 }

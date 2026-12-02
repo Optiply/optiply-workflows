@@ -232,7 +232,8 @@ class Jar {
 }
 
 /** How the provider answers a quiet /authorize: a code, or an error. */
-type Answered = { code: string } | { error: string; error_description?: string }
+/** A code, an error, or `stranded`: the provider shows a page of its own and never sends the browser back. */
+type Answered = { code: string } | { error: string; error_description?: string } | { stranded: true }
 type Answer = (authorize: URL, jar: Jar) => Answered | Promise<Answered>
 const grantAll = (authorize: URL): Answered => ({
   code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}`,
@@ -288,6 +289,7 @@ async function follow(
       const authorize = new URL(location)
       authorizes.push(authorize)
       const answered = await answer(authorize, jar)
+      if ('stranded' in answered) return { end: location, status: res.statusCode, authorizes, jar }
       const query = new URLSearchParams({ ...answered, state: authorize.searchParams.get('state')! })
       url = `/api/oauth/callback?${query}`
     } else if (location.startsWith('/api/')) {
@@ -596,6 +598,22 @@ describe('the browser’s redirect budget and stray answers', () => {
     const second = await signInAndFollow()
     expect(second.authorizes).toHaveLength(2)
     for (const id of ids) expect(await memberTokens(id)).toHaveLength(1)
+  })
+
+  it('holds back an account whose provider never sends the browser back, so only one sign-in is caught', async () => {
+    await settle()
+    const id = await restResource('optiply_stranded')
+    const run = await signInAndFollow('/apps', () => ({ stranded: true }))
+    expect(run.end).toMatch(/\/authorize\?/)
+    // The next sign-in doesn't go there again: straight to the page.
+    const next = await signInAndFollow('/apps')
+    expect(next.afterSignIn).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
+    // Once the day is over it's tried again, and a quiet connect that works leaves no hold-back.
+    await clearHoldBacks()
+    await signInAndFollow()
+    expect(await memberTokens(id)).toHaveLength(1)
+    expect(await holdBacks()).toHaveLength(0)
   })
 
   it("leaves a manual Connect's answer alone, even with a chain cookie left over", async () => {

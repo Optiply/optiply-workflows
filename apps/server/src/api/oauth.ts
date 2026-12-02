@@ -8,7 +8,7 @@ import { recordAudit } from '../audit'
 import { safeNextPath } from '../auth/next-path'
 import { lookupSession, SESSION_COOKIE, type SessionUser } from '../auth/sessions'
 import type { Config } from '../config'
-import { autoConnectTargets, deferQuietConnect } from '../services/auto-connect'
+import { autoConnectTargets, clearQuietHoldBack, deferQuietConnect } from '../services/auto-connect'
 import {
   AUTO_CONNECT_COOKIE,
   AUTO_CONNECT_MAX,
@@ -202,6 +202,9 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       chain.current = { state, configId: target.configId }
       reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), autoCookieOptions)
       try {
+        // Held back before the browser goes: a provider that never sends it back (its own error page, an outage)
+        // doesn't catch every sign-in. A quiet connect that works clears it.
+        await deferQuietConnect(db, user.id, target.configId)
         return await beginConnect(
           reply,
           user,
@@ -369,6 +372,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       consentHash: consent,
       connectedBy: user.id,
     })
+    if (silent && target.userId !== null) await clearQuietHoldBack(db, target.userId, target.config.id)
     await recordAudit(db, {
       actorUserId: user.id,
       action: 'resource.oauth_connected',
