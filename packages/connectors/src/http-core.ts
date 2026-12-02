@@ -358,7 +358,6 @@ async function send(
   let previous: URL | undefined
   let { method, body } = init
   const headers = new Headers(init.headers)
-  await checkTokenScheme(client, url)
   for (let hop = 0; ; hop++) {
     try {
       checkHost(client, current)
@@ -371,6 +370,9 @@ async function send(
         `${previous.host} redirected to ${current.origin}${current.pathname}. ${err.message}`,
       )
     }
+    // The token's request (the first; a hop to another origin drops it), once its host is one it may reach: no
+    // lookup of a name the resource may not reach at all.
+    if (hop === 0) await checkTokenScheme(client, current)
     let res: Response
     try {
       res = await fetch(current, {

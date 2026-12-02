@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkTokenScheme } from '../src/http-core'
+import { checkTokenScheme, createHttpClient, destroyHttpClient, httpRequest } from '../src/http-core'
 import { exchangeCode, refreshAccessToken, revokeToken } from '../src/oauth'
 import { restConfigSchema } from '../src/rest'
 
@@ -84,6 +84,31 @@ describe("a connected account's token", () => {
   it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
     await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+  })
+})
+
+describe('the order of the checks on a request', () => {
+  it('refuses a host the resource may not reach before looking its name up for the https rule', async () => {
+    const client = createHttpClient(
+      restConfigSchema.parse({
+        baseUrl: 'https://api.optiply.com/v1/',
+        auth: signIn,
+        allowPrivateNetwork: true,
+      }),
+      { headers: {}, values: {} },
+    )
+    try {
+      // `.invalid` never resolves: had the https rule looked it up first, it would say "only sent over https".
+      await expect(
+        httpRequest(
+          client,
+          { method: 'GET', url: new URL('http://elsewhere.invalid/x') },
+          { signal: AbortSignal.timeout(5_000), credentials: { accessToken: async () => 'token' } as never },
+        ),
+      ).rejects.toThrow(/elsewhere\.invalid isn't allowed for this resource/)
+    } finally {
+      await destroyHttpClient(client)
+    }
   })
 })
 
