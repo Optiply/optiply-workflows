@@ -232,7 +232,9 @@ class Jar {
 /** How the provider answers a quiet /authorize: a code, or an error. */
 type Answered = { code: string } | { error: string; error_description?: string }
 type Answer = (authorize: URL, jar: Jar) => Answered | Promise<Answered>
-const grantAll: Answer = (authorize) => ({ code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}` })
+const grantAll = (authorize: URL): Answered => ({
+  code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}`,
+})
 
 /**
  * Signs in as the member through the fake Auth0 and follows the browser's redirects: our routes are injected, the
