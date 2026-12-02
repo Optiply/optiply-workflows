@@ -1,3 +1,4 @@
+import { OPTIPLY_LOGIN_URLS } from '@ow/connectors'
 import { type Db, users } from '@ow/db'
 import { eq } from 'drizzle-orm'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
@@ -40,10 +41,11 @@ function oidcClient(config: Config) {
 
 /**
  * Where signing out sends the browser so the provider's own session ends too (else Sign in lets the person straight
- * back in): its end_session_endpoint (OIDC RP-initiated logout), or Auth0's /v2/logout; none for Google.
+ * back in): its end_session_endpoint (OIDC RP-initiated logout), or Auth0's /v2/logout (an `*.auth0.com` tenant, or
+ * one of Optiply's own Auth0 domains: login.optiply.com doesn't advertise an end_session_endpoint); none for Google.
  */
-async function providerLogoutUrl(
-  config: Config,
+export async function providerLogoutUrl(
+  config: Pick<Config, 'OIDC_ISSUER' | 'OIDC_CLIENT_ID' | 'PUBLIC_URL'>,
   getOidc: () => Promise<oidc.Configuration>,
 ): Promise<string | null> {
   if (isGoogle(config.OIDC_ISSUER)) return null
@@ -60,13 +62,20 @@ async function providerLogoutUrl(
     // The provider unreachable: its session stays, ours is gone anyway.
     return null
   }
-  if (/\.auth0\.com$/.test(new URL(config.OIDC_ISSUER).hostname)) {
+  if (isAuth0(config.OIDC_ISSUER)) {
     const url = new URL('/v2/logout', config.OIDC_ISSUER)
     url.searchParams.set('client_id', config.OIDC_CLIENT_ID!)
     url.searchParams.set('returnTo', returnTo)
     return url.toString()
   }
   return null
+}
+
+/** An Auth0 tenant: by its Auth0 name, or one of Optiply's Auth0 sign-in domains (a custom domain, login.optiply.com). */
+function isAuth0(issuer: string): boolean {
+  const url = new URL(issuer)
+  if (/\.auth0\.com$/.test(url.hostname)) return true
+  return url.protocol === 'https:' && OPTIPLY_LOGIN_URLS.some((known) => new URL(known).host === url.host)
 }
 
 export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: Config }) {

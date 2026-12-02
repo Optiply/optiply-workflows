@@ -54,7 +54,12 @@ export {
   describeAws,
 } from './aws/credentials'
 export { S3_MAX_BYTES, type S3Handle, s3Client, s3Connector } from './aws/s3'
-export { type BigQueryEndpoints, bigqueryConnector, createBigQueryConnector } from './bigquery'
+export {
+  type BigQueryEndpoints,
+  bigqueryConnector,
+  createBigQueryConnector,
+  OPTIPLY_LOGIN_URLS,
+} from './bigquery'
 export {
   CodeFetcher,
   type CodeFetcherOptions,
