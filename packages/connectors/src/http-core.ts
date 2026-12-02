@@ -289,12 +289,22 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
  * SSH tunnel, or to a private address on a resource allowed to reach one (an admin's choice: a local stand-in), http
  * is still allowed; a public host never.
  */
+/**
+ * A name that can't be on the public internet: one label (`internal-api`), or under a suffix kept for private use
+ * (`.internal`, `.local`, `.lan`, `.localhost`; `host.docker.internal` included).
+ */
+function privateName(host: string): boolean {
+  if (isIP(host.replace(/^\[|\]$/g, ''))) return false
+  if (host === 'localhost' || !host.includes('.')) return true
+  return /\.(internal|local|lan|localhost)\.?$/.test(host)
+}
+
 export function checkTokenScheme(client: Pick<HttpClient, 'config'>, url: URL): void {
   const { config } = client
   if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
   if (config.ssh !== undefined) return
   const host = url.hostname.toLowerCase()
-  if (config.allowPrivateNetwork && (host === 'localhost' || isPrivateAddress(host))) return
+  if (config.allowPrivateNetwork && (isPrivateAddress(host) || privateName(host))) return
   throw new ConnectorError('blocked', "A connected account's token is only sent over https")
 }
 
