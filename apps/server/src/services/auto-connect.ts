@@ -36,6 +36,12 @@ export interface AutoConnectTarget {
  */
 const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set(['api.optiply.com'])
 
+/** The only authorize parameters a quiet connect may carry (exact names). */
+const QUIET_PARAMS: ReadonlySet<string> = new Set(['audience', 'prompt'])
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+const CONTROL = /[\u0000-\u001f\u007f]/
+
 /** The one API a quietly connected token may be for (Auth0's `audience`): Optiply's own. */
 export const OPTIPLY_AUDIENCE = 'https://api.optiply.com/internal'
 
@@ -79,6 +85,13 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   // reads them case-sensitively, so a look-alike (`Audience`, `audience `) is refused rather than read as the one; and
   // the authorize URL carries no query of its own, where another `audience` would hide.
   if (new URL(auth.authorizeUrl).search !== '') return false
+  // No other parameter: one Auth0 or a tenant Action reads (`resource`, `organization`, a custom one) could change what
+  // is issued. `prompt` may stay: the quiet connect sets its own. And nothing the admin's review shows holds a control
+  // character, so no line of it can be forged (a newline in a value) or hidden.
+  const params = auth.authorizeParams.filter((p) => p.key)
+  if (params.some((p) => !QUIET_PARAMS.has(p.key))) return false
+  const shown = [auth.clientId, auth.scope, ...params.flatMap((p) => [p.key, p.value])]
+  if (shown.some((text) => CONTROL.test(text))) return false
   const audienceLike = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
   if (audienceLike.length !== 1 || audienceLike[0]!.key !== 'audience') return false
   if (audienceLike[0]!.value !== OPTIPLY_AUDIENCE) return false

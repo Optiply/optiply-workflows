@@ -507,7 +507,7 @@ describe('a chain that runs into trouble', () => {
       .set({ secrets: 'not-a-sealed-value' })
       .where(eq(resourceConfigs.resourceId, resourceId))
 
-  it("answers as a GET even when the resource's own parameters ask otherwise", async () => {
+  it('never connects quietly a resource asking for another answer mode (it would strand the browser)', async () => {
     const id = await restResource('optiply_web_message', {
       auth: optiplyAuth({
         authorizeParams: [
@@ -516,9 +516,11 @@ describe('a chain that runs into trouble', () => {
         ],
       }),
     })
-    const run = await signInAndFollow()
-    expect(run.authorizes.map((a) => a.searchParams.get('response_mode'))).toEqual(['query'])
-    expect(await memberTokens(id)).toHaveLength(1)
+    // Only `audience` and `prompt` may be set: it isn't eligible (every quiet request also sets response_mode=query).
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: false })
+    const run = await signInAndFollow('/apps')
+    expect(run.afterSignIn).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
   })
 
   it('goes on to the page when a resource fails before the provider', async () => {
@@ -933,6 +935,22 @@ describe('which resources may connect quietly', () => {
     expect(rest([{ key: 'Audience', value: 'https://api.optiply.com/internal' }])).toBe(false)
     expect(rest([{ key: 'audience ', value: 'https://api.optiply.com/internal' }])).toBe(false)
     expect(rest([{ key: 'audience', value: ' https://api.optiply.com/internal' }])).toBe(false)
+    // No other parameter (one Auth0 or a tenant Action reads could change what is issued); `prompt` may stay.
+    const internal = { key: 'audience', value: 'https://api.optiply.com/internal' }
+    expect(rest([internal, { key: 'prompt', value: 'consent' }])).toBe(true)
+    expect(rest([internal, { key: 'resource', value: 'https://optiply.eu.auth0.com/api/v2/' }])).toBe(false)
+    expect(rest([internal, { key: 'organization', value: 'org_1' }])).toBe(false)
+    // Nothing the review shows can hold a control character (a newline would forge a line of it).
+    expect(rest([internal, { key: 'prompt', value: 'consent\nSends tokens to: api.optiply.com' }])).toBe(
+      false,
+    )
+    expect(
+      onlyOptiply(
+        'rest',
+        { auth: { ...auth, scope: 'openid email\nFor the API: x' }, baseUrl: 'https://api.optiply.com/' },
+        login,
+      ),
+    ).toBe(false)
     // Nor another audience hidden in the authorize URL's own query.
     expect(
       onlyOptiply(
