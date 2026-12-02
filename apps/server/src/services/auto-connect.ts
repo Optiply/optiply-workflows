@@ -72,31 +72,49 @@ const originOf = (url: string | undefined) => {
  * get the person's token itself and can return it in any form, a risk the admin's review states before approving.
  */
 export function onlyOptiply(type: string, config: Record<string, unknown>, signInOrigin: string): boolean {
+  return quietConnectProblem(type, config, signInOrigin) === null
+}
+
+/**
+ * Why this config can't be connected quietly (`onlyOptiply`), in words an admin can act on; null when it can. The
+ * first rule it breaks, in the order below.
+ */
+export function quietConnectProblem(
+  type: string,
+  config: Record<string, unknown>,
+  signInOrigin: string,
+): string | null {
   // Not through an SSH tunnel (one end of it is whoever set it up), whatever its settings.
-  if ((config as { ssh?: unknown }).ssh) return false
+  if ((config as { ssh?: unknown }).ssh) return 'It goes through an SSH tunnel.'
   const http = httpConfigFor(type, config)
-  if (http?.auth.type !== 'oauth2AuthorizationCode' || http.auth.tokens !== 'perUser') return false
+  if (http?.auth.type !== 'oauth2AuthorizationCode' || http.auth.tokens !== 'perUser') {
+    return 'It doesn’t sign each person in with their own account (OAuth).'
+  }
   const { auth } = http
+  // The provider is the sign-in's own, scheme included: an http:// token URL on the same host would send the code,
+  // the PKCE verifier and refresh tokens in cleartext.
+  const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
+  if (!providerUrls.every((u) => originOf(u) === signInOrigin)) {
+    return `Its authorize, token and revocation URLs must be on ${signInOrigin}, where Optiply Workflows signs people in.`
+  }
   // Who was connected is checked against the person signed in (the ID token's verified email): without `openid` and
   // `email` it can't be, and every quiet connect would be refused.
   const scopes = new Set(auth.scope.split(/[\s,]+/).filter(Boolean))
-  if (!scopes.has('openid') || !scopes.has('email')) return false
+  if (!scopes.has('openid') || !scopes.has('email')) return 'Its scope must include openid and email.'
   // PKCE on: a code that leaks from the callback can't be traded without the verifier (a public client has no secret).
-  if (!auth.pkce) return false
-  // A token for Optiply's API only: the audience is that one, said once and exactly as sent (not Auth0's Management
-  // API, nor none, which leaves it to the tenant's default). The request sends parameter names as written and Auth0
-  // reads them case-sensitively, so a look-alike (`Audience`, `audience `) is refused rather than read as the one; and
-  // the authorize URL carries no query of its own, where another `audience` would hide.
-  // A plain URL, as the browser would send it: no query (another `audience` would hide there) and no fragment (never
-  // sent, so free text: line breaks in it would forge the review's first line).
+  if (!auth.pkce) return 'PKCE must be on.'
+  // A plain authorize URL: no query (another `audience` would hide there) and no fragment (never sent, so free text).
+  // Compared as the browser reads it (case, default port), and shown that way in the review.
   const authorize = new URL(auth.authorizeUrl)
-  if (authorize.search !== '' || authorize.hash !== '' || auth.authorizeUrl.includes('#')) return false
-  if (auth.authorizeUrl !== authorize.href) return false
+  if (authorize.search !== '' || authorize.hash !== '' || auth.authorizeUrl.includes('#')) {
+    return 'Its authorize URL may not have a query (?…) or a fragment (#…).'
+  }
   // No other parameter: one Auth0 or a tenant Action reads (`resource`, `organization`, a custom one) could change what
-  // is issued. `prompt` may stay: the quiet connect sets its own. And nothing the admin's review shows holds a control
-  // character, so no line of it can be forged (a newline in a value) or hidden.
+  // is issued. `prompt` may stay: the quiet connect sets its own.
   const params = auth.authorizeParams.filter((p) => p.key)
-  if (params.some((p) => !QUIET_PARAMS.has(p.key))) return false
+  if (params.some((p) => !QUIET_PARAMS.has(p.key)))
+    return 'Only the audience and prompt parameters may be set.'
+  // Nothing the admin's review shows holds a control or line-break character.
   const shown = [
     auth.authorizeUrl,
     auth.clientId,
@@ -104,26 +122,49 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
     ...params.flatMap((p) => [p.key, p.value]),
     ...http.allowedHosts,
   ]
-  if (shown.some((text) => CONTROL.test(text))) return false
+  if (shown.some((text) => CONTROL.test(text))) return 'A setting holds a control or line-break character.'
+  // A token for Optiply's API only: the audience is that one, said once and exactly as sent (not Auth0's Management
+  // API, nor none, which leaves it to the tenant's default). Names are sent as written and Auth0 reads them
+  // case-sensitively, so a look-alike (`Audience`) is refused rather than read as the one.
   const audienceLike = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
-  if (audienceLike.length !== 1 || audienceLike[0]!.key !== 'audience') return false
-  if (audienceLike[0]!.value !== OPTIPLY_AUDIENCE) return false
-  // The provider is the sign-in's own, scheme included: an http:// token URL on the same host would send the code,
-  // the PKCE verifier and refresh tokens in cleartext.
-  const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
-  if (!providerUrls.every((u) => originOf(u) === signInOrigin)) return false
-  if (type === 'bigquery') return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'
+  if (
+    audienceLike.length !== 1 ||
+    audienceLike[0]!.key !== 'audience' ||
+    audienceLike[0]!.value !== OPTIPLY_AUDIENCE
+  ) {
+    return `Its audience must be exactly ${OPTIPLY_AUDIENCE}, set once.`
+  }
+  const onlyApi = 'Its base URL must be https://api.optiply.com, and its allowed hosts only api.optiply.com.'
+  if (type === 'bigquery') {
+    return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'
+      ? null
+      : 'BigQuery must sign in with an Optiply account.'
+  }
   if (type === 'sdk') {
     // Where the runner lets it connect: its allowed hosts, else the base URL's host; never a private network (its
     // proxy also passes plain http to an allowed host).
-    if (http.allowPrivateNetwork) return false
+    if (http.allowPrivateNetwork) return 'Private networks must be off.'
     const base = new URL(http.baseUrl)
     const hosts = http.allowedHosts.length ? http.allowedHosts : [base.host]
-    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every(optiplyHost)
+    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every(optiplyHost) ? null : onlyApi
   }
-  if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') return false
+  if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') {
+    return 'This kind of resource can’t connect accounts automatically.'
+  }
   const base = new URL(http.baseUrl)
   return base.protocol === 'https:' && optiplyHost(base.host) && http.allowedHosts.every(optiplyHost)
+    ? null
+    : onlyApi
+}
+
+/** Whether this config signs people in where Optiply Workflows does: its eligibility is worth explaining to admins. */
+export function signsInAtOptiply(
+  type: string,
+  config: Record<string, unknown>,
+  signInOrigin: string,
+): boolean {
+  const http = httpConfigFor(type, config)
+  return http?.auth.type === 'oauth2AuthorizationCode' && originOf(http.auth.authorizeUrl) === signInOrigin
 }
 
 /** What an admin approves, shown before they do: the client, what it asks for, and where the tokens go. */
@@ -158,7 +199,8 @@ export function quietConnectSummary(
         : [base.host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
   return {
     provider: originOf(auth.authorizeUrl) ?? auth.authorizeUrl,
-    authorizeUrl: auth.authorizeUrl,
+    // As the browser reads it: what it is sent to.
+    authorizeUrl: new URL(auth.authorizeUrl).href,
     authorizeParams: auth.authorizeParams.filter((p) => p.key).map((p) => `${p.key}=${p.value}`),
     clientId: auth.clientId,
     scope: auth.scope,

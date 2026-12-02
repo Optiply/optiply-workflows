@@ -54,8 +54,10 @@ import {
   onlyOptiply,
   type QuietConnectSummary,
   quietConnectApproved,
+  quietConnectProblem,
   quietConnectSummary,
   signInOriginOf,
+  signsInAtOptiply,
 } from '../../services/auto-connect'
 import { awsIdentityView, awsSettingsProblem } from '../../services/aws'
 import {
@@ -467,6 +469,11 @@ function autoConnectState(
   const eligible = !!origin && onlyOptiply(type, settings, origin)
   const approved = quietConnectApproved(type, row)
   const summary = forAdmin ? quietConnectSummary(type, settings) : null
+  // For admins, on a resource signing people in where Optiply Workflows does: why it doesn't qualify.
+  const problem =
+    forAdmin && origin && !eligible && signsInAtOptiply(type, settings, origin)
+      ? quietConnectProblem(type, settings, origin)
+      : null
   return {
     eligible,
     approved,
@@ -474,6 +481,7 @@ function autoConnectState(
     active: approved && eligible,
     changed: row.autoConnectHash !== null && !approved,
     review: summary && { fingerprint: authFingerprint(type, settings)!, ...summary },
+    problem,
   }
 }
 
@@ -483,6 +491,8 @@ interface AutoConnectState {
   active: boolean
   changed: boolean
   review: (QuietConnectSummary & { fingerprint: string }) | null
+  /** Admins only: why a resource signing in where Optiply Workflows does can't connect automatically. */
+  problem: string | null
 }
 
 export const resourcesRouter = router({

@@ -11,7 +11,7 @@ import {
 } from '@ow/db'
 import { and, eq, isNotNull } from 'drizzle-orm'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { onlyOptiply, quietConnectSummary } from '../src/services/auto-connect'
+import { onlyOptiply, quietConnectProblem, quietConnectSummary } from '../src/services/auto-connect'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
 
 // Connecting people's own accounts when they sign in (session 67): after a sign-in through Auth0, the browser goes
@@ -796,9 +796,9 @@ describe('admin approval', () => {
     expect(await autoConnectOf(id)).toMatchObject({ approved: false })
   })
 
-  it('needs PKCE on', async () => {
+  it('needs PKCE on, and tells admins so', async () => {
     const id = await restResource('optiply_no_pkce', { auth: optiplyAuth({ pkce: false }) }, true, false)
-    expect(await autoConnectOf(id)).toMatchObject({ eligible: false })
+    expect(await autoConnectOf(id)).toMatchObject({ eligible: false, problem: 'PKCE must be on.' })
   })
 
   it("shows non-admins whether it's on, not the settings", async () => {
@@ -1024,6 +1024,41 @@ describe('which resources may connect quietly', () => {
     expect(rest('offline_access')).toBe(false)
     expect(rest('openid profile')).toBe(false)
     expect(rest('email')).toBe(false)
+  })
+
+  it('compares the authorize URL as the browser reads it, and shows it that way', () => {
+    for (const authorizeUrl of [
+      'https://Login.optiply.com/authorize',
+      'https://login.optiply.com:443/authorize',
+      'https://login.optiply.com/authorize',
+    ]) {
+      const config = { auth: { ...auth, authorizeUrl }, baseUrl: 'https://api.optiply.com/' }
+      expect(onlyOptiply('rest', config, login), authorizeUrl).toBe(true)
+      expect(quietConnectSummary('rest', config)?.authorizeUrl).toBe('https://login.optiply.com/authorize')
+    }
+  })
+
+  it('says why a resource does not qualify', () => {
+    const problem = (config: Record<string, unknown>, type = 'rest') =>
+      quietConnectProblem(type, { baseUrl: 'https://api.optiply.com/', ...config }, login)
+    expect(problem({ auth })).toBeNull()
+    expect(problem({ auth: { ...auth, scope: 'openid' } })).toBe('Its scope must include openid and email.')
+    expect(problem({ auth: { ...auth, pkce: false } })).toBe('PKCE must be on.')
+    expect(problem({ auth: { ...auth, authorizeParams: [] } })).toBe(
+      'Its audience must be exactly https://api.optiply.com/internal, set once.',
+    )
+    expect(problem({ auth: { ...auth, authorizeUrl: 'https://login.optiply.com/authorize?x=1' } })).toBe(
+      'Its authorize URL may not have a query (?…) or a fragment (#…).',
+    )
+    expect(problem({ auth, baseUrl: 'https://api.example.com/' })).toBe(
+      'Its base URL must be https://api.optiply.com, and its allowed hosts only api.optiply.com.',
+    )
+    expect(problem({ auth: { ...auth, tokenUrl: 'https://elsewhere.example/oauth/token' } })).toMatch(
+      /must be on https:\/\/login\.optiply\.com/,
+    )
+    expect(problem({ auth, setup: '', allowPrivateNetwork: true }, 'sdk')).toBe(
+      'Private networks must be off.',
+    )
   })
 
   it("BigQuery's Optiply sign-in, on the same provider", () => {
