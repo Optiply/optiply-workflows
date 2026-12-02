@@ -357,6 +357,7 @@ export function parseTokenSet(provider: OAuthProviderId, body: Record<string, un
     throw new ConnectorError('http', 'OAuth2 token response has no access_token')
   }
   const expiresIn = Number(source.expires_in)
+  const verifiedEmail = verifiedEmailOf(body)
   return {
     accessToken,
     refreshToken:
@@ -367,7 +368,7 @@ export function parseTokenSet(provider: OAuthProviderId, body: Record<string, un
         : null,
     scope: typeof source.scope === 'string' ? source.scope : null,
     account: accountOf(provider, body),
-    verifiedEmail: verifiedEmailOf(body),
+    ...(verifiedEmail && { verifiedEmail }),
   }
 }
 
