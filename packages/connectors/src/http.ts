@@ -1,4 +1,5 @@
 import type { Response } from 'undici'
+import { HostLookupError, type LookupAll, privateHttpTarget } from './net-guard'
 import { ConnectorError } from './types'
 
 /** Reads a response body, refusing more than `maxBytes` (by Content-Length, then while streaming). */
@@ -46,4 +47,18 @@ export function networkError(err: unknown, url: URL): unknown {
       code: cause?.code,
     },
   )
+}
+
+/** `privateHttpTarget`, a name that doesn't resolve reported as reaching the host failed (as a request would be). */
+export async function privateTarget(
+  url: URL,
+  opts: { lookup?: LookupAll; signal?: AbortSignal },
+): Promise<boolean> {
+  try {
+    return await privateHttpTarget(url.hostname, opts)
+  } catch (err) {
+    if (err instanceof HostLookupError)
+      throw networkError(Object.assign(new Error(err.message), { cause: err.cause }), url)
+    throw err
+  }
 }

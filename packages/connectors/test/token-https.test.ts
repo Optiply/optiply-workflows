@@ -60,12 +60,21 @@ describe("a connected account's token", () => {
       'http://ai/x',
       'http://mixed.lan/x',
       'http://nat64.internal/x',
-      'http://nowhere.internal/x',
       'http://8.8.8.8/x',
       'http://[64:ff9b::808:808]/x',
     ]) {
       await expect(check(url), url).rejects.toThrow(/only sent over https/)
     }
+  })
+
+  it("says a name that doesn't resolve can't be reached, not that it needs https", async () => {
+    const c = client({ auth: signIn, baseUrl: 'http://127.0.0.1:8080/', allowPrivateNetwork: true })
+    const notFound = async () => {
+      throw Object.assign(new Error('getaddrinfo ENOTFOUND keycloak'), { code: 'ENOTFOUND' })
+    }
+    const refused = checkTokenScheme(c, new URL('http://keycloak:8080/x'), { lookup: notFound })
+    await expect(refused).rejects.toThrow(/Could not reach keycloak:8080: getaddrinfo ENOTFOUND keycloak/)
+    await expect(refused).rejects.toMatchObject({ code: 'connection', details: { code: 'ENOTFOUND' } })
   })
 
   it("stops waiting for a name when the query's own timeout or cancel ends", async () => {

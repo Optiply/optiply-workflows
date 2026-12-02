@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Agent, type Dispatcher, fetch, Headers, type Response } from 'undici'
-import { networkError } from './http'
-import { guardedLookup, isPrivateAddress, type LookupAll, privateHttpTarget } from './net-guard'
+import { networkError, privateTarget } from './http'
+import { guardedLookup, isPrivateAddress, type LookupAll } from './net-guard'
 import type { OAuthProviderId } from './oauth-presets'
 import { ConnectorError } from './types'
 
@@ -57,10 +57,7 @@ async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Prom
   if (url.protocol === 'https:') return
   if (
     opts.allowPrivateNetwork &&
-    (await privateHttpTarget(url.hostname, {
-      ...(opts.lookup && { lookup: opts.lookup }),
-      signal: opts.signal,
-    }))
+    (await privateTarget(url, { ...(opts.lookup && { lookup: opts.lookup }), signal: opts.signal }))
   ) {
     return
   }

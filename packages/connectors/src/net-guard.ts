@@ -112,7 +112,7 @@ function privateForCredentials(address: string): boolean {
 
 /**
  * Whether a host is on a private network, by where it actually is: an IP literal as it is, a name by every address it
- * resolves to (none, or one public, and it isn't). What sending credentials over plain http needs on a resource
+ * resolves to (one public, and it isn't; one that doesn't resolve throws `HostLookupError`). What sending credentials over plain http needs on a resource
  * allowed to reach private networks: a name alone (`internal-api`, `ai`) says nothing about where it goes.
  */
 export async function privateHttpTarget(
@@ -135,7 +135,19 @@ export async function privateHttpTarget(
   } catch (err) {
     // The query's own timeout or cancel ends the wait, as it would the request's.
     if (opts.signal?.aborted) throw opts.signal.reason
-    return false
+    // A name that doesn't resolve (a stopped container, a typo) is that, not an https problem: the caller says so.
+    throw new HostLookupError(host, err)
+  }
+}
+
+/** The name behind an http URL couldn't be looked up; `cause` is the resolver's error (`ENOTFOUND`…). */
+export class HostLookupError extends Error {
+  override name = 'HostLookupError'
+  constructor(
+    readonly host: string,
+    override readonly cause: unknown,
+  ) {
+    super(`Could not look up ${host}`)
   }
 }
 

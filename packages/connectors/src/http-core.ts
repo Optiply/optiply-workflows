@@ -2,14 +2,13 @@ import { isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { renderJson, renderTemplate, renderText } from '@ow/expressions'
 import { Agent, type buildConnector, FormData, fetch, Headers, type Response } from 'undici'
-import { networkError, readBody } from './http'
+import { networkError, privateTarget, readBody } from './http'
 import {
   guardedLookup,
   guardedLookupExcept,
   hostMatches,
   isPrivateAddress,
   type LookupAll,
-  privateHttpTarget,
 } from './net-guard'
 import { clientCredentialsToken } from './oauth'
 import type { RestConfig, RestQuery, RestSecrets } from './rest'
@@ -305,7 +304,7 @@ export async function checkTokenScheme(
   const { config } = client
   if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
   if (config.ssh !== undefined) return
-  if (config.allowPrivateNetwork && (await privateHttpTarget(url.hostname, opts))) return
+  if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return
   throw new ConnectorError('blocked', "A connected account's token is only sent over https")
 }
 
