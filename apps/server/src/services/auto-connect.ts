@@ -41,10 +41,11 @@ const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set(['api.optiply.com'])
 const QUIET_PARAMS: ReadonlySet<string> = new Set(['audience', 'prompt'])
 
 /**
- * What could forge or hide a line of the admin's review: control characters (C0, C1 with U+0085, DEL), format
- * characters (bidi overrides, zero-width) and the line and paragraph separators (U+2028, U+2029).
+ * What could forge or hide part of the admin's review: control characters (C0, C1 with U+0085, DEL), format
+ * characters (bidi overrides, zero-width), the line and paragraph separators (U+2028, U+2029), and any space other
+ * than the plain one (U+00A0, U+2003, U+3000…: the review collapses runs of plain spaces, not of these).
  */
-const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?! )\p{Zs}/u
 
 /** Where a quietly connected SDK's runner may connect: Optiply's API, https only. */
 const SDK_TOKEN_HOST = 'api.optiply.com:443'

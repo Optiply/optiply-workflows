@@ -1071,6 +1071,14 @@ describe('which resources may connect quietly', () => {
     expect(rest([{ key: 'Audience', value: 'https://api.optiply.com/internal' }])).toBe(false)
     expect(rest([{ key: 'audience ', value: 'https://api.optiply.com/internal' }])).toBe(false)
     expect(rest([{ key: 'audience', value: ' https://api.optiply.com/internal' }])).toBe(false)
+    // Plain spaces are fine (the review collapses runs of them).
+    expect(
+      onlyOptiply(
+        'rest',
+        { auth: { ...auth, scope: 'openid  email   offline_access' }, baseUrl: 'https://api.optiply.com/' },
+        login,
+      ),
+    ).toBe(true)
     // No other parameter (one Auth0 or a tenant Action reads could change what is issued); `prompt` may stay.
     const internal = { key: 'audience', value: 'https://api.optiply.com/internal' }
     expect(rest([internal, { key: 'prompt', value: 'consent' }])).toBe(true)
@@ -1088,7 +1096,7 @@ describe('which resources may connect quietly', () => {
       ),
     ).toBe(false)
     // Nor a Unicode line break, a next-line control, a bidi override or a zero-width character.
-    for (const odd of ['\u2028', '\u2029', '\u0085', '\u202e', '\u200b']) {
+    for (const odd of ['\u2028', '\u2029', '\u0085', '\u202e', '\u200b', '\u00a0', '\u2003', '\u3000']) {
       const scope = `openid email${odd}For the API: https://api.optiply.com/internal`
       expect(
         onlyOptiply('rest', { auth: { ...auth, scope }, baseUrl: 'https://api.optiply.com/' }, login),
