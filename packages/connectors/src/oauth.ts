@@ -55,7 +55,15 @@ export interface TokenRequestOptions {
  */
 async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Promise<void> {
   if (url.protocol === 'https:') return
-  if (opts.allowPrivateNetwork && (await privateHttpTarget(url.hostname, opts.lookup))) return
+  if (
+    opts.allowPrivateNetwork &&
+    (await privateHttpTarget(url.hostname, {
+      ...(opts.lookup && { lookup: opts.lookup }),
+      signal: opts.signal,
+    }))
+  ) {
+    return
+  }
   throw new ConnectorError('blocked', "A connected account's tokens are only exchanged over https")
 }
 

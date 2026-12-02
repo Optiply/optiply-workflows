@@ -115,13 +115,50 @@ function privateForCredentials(address: string): boolean {
  * resolves to (none, or one public, and it isn't). What sending credentials over plain http needs on a resource
  * allowed to reach private networks: a name alone (`internal-api`, `ai`) says nothing about where it goes.
  */
-export async function privateHttpTarget(hostname: string, lookup: LookupAll = lookupAll): Promise<boolean> {
-  const host = hostname.replace(/^\[|\]$/g, '')
+export async function privateHttpTarget(
+  hostname: string,
+  opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
   if (isIP(host)) return privateForCredentials(host)
+  // The system's resolver: answers kept a minute, so requests and pages don't each wait for a lookup.
+  const cached = opts.lookup ? undefined : verdicts.get(host)
+  if (cached && cached.until > Date.now()) return cached.private
   try {
-    const addresses = await lookup(host)
-    return addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
-  } catch {
+    const addresses = await abortable((opts.lookup ?? lookupAll)(host), opts.signal)
+    const verdict = addresses.length > 0 && addresses.every((a) => privateForCredentials(a.address))
+    if (!opts.lookup) {
+      if (verdicts.size >= VERDICTS_MAX) verdicts.clear()
+      verdicts.set(host, { private: verdict, until: Date.now() + VERDICT_TTL_MS })
+    }
+    return verdict
+  } catch (err) {
+    // The query's own timeout or cancel ends the wait, as it would the request's.
+    if (opts.signal?.aborted) throw opts.signal.reason
     return false
   }
+}
+
+const VERDICT_TTL_MS = 60_000
+const VERDICTS_MAX = 1000
+const verdicts = new Map<string, { private: boolean; until: number }>()
+
+/** `promise`, unless `signal` aborts first (with its reason). */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
 }

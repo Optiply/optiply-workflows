@@ -44,7 +44,7 @@ describe("a connected account's token", () => {
       if (!found) throw new Error('ENOTFOUND')
       return found.map((address) => ({ address }))
     }
-    const check = (url: string) => checkTokenScheme(c, new URL(url), lookup)
+    const check = (url: string) => checkTokenScheme(c, new URL(url), { lookup })
     for (const url of [
       'http://127.0.0.1:8080/x',
       'http://10.1.2.3/x',
@@ -68,6 +68,18 @@ describe("a connected account's token", () => {
     }
   })
 
+  it("stops waiting for a name when the query's own timeout or cancel ends", async () => {
+    const c = client({ auth: signIn, baseUrl: 'http://127.0.0.1:8080/', allowPrivateNetwork: true })
+    const never = () => new Promise<{ address: string }[]>(() => {})
+    const controller = new AbortController()
+    const waiting = checkTokenScheme(c, new URL('http://slow-dns:8080/x'), {
+      lookup: never,
+      signal: controller.signal,
+    })
+    controller.abort(new Error('the query was cancelled'))
+    await expect(waiting).rejects.toThrow('the query was cancelled')
+  })
+
   it('may use http through an SSH tunnel (what is reached is the SSH server’s network)', async () => {
     const c = { config: { ...client({ auth: signIn }).config, ssh: { hops: [] } as never } }
     await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBeUndefined()
@@ -76,7 +88,7 @@ describe("a connected account's token", () => {
   it('never over http on a resource that may not reach private networks', async () => {
     const c = client({ auth: signIn })
     const lookup = async () => [{ address: '172.18.0.5' }]
-    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'), lookup)).rejects.toThrow(
+    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'), { lookup })).rejects.toThrow(
       /only sent over https/,
     )
   })

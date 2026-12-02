@@ -300,12 +300,12 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
 export async function checkTokenScheme(
   client: Pick<HttpClient, 'config'>,
   url: URL,
-  lookup?: LookupAll,
+  opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
 ): Promise<void> {
   const { config } = client
   if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
   if (config.ssh !== undefined) return
-  if (config.allowPrivateNetwork && (await privateHttpTarget(url.hostname, lookup))) return
+  if (config.allowPrivateNetwork && (await privateHttpTarget(url.hostname, opts))) return
   throw new ConnectorError('blocked', "A connected account's token is only sent over https")
 }
 
@@ -372,7 +372,7 @@ async function send(
     }
     // The token's request (the first; a hop to another origin drops it), once its host is one it may reach: no
     // lookup of a name the resource may not reach at all.
-    if (hop === 0) await checkTokenScheme(client, current)
+    if (hop === 0) await checkTokenScheme(client, current, { signal })
     let res: Response
     try {
       res = await fetch(current, {
