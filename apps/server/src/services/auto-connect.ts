@@ -74,10 +74,14 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   if (!scopes.has('openid') || !scopes.has('email')) return false
   // PKCE on: a code that leaks from the callback can't be traded without the verifier (a public client has no secret).
   if (!auth.pkce) return false
-  // A token for Optiply's API only: the audience is that one, said once (not Auth0's Management API, nor none, which
-  // leaves it to the tenant's default).
-  const audiences = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
-  if (audiences.length !== 1 || audiences[0]!.value.trim() !== OPTIPLY_AUDIENCE) return false
+  // A token for Optiply's API only: the audience is that one, said once and exactly as sent (not Auth0's Management
+  // API, nor none, which leaves it to the tenant's default). The request sends parameter names as written and Auth0
+  // reads them case-sensitively, so a look-alike (`Audience`, `audience `) is refused rather than read as the one; and
+  // the authorize URL carries no query of its own, where another `audience` would hide.
+  if (new URL(auth.authorizeUrl).search !== '') return false
+  const audienceLike = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
+  if (audienceLike.length !== 1 || audienceLike[0]!.key !== 'audience') return false
+  if (audienceLike[0]!.value !== OPTIPLY_AUDIENCE) return false
   // The provider is the sign-in's own, scheme included: an http:// token URL on the same host would send the code,
   // the PKCE verifier and refresh tokens in cleartext.
   const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
@@ -91,6 +95,10 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
 /** What an admin approves, shown before they do: the client, what it asks for, and where the tokens go. */
 export interface QuietConnectSummary {
   provider: string
+  /** As saved, query included: what the browser is sent to. */
+  authorizeUrl: string
+  /** Every extra parameter, as sent (`key=value`). */
+  authorizeParams: string[]
   clientId: string
   scope: string
   audience: string | null
@@ -104,13 +112,15 @@ export function quietConnectSummary(
   const http = httpConfigFor(type, config)
   if (http?.auth.type !== 'oauth2AuthorizationCode') return null
   const { auth } = http
-  const audience = auth.authorizeParams.find((p) => p.key.trim().toLowerCase() === 'audience')?.value ?? null
+  const audience = auth.authorizeParams.find((p) => p.key === 'audience')?.value ?? null
   const sendsTo =
     type === 'bigquery'
       ? ['Google STS (the Optiply data platform, fixed)']
       : [new URL(http.baseUrl).host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
   return {
     provider: originOf(auth.authorizeUrl) ?? auth.authorizeUrl,
+    authorizeUrl: auth.authorizeUrl,
+    authorizeParams: auth.authorizeParams.filter((p) => p.key).map((p) => `${p.key}=${p.value}`),
     clientId: auth.clientId,
     scope: auth.scope,
     audience,

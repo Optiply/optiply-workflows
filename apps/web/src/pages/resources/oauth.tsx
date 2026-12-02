@@ -414,6 +414,8 @@ interface AutoConnectState {
   review: {
     fingerprint: string
     provider: string
+    authorizeUrl: string
+    authorizeParams: string[]
     clientId: string
     scope: string
     audience: string | null
@@ -428,7 +430,8 @@ function approvalQuestion(review: NonNullable<AutoConnectState['review']>): stri
     '',
     'From then on, any app or query on this resource, whoever wrote it, acts as the person who opens or runs it, with their account.',
     '',
-    `Signs in at: ${review.provider}`,
+    `Signs in at: ${review.authorizeUrl}`,
+    `With: ${review.authorizeParams.join(', ') || '(no other parameters)'}`,
     `Client: ${review.clientId}`,
     `Asks for: ${review.scope || '(no scopes)'}`,
     `For the API: ${review.audience ?? '(none)'}`,

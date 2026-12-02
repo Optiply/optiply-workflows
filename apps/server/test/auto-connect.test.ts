@@ -747,6 +747,8 @@ describe('admin approval', () => {
     // The admin is shown what they approve: the provider, client, scope, audience and where tokens go.
     expect((await autoConnectOf(id)).review).toMatchObject({
       provider: fake.base,
+      authorizeUrl: `${fake.base}/authorize`,
+      authorizeParams: ['audience=https://api.optiply.com/internal', 'prompt=consent'],
       clientId: CLIENT_ID,
       scope: 'openid profile email offline_access',
       audience: 'https://api.optiply.com/internal',
@@ -926,6 +928,25 @@ describe('which resources may connect quietly', () => {
         { key: 'audience', value: 'https://api.optiply.com/internal' },
         { key: 'audience', value: 'https://optiply.eu.auth0.com/api/v2/' },
       ]),
+    ).toBe(false)
+    // A look-alike name is sent as written, and Auth0 reads names case-sensitively: refused, not read as the one.
+    expect(rest([{ key: 'Audience', value: 'https://api.optiply.com/internal' }])).toBe(false)
+    expect(rest([{ key: 'audience ', value: 'https://api.optiply.com/internal' }])).toBe(false)
+    expect(rest([{ key: 'audience', value: ' https://api.optiply.com/internal' }])).toBe(false)
+    // Nor another audience hidden in the authorize URL's own query.
+    expect(
+      onlyOptiply(
+        'rest',
+        {
+          auth: {
+            ...auth,
+            authorizeUrl:
+              'https://login.optiply.com/authorize?audience=https%3A%2F%2Foptiply.eu.auth0.com%2Fapi%2Fv2%2F',
+          },
+          baseUrl: 'https://api.optiply.com/',
+        },
+        login,
+      ),
     ).toBe(false)
   })
 
