@@ -295,6 +295,15 @@ export function checkHost(
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new ConnectorError('blocked', `Only http and https URLs are allowed (got ${url.protocol})`)
   }
+  // A connected account's token (OAuth sign-in) only over https: not in cleartext to an http URL a query names. A
+  // private-network resource (an admin's choice: a local stand-in) may still use http.
+  if (
+    url.protocol === 'http:' &&
+    config.auth.type === 'oauth2AuthorizationCode' &&
+    !config.allowPrivateNetwork
+  ) {
+    throw new ConnectorError('blocked', "A connected account's token is only sent over https")
+  }
   const baseHost = new URL(config.baseUrl).hostname
   const allowed =
     client.anyPublicHost ||
