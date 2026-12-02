@@ -2062,6 +2062,26 @@ The user: "When a user does log in, the resources' connect account should be aut
    127.0.0.1, which an eligible SDK may not reach); a Safari sign-in with 3 accounts would confirm the redirect count.
    Checks at the end: server 803 pass / 38 skipped, connectors 438 / 67, db and web pass, typecheck (server,
    connectors, db, web, code-executor) exits 0, lint at main's 43 warnings.
+9. **Merged, deployed and live (the same evening, on the user's word):**
+   - **PR #27 merged as `07aad99`** (merge commit). CI on `main` green (check, docker, e2e). The scheduled 18:00
+     deploy ran while e2e was still going and took `dd3f1f7` (the newest green commit, already live), so it was
+     **deployed by hand** (Deploy → Run workflow on `main`, run 46932702450): images built, migration 0054 applied,
+     health 200. **Production runs `07aad99`**, rollback `dd3f1f7`.
+   - **Old versions removed:** `9f04572` and `fe1528c` deleted from the registry (all five images) and the VM
+     (`docker rmi` by tag); `07aad99` and `dd3f1f7` kept. VM disk 47% → 33%.
+   - **Sign-in moved to `login.optiply.com`:** `ow-env` **version 4** (only `OIDC_ISSUER` changed, from
+     `https://optiply.eu.auth0.com/`), applied with `sudo /opt/ow/deploy.sh 07aad99` on the VM; health 200;
+     `/api/auth/oidc/start` goes to `login.optiply.com/authorize` and Auth0 answers with its login page. Sign-out goes
+     to `login.optiply.com/v2/logout`. **Rollback:** `gcloud secrets versions disable 4 --secret=ow-env`, then
+     `sudo /opt/ow/deploy.sh 07aad99`.
+   - **Approved and tested:** an admin approved the Optiply SDK and BigQuery resources (Production). Tested with the
+     user's own account: Disconnect on both, then the two Disconnect opt-outs removed (a guarded `DELETE` of exactly
+     those rows, on the user's OK), then a sign-in. **Chrome and Safari both connected the two resources
+     automatically within 2–4 seconds**, no screens (audit `resource.oauth_connected`, `automatic: true`). A sign-in
+     while the opt-outs were still there connected nothing, as designed.
+   - **Still to confirm:** whether Auth0 gives a refresh token on these quiet connects. The access tokens last 30
+     days; after that, a refresh shows as `refreshed_at` on the token rows; if there's none, the person is connected
+     again at their next sign-in.
 
 ## 14. Session 66 (2026-12-01): a wider runs list; the customer companies proposal (paused)
 
@@ -3106,9 +3126,11 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 ## 15. How to start the next session
 
 **Session 67 (2026-12-02):** resources connect people's own accounts when they sign in, admin-approved (§14
-"Session 67"; PR from `feat/auto-connect-on-sign-in`). After the merge and its deploy: move production sign-in to
-`login.optiply.com` (new `ow-env` version, with the user), then an admin approves the SDK and BigQuery resources in
-their panels; check a sign-in connects them (and one in Safari). Follow-ups are listed in the PR.
+"Session 67"): PR #27 merged as `07aad99` and **deployed by hand** (production `07aad99`, rollback `dd3f1f7`);
+production sign-in moved to `login.optiply.com` (`ow-env` version 4; rollback: disable it, rerun `deploy.sh 07aad99`);
+the Optiply SDK and BigQuery resources approved; tested live in Chrome and Safari. **Live.** Open: confirm refreshes
+work once the first quietly connected tokens expire (about 2027-01-01); the follow-ups listed in PR #27. Ask what's
+next.
 
 **Session 66 (2026-12-01):** the run panel's runs list can be widened (§14 "Session 66"): PR #26 merged as
 `dd3f1f7`, for the weekday 18:00 deploy of 2026-12-01 (rollback `9f04572`; a dump taken before it:
