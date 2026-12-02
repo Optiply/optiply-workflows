@@ -35,9 +35,9 @@ function optiplyHost(host: string): boolean {
   return OPTIPLY_TOKEN_HOSTS.has(host.trim().toLowerCase())
 }
 
-const hostOf = (url: string | undefined) => {
+const originOf = (url: string | undefined) => {
   try {
-    return url ? new URL(url).host.toLowerCase() : undefined
+    return url ? new URL(url).origin.toLowerCase() : undefined
   } catch {
     return undefined
   }
@@ -45,13 +45,15 @@ const hostOf = (url: string | undefined) => {
 
 /**
  * Whether the tokens of this config can only reach Optiply: the sign-in's own provider (authorize, token and
- * revocation URLs on its host) and Optiply's API hosts. A quiet connect skips the click a person would otherwise make,
+ * revocation URLs on its origin) and Optiply's API hosts. A quiet connect skips the click a person would otherwise make,
  * so a resource pointed elsewhere (a base URL, an allowed host) is never connected on its own. BigQuery's Optiply
  * sign-in sends the token only to Google STS, fixed in code. Never an SDK: its code snippets get the token itself
  * (`token`), and a snippet can return it in any form (only exact copies are scrubbed), so where it goes isn't
  * up to the SDK's hosts.
  */
-export function onlyOptiply(type: string, config: Record<string, unknown>, signInHost: string): boolean {
+export function onlyOptiply(type: string, config: Record<string, unknown>, signInOrigin: string): boolean {
+  // Not through an SSH tunnel (one end of it is whoever set it up), whatever its settings.
+  if ((config as { ssh?: unknown }).ssh) return false
   const http = httpConfigFor(type, config)
   if (http?.auth.type !== 'oauth2AuthorizationCode' || http.auth.tokens !== 'perUser') return false
   const { auth } = http
@@ -59,8 +61,10 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   // `email` it can't be, and every quiet connect would be refused.
   const scopes = new Set(auth.scope.split(/[\s,]+/).filter(Boolean))
   if (!scopes.has('openid') || !scopes.has('email')) return false
-  const providerHosts = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
-  if (!providerHosts.every((u) => hostOf(u) === signInHost)) return false
+  // The provider is the sign-in's own, scheme included: an http:// token URL on the same host would send the code,
+  // the PKCE verifier and refresh tokens in cleartext.
+  const providerUrls = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
+  if (!providerUrls.every((u) => originOf(u) === signInOrigin)) return false
   if (type === 'bigquery') return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') return false
   const base = new URL(http.baseUrl)
@@ -79,8 +83,8 @@ export async function autoConnectTargets(
   user: { id: string; isAdmin: boolean },
   signInIssuer: string,
 ): Promise<AutoConnectTarget[]> {
-  const signInHost = hostOf(signInIssuer)
-  if (!signInHost) return []
+  const signInOrigin = originOf(signInIssuer)
+  if (!signInOrigin) return []
   const access = await loadAccess(db, user)
   const rows = await db
     .select({ resource: resources, config: resourceConfigs })
@@ -90,7 +94,7 @@ export async function autoConnectTargets(
   const candidates = rows.filter(({ resource, config }) => {
     try {
       if (!access.level(resource, config.environmentId)) return false
-      return onlyOptiply(resource.type, effectiveConfig(config), signInHost)
+      return onlyOptiply(resource.type, effectiveConfig(config), signInOrigin)
     } catch {
       return false
     }

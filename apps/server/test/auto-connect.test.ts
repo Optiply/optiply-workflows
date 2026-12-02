@@ -627,7 +627,7 @@ describe('the browser’s redirect budget and stray answers', () => {
 })
 
 describe('which resources may connect quietly', () => {
-  const login = 'login.optiply.com'
+  const login = 'https://login.optiply.com'
   const auth = {
     type: 'oauth2AuthorizationCode',
     authorizeUrl: 'https://login.optiply.com/authorize',
@@ -657,6 +657,15 @@ describe('which resources may connect quietly', () => {
     expect(rest({ baseUrl: 'https://optiply.com.evil.example/' })).toBe(false)
   })
 
+  it("only with the sign-in's own provider, scheme included, and not through an SSH tunnel", () => {
+    const rest = (config: Record<string, unknown>) =>
+      onlyOptiply('rest', { baseUrl: 'https://api.optiply.com/', ...config }, login)
+    expect(rest({ auth })).toBe(true)
+    expect(rest({ auth: { ...auth, tokenUrl: 'http://login.optiply.com/oauth/token' } })).toBe(false)
+    expect(rest({ auth: { ...auth, authorizeUrl: 'https://optiply.eu.auth0.com/authorize' } })).toBe(false)
+    expect(rest({ auth, ssh: { host: 'bastion.example.com', username: 'u' } })).toBe(false)
+  })
+
   it('only with openid and email in the scope (who connected is checked against the person signed in)', () => {
     const rest = (scope: string) =>
       onlyOptiply('rest', { auth: { ...auth, scope }, baseUrl: 'https://api.optiply.com/' }, login)
@@ -670,7 +679,7 @@ describe('which resources may connect quietly', () => {
   it("BigQuery's Optiply sign-in, on the same provider", () => {
     const bq = { projectId: 'p', auth: { type: 'optiply', clientId: 'c' } }
     expect(onlyOptiply('bigquery', bq, login)).toBe(true)
-    expect(onlyOptiply('bigquery', bq, 'optiply.eu.auth0.com')).toBe(false)
+    expect(onlyOptiply('bigquery', bq, 'https://optiply.eu.auth0.com')).toBe(false)
   })
 
   it('never another kind of resource', () => {
