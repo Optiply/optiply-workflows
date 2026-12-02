@@ -160,7 +160,23 @@ export interface PendingConnect {
   userId: string
   /** The consent settings at the start: if they change before the callback, the code is for other settings. */
   consent: string
+  /** A quiet connect after signing in (`prompt=none`): the callback goes on with the chain, showing no page. */
+  silent?: true
 }
+
+/** The chain of quiet connects after signing in (`/api/oauth/auto`), in a signed cookie at the pending cookies' path. */
+export interface AutoConnectChain {
+  /** Who signed in: another person's session doesn't go on with it. */
+  userId: string
+  /** The page they opened, where the chain ends. */
+  next?: string
+  /** The resource configs tried, each once whatever came of it. */
+  tried: string[]
+}
+
+export const AUTO_CONNECT_COOKIE = 'ow_autoconnect'
+/** A chain tries this many accounts at most. */
+export const AUTO_CONNECT_MAX = 20
 
 export const PENDING_COOKIE_PREFIX = 'ow_oauth_'
 export const PENDING_COOKIE_PATH = '/api/oauth'

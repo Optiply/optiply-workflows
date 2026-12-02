@@ -1,0 +1,434 @@
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { auditEvents, groups, oauthTokens, permissions, resourceConfigs } from '@ow/db'
+import { and, eq } from 'drizzle-orm'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { onlyOptiply } from '../src/services/auto-connect'
+import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
+
+// Connecting people's own accounts when they sign in (session 67): after a sign-in through Auth0, the browser goes
+// through a quiet connect (`prompt=none`) for each per-person resource signing in at the same provider whose tokens
+// only reach Optiply, then on to the page asked for. Against a fake Auth0 (discovery, token endpoint, JWKS); its
+// /authorize answers are played by the test.
+
+const CLIENT_ID = 'test-auth0-spa-client'
+
+interface Fake {
+  base: string
+  /** The next sign-in ID token's claims (the test reads the nonce from /authorize). */
+  claims: Record<string, unknown>
+  /** The codes exchanged for a resource (not the sign-in's). */
+  resourceCodes: string[]
+  stop(): Promise<void>
+}
+
+async function startFakeAuth0(): Promise<Fake> {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' }
+  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
+  const fake = { claims: {}, resourceCodes: [] } as unknown as Fake
+  const server: Server = createServer(async (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const path = new URL(req.url ?? '/', fake.base).pathname
+    if (path === '/.well-known/openid-configuration') {
+      return json(200, {
+        issuer: `${fake.base}/`,
+        authorization_endpoint: `${fake.base}/authorize`,
+        token_endpoint: `${fake.base}/oauth/token`,
+        jwks_uri: `${fake.base}/.well-known/jwks.json`,
+        response_types_supported: ['code'],
+        subject_types_supported: ['public'],
+        id_token_signing_alg_values_supported: ['RS256'],
+        token_endpoint_auth_methods_supported: ['none'],
+        code_challenge_methods_supported: ['S256'],
+      })
+    }
+    if (path === '/.well-known/jwks.json') return json(200, { keys: [jwk] })
+    if (path === '/oauth/token' && req.method === 'POST') {
+      const chunks: Buffer[] = []
+      for await (const c of req) chunks.push(c as Buffer)
+      const form = new URLSearchParams(Buffer.concat(chunks).toString())
+      const code = form.get('code') ?? ''
+      const now = Math.floor(Date.now() / 1000)
+      if (code !== 'sign-in-code') {
+        fake.resourceCodes.push(code)
+        return json(200, {
+          access_token: `Access-${code}`,
+          refresh_token: `Refresh-${code}`,
+          token_type: 'Bearer',
+          expires_in: 3600,
+        })
+      }
+      const header = b64({ alg: 'RS256', typ: 'JWT', kid: 'k1' })
+      const payload = b64({ iss: `${fake.base}/`, aud: CLIENT_ID, iat: now, exp: now + 600, ...fake.claims })
+      const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString(
+        'base64url',
+      )
+      return json(200, {
+        access_token: 'opaque-access',
+        token_type: 'Bearer',
+        expires_in: 3600,
+        id_token: `${header}.${payload}.${signature}`,
+      })
+    }
+    json(404, { error: 'not_found' })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  fake.base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  fake.stop = () => new Promise((resolve) => server.close(() => resolve()))
+  return fake
+}
+
+let fake: Fake
+let env: TestEnv
+let admin: ReturnType<typeof trpc>
+let memberId: string
+let prodId: string
+let allUsersId: string
+
+beforeAll(async () => {
+  fake = await startFakeAuth0()
+  env = await startTestApp({
+    OIDC_ISSUER: `${fake.base}/`,
+    OIDC_CLIENT_ID: CLIENT_ID,
+    OIDC_PROVIDER_NAME: 'Optiply',
+    OIDC_ALLOW_HTTP: 'true',
+  })
+  await createLocalUser(env.db, 'admin@optiply.nl', { admin: true })
+  memberId = (await createLocalUser(env.db, 'member@optiply.nl')).id
+  admin = trpc(env.app, await login(env.app, 'admin@optiply.nl'))
+  const envs = (await admin.query('environments.list')).body.result!.data as { id: string; slug: string }[]
+  prodId = envs.find((e) => e.slug === 'production')!.id
+  allUsersId = (await env.db.select().from(groups).where(eq(groups.systemKind, 'all_users')))[0]!.id
+})
+afterAll(async () => {
+  await env?.stop()
+  await fake?.stop()
+})
+
+// biome-ignore lint/suspicious/noExplicitAny: test JSON
+const data = (res: { body: { result?: { data: unknown } } }) => res.body.result?.data as any
+
+/** Per-person sign-in at the fake Auth0, as the prod Optiply SDK resource has it. */
+const optiplyAuth = (overrides: Record<string, unknown> = {}) => ({
+  type: 'oauth2AuthorizationCode',
+  authorizeUrl: `${fake.base}/authorize`,
+  tokenUrl: `${fake.base}/oauth/token`,
+  clientId: CLIENT_ID,
+  clientAuth: 'none',
+  scope: 'openid profile email offline_access',
+  authorizeParams: [
+    { key: 'audience', value: 'https://api.optiply.com/internal' },
+    { key: 'prompt', value: 'consent' },
+  ],
+  tokens: 'perUser',
+  ...overrides,
+})
+
+/** A REST resource in production; members may use it unless `grant` is false. */
+async function restResource(
+  slug: string,
+  config: { baseUrl?: string; allowedHosts?: string[]; auth?: Record<string, unknown> } = {},
+  grant = true,
+) {
+  const created = await admin.mutate('resources.create', { type: 'rest', name: slug, slug })
+  expect(created.status, JSON.stringify(created.body)).toBe(200)
+  const id = data(created).id as string
+  const saved = await admin.mutate('resources.saveConfig', {
+    resourceId: id,
+    environmentId: prodId,
+    config: {
+      baseUrl: config.baseUrl ?? 'https://api.optiply.com/v1/',
+      allowedHosts: config.allowedHosts ?? [],
+      auth: config.auth ?? optiplyAuth(),
+      // The fake Auth0 is on 127.0.0.1.
+      allowPrivateNetwork: true,
+    },
+    secrets: {},
+  })
+  expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+  if (grant) {
+    await env.db.insert(permissions).values({
+      groupId: allUsersId,
+      objectType: 'resource',
+      objectId: id,
+      environmentId: prodId,
+      level: 'use',
+    })
+  }
+  return id
+}
+
+const configOf = async (resourceId: string) =>
+  (await env.db.select().from(resourceConfigs).where(eq(resourceConfigs.resourceId, resourceId)))[0]!
+
+const memberTokens = async (resourceId: string) =>
+  env.db
+    .select()
+    .from(oauthTokens)
+    .where(
+      and(
+        eq(oauthTokens.resourceConfigId, (await configOf(resourceId)).id),
+        eq(oauthTokens.userId, memberId),
+      ),
+    )
+
+/** A browser's cookies: what responses set, without what they clear. */
+class Jar {
+  private readonly cookies = new Map<string, string>()
+  take(res: { cookies: { name: string; value: string; maxAge?: number; expires?: Date }[] }) {
+    for (const c of res.cookies) {
+      const cleared = c.value === '' || c.maxAge === 0 || (c.expires && c.expires.getTime() <= Date.now())
+      if (cleared) this.cookies.delete(c.name)
+      else this.cookies.set(c.name, c.value)
+    }
+  }
+  has(name: string) {
+    return this.cookies.has(name)
+  }
+  get header() {
+    return [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; ')
+  }
+}
+
+/** How the provider answers a quiet /authorize: a code, or an error. */
+type Answer = (authorize: URL) => { code: string } | { error: string }
+const grantAll: Answer = (authorize) => ({ code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}` })
+
+/**
+ * Signs in as the member through the fake Auth0 and follows the browser's redirects: our routes are injected, the
+ * provider's /authorize answers by `answer`. Returns where it ended and the /authorize requests it made.
+ */
+async function signInAndFollow(next?: string, answer: Answer = grantAll) {
+  const jar = new Jar()
+  const start = await env.app.inject({
+    method: 'GET',
+    url: `/api/auth/oidc/start${next === undefined ? '' : `?next=${encodeURIComponent(next)}`}`,
+  })
+  jar.take(start)
+  const signInAuthorize = new URL(start.headers.location as string)
+  fake.claims = {
+    sub: 'auth0|member',
+    email: 'member@optiply.nl',
+    email_verified: true,
+    nonce: signInAuthorize.searchParams.get('nonce'),
+  }
+  const res = await env.app.inject({
+    method: 'GET',
+    url: `/api/auth/oidc/callback?code=sign-in-code&state=${signInAuthorize.searchParams.get('state')}`,
+    headers: { cookie: jar.header },
+  })
+  jar.take(res)
+  const afterSignIn = String(res.headers.location)
+  return { afterSignIn, ...(await follow(jar, res, answer)) }
+}
+
+/** Follows the browser's redirects from `res`: our routes injected, the provider's /authorize answered by `answer`. */
+async function follow(
+  jar: Jar,
+  first: Awaited<ReturnType<TestEnv['app']['inject']>>,
+  answer: Answer = grantAll,
+) {
+  let res = first
+  const authorizes: URL[] = []
+  for (let hops = 0; hops < 50; hops++) {
+    const location = String(res.headers.location ?? '')
+    if (res.statusCode !== 302 || !location) break
+    let url: string
+    if (location.startsWith(`${fake.base}/authorize`)) {
+      const authorize = new URL(location)
+      authorizes.push(authorize)
+      const answered = answer(authorize)
+      const query = new URLSearchParams({ ...answered, state: authorize.searchParams.get('state')! })
+      url = `/api/oauth/callback?${query}`
+    } else if (location.startsWith('/api/')) {
+      url = location
+    } else {
+      break
+    }
+    res = await env.app.inject({ method: 'GET', url, headers: { cookie: jar.header } })
+    jar.take(res)
+  }
+  return { end: String(res.headers.location), status: res.statusCode, authorizes, jar }
+}
+
+/** A chain started by hand (`/api/oauth/auto?start=1…`) in a member's session, followed to its end. */
+async function startChain(query: string, answer?: Answer) {
+  const jar = new Jar()
+  const cookie = await login(env.app, 'member@optiply.nl')
+  jar.take({ cookies: [{ name: 'ow_session', value: cookie.slice('ow_session='.length) }] })
+  const res = await env.app.inject({ method: 'GET', url: `/api/oauth/auto?${query}`, headers: { cookie } })
+  jar.take(res)
+  return { res, ...(await follow(jar, res, answer)) }
+}
+
+describe('connecting own accounts after signing in', () => {
+  let sdkApi: string
+
+  it('connects each Optiply resource quietly, then opens the page asked for', async () => {
+    sdkApi = await restResource('optiply_api')
+    // Not connected on their own: tokens that could go elsewhere, a shared account, another provider, a token URL
+    // elsewhere, and a resource the member may not use.
+    await restResource('elsewhere', { baseUrl: 'https://api.example.com/' })
+    await restResource('allowed_elsewhere', { allowedHosts: ['api.optiply.com', 'hooks.example.com'] })
+    await restResource('shared_account', { auth: optiplyAuth({ tokens: 'shared' }) })
+    await restResource('other_provider', {
+      auth: optiplyAuth({
+        authorizeUrl: 'https://login.example.com/authorize',
+        tokenUrl: 'https://login.example.com/oauth/token',
+      }),
+    })
+    await restResource('token_elsewhere', {
+      auth: optiplyAuth({ tokenUrl: 'https://tokens.example.com/oauth/token' }),
+    })
+    await restResource('not_shared', {}, false)
+
+    const run = await signInAndFollow('/apps/abc?page=1')
+    expect(run.afterSignIn).toBe('/api/oauth/auto?start=1&next=%2Fapps%2Fabc%3Fpage%3D1')
+    expect(run.end).toBe('/apps/abc?page=1')
+    // One quiet request, for the one resource: no screen, the resource's own settings otherwise.
+    expect(run.authorizes).toHaveLength(1)
+    expect(Object.fromEntries(run.authorizes[0]!.searchParams)).toMatchObject({
+      prompt: 'none',
+      client_id: CLIENT_ID,
+      audience: 'https://api.optiply.com/internal',
+      scope: 'openid profile email offline_access',
+      code_challenge_method: 'S256',
+      redirect_uri: 'http://localhost:5173/api/oauth/callback',
+    })
+    expect(run.jar.has('ow_autoconnect')).toBe(false)
+
+    const [row] = await memberTokens(sdkApi)
+    expect(row).toMatchObject({ status: 'active', userId: memberId })
+    const audits = await env.db
+      .select()
+      .from(auditEvents)
+      .where(and(eq(auditEvents.action, 'resource.oauth_connected'), eq(auditEvents.objectId, sdkApi)))
+    expect(audits).toHaveLength(1)
+    expect(audits[0]!.metadata).toMatchObject({ account: 'user', automatic: true })
+  })
+
+  it('goes straight to the page when everything is connected', async () => {
+    const run = await signInAndFollow('/apps/abc')
+    expect(run.afterSignIn).toBe('/apps/abc')
+    expect(run.authorizes).toHaveLength(0)
+  })
+
+  it('connects again when the account needs a reconnect', async () => {
+    await env.db
+      .update(oauthTokens)
+      .set({ status: 'reconnect' })
+      .where(eq(oauthTokens.resourceConfigId, (await configOf(sdkApi)).id))
+    const run = await signInAndFollow()
+    expect(run.afterSignIn).toBe('/api/oauth/auto?start=1')
+    expect(run.authorizes).toHaveLength(1)
+    expect(run.end).toBe('/')
+    expect((await memberTokens(sdkApi))[0]!.status).toBe('active')
+  })
+
+  it("skips what the provider can't answer without a screen, trying each account once", async () => {
+    const second = await restResource('optiply_api_2')
+    const before = fake.resourceCodes.length
+    const run = await signInAndFollow('/workflows', () => ({ error: 'login_required' }))
+    expect(run.end).toBe('/workflows')
+    expect(run.authorizes).toHaveLength(1)
+    expect(new URL(run.authorizes[0]!.href).searchParams.get('prompt')).toBe('none')
+    expect(fake.resourceCodes.length).toBe(before)
+    expect(await memberTokens(second)).toHaveLength(0)
+    // The next sign-in tries again, and connects it.
+    const again = await signInAndFollow()
+    expect(again.authorizes).toHaveLength(1)
+    expect(await memberTokens(second)).toHaveLength(1)
+  })
+
+  it('goes on with the chain when a quiet callback lost its pending cookie', async () => {
+    const third = await restResource('optiply_api_3')
+    let lost = true
+    const run = await signInAndFollow('/apps', (authorize) => {
+      // The first answer comes back with a state whose pending cookie is gone.
+      if (lost) {
+        lost = false
+        authorize.searchParams.set('state', 'unknown-state-value')
+      }
+      return grantAll(authorize)
+    })
+    expect(run.end).toBe('/apps')
+    expect(run.status).toBe(302)
+    expect(await memberTokens(third)).toHaveLength(0)
+  })
+})
+
+describe('the chain route', () => {
+  it('sends a signed-out browser to sign in, and a browser with no chain home', async () => {
+    const signedOut = await env.app.inject({ method: 'GET', url: '/api/oauth/auto' })
+    expect(signedOut.headers.location).toBe('/login')
+    const cookie = await login(env.app, 'member@optiply.nl')
+    const noChain = await env.app.inject({ method: 'GET', url: '/api/oauth/auto', headers: { cookie } })
+    expect(noChain.headers.location).toBe('/')
+  })
+
+  it('only ends on a page of this site', async () => {
+    await restResource('optiply_api_4')
+    for (const next of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '/apps/ok']) {
+      const run = await startChain(`start=1&next=${encodeURIComponent(next)}`, () => ({
+        error: 'login_required',
+      }))
+      expect(run.authorizes.length, next).toBeGreaterThan(0)
+      expect(run.end, next).toBe(next === '/apps/ok' ? '/apps/ok' : '/')
+    }
+  })
+
+  it("doesn't go on with another person's chain", async () => {
+    const started = await startChain('start=1&next=/apps', () => ({ error: 'login_required' }))
+    const chain = started.res.cookies.find((c) => c.name === 'ow_autoconnect')
+    expect(chain, 'the chain is in its cookie').toBeDefined()
+    const adminCookie = await login(env.app, 'admin@optiply.nl')
+    const res = await env.app.inject({
+      method: 'GET',
+      url: '/api/oauth/auto',
+      headers: { cookie: `${adminCookie}; ow_autoconnect=${chain!.value}` },
+    })
+    expect(res.headers.location).toBe('/')
+    expect(res.cookies.find((c) => c.name === 'ow_autoconnect')?.value).toBe('')
+  })
+})
+
+describe('which resources may connect quietly', () => {
+  const login = 'login.optiply.com'
+  const auth = {
+    type: 'oauth2AuthorizationCode',
+    authorizeUrl: 'https://login.optiply.com/authorize',
+    tokenUrl: 'https://login.optiply.com/oauth/token',
+    clientId: 'c',
+    clientAuth: 'none',
+    tokens: 'perUser',
+  }
+
+  it("an SDK's hosts must all be Optiply's", () => {
+    const sdk = (config: Record<string, unknown>) => onlyOptiply('sdk', { auth, setup: '', ...config }, login)
+    expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(true)
+    expect(
+      sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', '*.optiply.com'] }),
+    ).toBe(true)
+    expect(
+      sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', 'evil.example'] }),
+    ).toBe(false)
+    expect(sdk({ baseUrl: 'https://optiply.com.evil.example' })).toBe(false)
+    // No host at all: nowhere it could go is known.
+    expect(sdk({})).toBe(false)
+  })
+
+  it("BigQuery's Optiply sign-in, on the same provider", () => {
+    const bq = { projectId: 'p', auth: { type: 'optiply', clientId: 'c' } }
+    expect(onlyOptiply('bigquery', bq, login)).toBe(true)
+    expect(onlyOptiply('bigquery', bq, 'optiply.eu.auth0.com')).toBe(false)
+  })
+
+  it('never another kind of resource', () => {
+    expect(onlyOptiply('postgres', { auth }, login)).toBe(false)
+  })
+})

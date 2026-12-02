@@ -5,10 +5,11 @@ import * as oidc from 'openid-client'
 import { z } from 'zod'
 import { recordAudit } from '../audit'
 import { type Config, isGoogle } from '../config'
+import { autoConnectTargets } from '../services/auto-connect'
 import { notifyAdminsOfRequest, provisionUser, SignInRefused, signInDecision } from '../services/users'
 import { safeNextPath } from './next-path'
 import { verifyPassword } from './password'
-import { createSession, deleteSession, SESSION_COOKIE } from './sessions'
+import { createSession, deleteSession, lookupSession, SESSION_COOKIE } from './sessions'
 
 const OIDC_STATE_COOKIE = 'ow_oidc'
 
@@ -91,6 +92,19 @@ export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: C
     const { token, expiresAt } = await createSession(db, userId, config.SESSION_TTL_HOURS, meta(req))
     reply.setCookie(SESSION_COOKIE, token, { ...cookieBase, expires: expiresAt })
     await recordAudit(db, { actorUserId: userId, action: 'auth.login', metadata: { method }, ...meta(req) })
+    return token
+  }
+
+  /** Whether the person has own accounts to connect quietly after this sign-in; a failure never stops the sign-in. */
+  async function hasAccountsToConnect(sessionToken: string): Promise<boolean> {
+    try {
+      const user = await lookupSession(db, sessionToken)
+      if (!user) return false
+      return (await autoConnectTargets(db, config.keyring, user, config.OIDC_ISSUER)).length > 0
+    } catch (err) {
+      app.log.error({ err }, 'Listing the accounts to connect after sign-in failed')
+      return false
+    }
   }
 
   app.get('/api/auth/oidc/start', async (req, reply) => {
@@ -207,7 +221,12 @@ export async function authRoutes(app: FastifyInstance, opts: { db: Db; config: C
       return reply.redirect(keepNext('/login?pending=1'))
     }
     if (user.status !== 'active') return fail('Your request to use Optiply Workflows was not approved')
-    await startSession(req, reply, user.id, 'oidc')
+    const sessionToken = await startSession(req, reply, user.id, 'oidc')
+    // Their own accounts on resources signing in at the same provider connect now, quietly (session 67).
+    if (await hasAccountsToConnect(sessionToken)) {
+      const auto = `/api/oauth/auto?start=1${next ? `&next=${encodeURIComponent(next)}` : ''}`
+      return reply.redirect(auto)
+    }
     return reply.redirect(next ?? '/')
   }
 

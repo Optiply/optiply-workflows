@@ -66,10 +66,18 @@ export function createState(): string {
  */
 export function buildAuthorizeUrl(
   auth: AuthorizationCodeSettings,
-  opts: { redirectUri: string; state: string; codeChallenge?: string },
+  opts: {
+    redirectUri: string
+    state: string
+    codeChallenge?: string
+    /** `none`: the provider answers at once, without a screen (a sign-in or consent it would need is an error). */
+    prompt?: 'none'
+  },
 ): URL {
   const url = new URL(auth.authorizeUrl)
   for (const { key, value } of auth.authorizeParams) if (key) url.searchParams.set(key, value)
+  // After the resource's own parameters: a quiet connect replaces a `prompt=consent` they ask for.
+  if (opts.prompt) url.searchParams.set('prompt', opts.prompt)
   url.searchParams.set('response_type', 'code')
   url.searchParams.set('client_id', auth.clientId)
   url.searchParams.set('redirect_uri', opts.redirectUri)

@@ -4,9 +4,14 @@ import type { Db } from '@ow/db'
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { recordAudit } from '../audit'
+import { safeNextPath } from '../auth/next-path'
 import { lookupSession, SESSION_COOKIE, type SessionUser } from '../auth/sessions'
 import type { Config } from '../config'
+import { autoConnectTargets } from '../services/auto-connect'
 import {
+  AUTO_CONNECT_COOKIE,
+  AUTO_CONNECT_MAX,
+  type AutoConnectChain,
   type ConnectResult,
   connectTarget,
   OAuthConnectError,
@@ -33,6 +38,12 @@ const CallbackQuery = z.object({
   code: z.string().min(1).max(4096).optional(),
   error: z.string().max(200).optional(),
   error_description: z.string().max(1000).optional(),
+})
+
+const AutoQuery = z.object({
+  /** A new chain, right after signing in, ending on `next`; without it the chain under way goes on. */
+  start: z.literal('1').optional(),
+  next: z.string().max(2000).optional(),
 })
 
 /** The token exchange gets this long. */
@@ -65,6 +76,44 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
   const signedIn = (req: FastifyRequest): Promise<SessionUser | null> =>
     lookupSession(db, req.cookies[SESSION_COOKIE])
 
+  /**
+   * Sends the browser to the provider for one account, keeping state and the PKCE verifier in the pending cookie.
+   * `silent`: a quiet connect after signing in (`prompt=none`), whose callback goes on with the chain.
+   */
+  async function beginConnect(
+    reply: FastifyReply,
+    user: SessionUser,
+    input: z.output<typeof StartQuery>,
+    silent = false,
+  ) {
+    const target = await connectTarget(db, config.keyring, user, input)
+    const state = createState()
+    const pkce = target.auth.pkce ? createPkce() : undefined
+    const pending: PendingConnect = {
+      state,
+      ...(pkce && { verifier: pkce.verifier }),
+      resourceId: input.resourceId,
+      environmentId: input.environmentId,
+      account: input.account,
+      ...(input.appId && { appId: input.appId }),
+      userId: user.id,
+      consent: authFingerprint(target.resource.type, effectiveConfig(target.config))!,
+      ...(silent && { silent: true as const }),
+    }
+    reply.setCookie(pendingCookieName(state), JSON.stringify(pending), {
+      ...cookieOptions,
+      maxAge: PENDING_MAX_AGE_S,
+      signed: true,
+    })
+    const url = buildAuthorizeUrl(target.auth, {
+      redirectUri,
+      state,
+      ...(pkce && { codeChallenge: pkce.challenge }),
+      ...(silent && { prompt: 'none' as const }),
+    })
+    return reply.header('cache-control', 'no-store').redirect(url.toString())
+  }
+
   app.get('/api/oauth/start', async (req, reply) => {
     const query = StartQuery.safeParse(req.query)
     if (!query.success) return finish(reply, 400, { ok: false, message: 'The connect link is incomplete' })
@@ -73,34 +122,81 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     if (!user) return finish(reply, 401, { ok: false, message: 'Sign in first, then connect again', ...ids })
 
     try {
-      const target = await connectTarget(db, config.keyring, user, query.data)
-      const state = createState()
-      const pkce = target.auth.pkce ? createPkce() : undefined
-      const pending: PendingConnect = {
-        state,
-        ...(pkce && { verifier: pkce.verifier }),
-        ...ids,
-        account: query.data.account,
-        ...(query.data.appId && { appId: query.data.appId }),
-        userId: user.id,
-        consent: authFingerprint(target.resource.type, effectiveConfig(target.config))!,
-      }
-      reply.setCookie(pendingCookieName(state), JSON.stringify(pending), {
-        ...cookieOptions,
-        maxAge: PENDING_MAX_AGE_S,
-        signed: true,
-      })
-      const url = buildAuthorizeUrl(target.auth, {
-        redirectUri,
-        state,
-        ...(pkce && { codeChallenge: pkce.challenge }),
-      })
-      return reply.header('cache-control', 'no-store').redirect(url.toString())
+      return await beginConnect(reply, user, query.data)
     } catch (err) {
       if (err instanceof OAuthConnectError)
         return finish(reply, err.status, { ok: false, message: err.message, ...ids })
       throw err
     }
+  })
+
+  const autoCookieOptions = { ...cookieOptions, maxAge: PENDING_MAX_AGE_S, signed: true }
+
+  /**
+   * Connecting the person's own accounts after signing in (session 67): each call connects the next account
+   * `autoConnectTargets` lists and this chain hasn't tried (a quiet connect, whose callback comes back here), then
+   * ends on the page the person opened. Each account is tried once per chain, whatever came of it; the chain (who,
+   * where it ends, what it tried) lives in a signed cookie of its own.
+   */
+  app.get('/api/oauth/auto', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
+    const query = AutoQuery.safeParse(req.query)
+    const user = await signedIn(req)
+    if (!user) return reply.redirect('/login')
+
+    let chain: AutoConnectChain | undefined
+    if (query.success && query.data.start) {
+      const next = safeNextPath(query.data.next, config.PUBLIC_URL)
+      chain = { userId: user.id, ...(next && { next }), tried: [] }
+    } else {
+      const raw = req.cookies[AUTO_CONNECT_COOKIE]
+      const unsigned = raw ? req.unsignCookie(raw) : undefined
+      try {
+        chain =
+          unsigned?.valid && unsigned.value ? (JSON.parse(unsigned.value) as AutoConnectChain) : undefined
+      } catch {
+        chain = undefined
+      }
+    }
+    if (!chain || chain.userId !== user.id || !Array.isArray(chain.tried)) {
+      reply.clearCookie(AUTO_CONNECT_COOKIE, cookieOptions)
+      return reply.redirect('/')
+    }
+    const done = () => {
+      reply.clearCookie(AUTO_CONNECT_COOKIE, cookieOptions)
+      return reply.redirect(safeNextPath(chain.next, config.PUBLIC_URL) ?? '/')
+    }
+    if (!config.oidcEnabled || chain.tried.length >= AUTO_CONNECT_MAX) return done()
+
+    let targets: Awaited<ReturnType<typeof autoConnectTargets>>
+    try {
+      targets = await autoConnectTargets(db, config.keyring, user, config.OIDC_ISSUER)
+    } catch (err) {
+      // Never in the way of signing in.
+      req.log.error({ err }, 'Listing the accounts to connect after sign-in failed')
+      return done()
+    }
+    const tried = new Set(chain.tried)
+    for (const target of targets) {
+      if (tried.has(target.configId)) continue
+      chain.tried.push(target.configId)
+      reply.setCookie(AUTO_CONNECT_COOKIE, JSON.stringify(chain), autoCookieOptions)
+      try {
+        return await beginConnect(
+          reply,
+          user,
+          { resourceId: target.resourceId, environmentId: target.environmentId, account: 'mine' },
+          true,
+        )
+      } catch (err) {
+        if (!(err instanceof OAuthConnectError)) throw err
+        req.log.info(
+          { resourceId: target.resourceId, reason: err.message },
+          'Skipped connecting after sign-in',
+        )
+      }
+    }
+    return done()
   })
 
   app.get('/api/oauth/callback', async (req, reply) => {
@@ -121,6 +217,9 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       pending = undefined
     }
     if (!pending || pending.state !== state) {
+      // A quiet connect whose cookie got lost: the chain goes on rather than ending on this page.
+      if (req.cookies[AUTO_CONNECT_COOKIE])
+        return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
       return finish(reply, 400, {
         ok: false,
         message: 'This sign-in expired or was started elsewhere. Connect again.',
@@ -131,10 +230,20 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       environmentId: pending.environmentId,
       account: pending.account,
     }
+    // A quiet connect after signing in shows no page: whatever came of it, the chain goes on to the next account.
+    const silent = pending.silent === true
+    const end = (status: number, result: ConnectResult) => {
+      if (!silent) return finish(reply, status, result)
+      req.log[result.ok ? 'info' : 'warn'](
+        { resourceId: pending.resourceId, ok: result.ok, reason: result.ok ? undefined : result.message },
+        'Connect after sign-in',
+      )
+      return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+    }
 
     const user = await signedIn(req)
     if (!user || user.id !== pending.userId) {
-      return finish(reply, 401, {
+      return end(401, {
         ok: false,
         message: 'Sign in as the person who started connecting, then connect again',
         ...ids,
@@ -143,7 +252,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     if (query.data.error) {
       const declined = query.data.error === 'access_denied'
       const detail = query.data.error_description ? `: ${query.data.error_description}` : ''
-      return finish(reply, 400, {
+      return end(400, {
         ok: false,
         message: declined
           ? 'Access was declined at the provider'
@@ -151,8 +260,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
         ...ids,
       })
     }
-    if (!query.data.code)
-      return finish(reply, 400, { ok: false, message: 'The provider sent no code', ...ids })
+    if (!query.data.code) return end(400, { ok: false, message: 'The provider sent no code', ...ids })
 
     let target: Awaited<ReturnType<typeof connectTarget>>
     try {
@@ -160,12 +268,12 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       target = await connectTarget(db, config.keyring, user, pending)
     } catch (err) {
       if (err instanceof OAuthConnectError)
-        return finish(reply, err.status, { ok: false, message: err.message, ...ids })
+        return end(err.status, { ok: false, message: err.message, ...ids })
       throw err
     }
     const consent = authFingerprint(target.resource.type, effectiveConfig(target.config))!
     if (consent !== pending.consent) {
-      return finish(reply, 400, {
+      return end(400, {
         ok: false,
         message: "The resource's OAuth settings changed while you were signing in. Connect again.",
         ...ids,
@@ -189,7 +297,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
             ? 'The provider took too long to answer'
             : 'The provider could not be reached'
       req.log.warn({ resourceId: target.resource.id, message }, 'OAuth code exchange failed')
-      return finish(reply, 502, { ok: false, message, ...ids })
+      return end(502, { ok: false, message, ...ids })
     }
 
     await saveTokens(db, config.keyring, {
@@ -208,6 +316,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       environmentId: target.config.environmentId,
       metadata: {
         account: target.userId === null ? 'shared' : 'user',
+        ...(silent && { automatic: true }),
         provider: target.auth.provider,
         connectedAccount: tokens.account,
         scope: tokens.scope,
@@ -215,7 +324,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
       ip: req.ip,
       userAgent: req.headers['user-agent'],
     })
-    return finish(reply, 200, {
+    return end(200, {
       ok: true,
       message: tokens.account
         ? `Connected as ${tokens.account}. You can close this window.`
