@@ -63,12 +63,16 @@ type Secrets = z.output<typeof secretsSchema>
 
 const querySchema = actionQuerySchema('sdk')
 
-/** The settings M9's OAuth (connect routes, token store) reads: the sign-in, and the base URL for its consent. */
+/**
+ * The settings M9's OAuth (connect routes, token store) reads: the sign-in, and where the token may go for its consent
+ * fingerprint: the base URL and the SDK's allowed hosts (what the runner lets it reach), so widening them asks everyone
+ * to connect again. Empty hosts (the base URL's only) fingerprint as before.
+ */
 function httpConfig(config: Config): RestConfig {
   return restConfigSchema.parse({
     baseUrl: config.baseUrl ?? 'https://sdk.invalid/',
     auth: config.auth,
-    allowedHosts: [],
+    allowedHosts: config.allowedHosts,
     allowPrivateNetwork: config.allowPrivateNetwork,
   })
 }
