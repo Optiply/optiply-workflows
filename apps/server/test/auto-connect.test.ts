@@ -260,7 +260,15 @@ const grantAll = (authorize: URL): Answered => ({
 async function signInAndFollow(next?: string, answer: Answer = grantAll) {
   const { jar, res } = await signIn(next)
   const afterSignIn = String(res.headers.location)
-  return { afterSignIn, chainStarted: jar.has('ow_autoconnect'), ...(await follow(jar, res, answer)) }
+  const chainStarted = jar.has('ow_autoconnect')
+  const followed = await follow(jar, res, answer)
+  // Before the callback: the sign-in's start to the provider, and the provider's answer.
+  return {
+    afterSignIn,
+    chainStarted,
+    ...followed,
+    redirects: 2 + followed.redirects,
+  }
 }
 
 /** Signs in as the member through the fake Auth0: the callback's response, and the browser's cookies after it. */
@@ -295,15 +303,19 @@ async function follow(
 ) {
   let res = first
   const authorizes: URL[] = []
+  /** Redirects the browser followed in a row: ours (3xx) and the provider's answers (back to our callback). */
+  let redirects = 0
   for (let hops = 0; hops < 50; hops++) {
     const location = String(res.headers.location ?? '')
-    if (res.statusCode !== 302 || !location) break
+    if (res.statusCode < 300 || res.statusCode > 399 || !location) break
+    redirects++
     let url: string
     if (location.startsWith(`${fake.base}/authorize`)) {
       const authorize = new URL(location)
       authorizes.push(authorize)
       const answered = await answer(authorize, jar)
-      if ('stranded' in answered) return { end: location, status: res.statusCode, authorizes, jar }
+      if ('stranded' in answered) return { end: location, status: res.statusCode, authorizes, jar, redirects }
+      redirects++
       const query = new URLSearchParams({ ...answered, state: authorize.searchParams.get('state')! })
       url = `/api/oauth/callback?${query}`
     } else if (location.startsWith('/api/')) {
@@ -314,7 +326,7 @@ async function follow(
     res = await env.app.inject({ method: 'GET', url, headers: { cookie: jar.header } })
     jar.take(res)
   }
-  return { end: String(res.headers.location), status: res.statusCode, authorizes, jar }
+  return { end: String(res.headers.location), status: res.statusCode, authorizes, jar, redirects }
 }
 
 describe('connecting own accounts after signing in', () => {
@@ -607,8 +619,10 @@ describe('the browser’s redirect budget and stray answers', () => {
     const first = await signInAndFollow('/apps')
     expect(first.authorizes).toHaveLength(4)
     expect(first.end).toBe('/apps')
-    // Redirects the browser follows: start → provider → callback → chain, 3 per account, then the page.
-    expect(4 + 3 * first.authorizes.length).toBeLessThanOrEqual(20)
+    // Redirects the browser followed in a row, counted: start → provider → callback → chain (3), 3 per account (12),
+    // then the page (1). Browsers stop at 20.
+    expect(first.redirects).toBe(16)
+    expect(first.redirects).toBeLessThanOrEqual(20)
     const second = await signInAndFollow()
     expect(second.authorizes).toHaveLength(2)
     for (const id of ids) expect(await memberTokens(id)).toHaveLength(1)
