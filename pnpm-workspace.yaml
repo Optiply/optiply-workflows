@@ -18,3 +18,8 @@ onlyBuiltDependencies:
 overrides:
   dompurify@3.4.15: 3.4.18
   "@esbuild-kit/core-utils>esbuild": 0.25.12
+  # re2 runs `node-gyp` only when its prebuilt binary can't be used (install-from-cache || node-gyp rebuild); pnpm
+  # brings its own node-gyp for install scripts. Its own copy pulled tar 7, every version of which has high
+  # advisories (GHSA-25mm-r35j-6hgm and others, fixed only in tar 8, whose extract() no longer returns a stream, so
+  # node-gyp 13 can't take it). Drop when node-gyp moves to tar 8.
+  "re2>node-gyp": "-"
