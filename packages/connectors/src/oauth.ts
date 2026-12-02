@@ -29,6 +29,11 @@ export interface TokenSet {
   scope: string | null
   /** Who was connected, for display: an email, a workspace name… Null when the response doesn't say. */
   account: string | null
+  /**
+   * The ID token's `email` when its `email_verified` is true (an identity, unlike `account`'s display label, which
+   * falls back to a name). Null or absent otherwise.
+   */
+  verifiedEmail?: string | null
 }
 
 export interface TokenRequestOptions {
@@ -362,6 +367,23 @@ export function parseTokenSet(provider: OAuthProviderId, body: Record<string, un
         : null,
     scope: typeof source.scope === 'string' ? source.scope : null,
     account: accountOf(provider, body),
+    verifiedEmail: verifiedEmailOf(body),
+  }
+}
+
+/**
+ * The ID token's email, when the provider says it's verified. Read without checking the signature, like `accountOf`:
+ * it came straight from the token endpoint over the connection we opened.
+ */
+function verifiedEmailOf(body: Record<string, unknown>): string | null {
+  if (typeof body.id_token !== 'string') return null
+  try {
+    const claims = JSON.parse(Buffer.from(body.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'))
+    return typeof claims?.email === 'string' && claims.email && claims.email_verified === true
+      ? claims.email
+      : null
+  } catch {
+    return null
   }
 }
 

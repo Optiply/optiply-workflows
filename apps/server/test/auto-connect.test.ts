@@ -30,6 +30,8 @@ interface Fake {
   resourceCodes: string[]
   /** Whose account a resource's code connects (its ID token's email). */
   resourceEmail: string
+  /** The ID token's claims for a resource's code instead (an unverified email, a name only). */
+  resourceClaims?: Record<string, unknown>
   stop(): Promise<void>
 }
 
@@ -71,7 +73,7 @@ async function startFakeAuth0(): Promise<Fake> {
           refresh_token: `Refresh-${code}`,
           token_type: 'Bearer',
           expires_in: 3600,
-          id_token: `${b64({ alg: 'none' })}.${b64({ email: fake.resourceEmail })}.x`,
+          id_token: `${b64({ alg: 'none' })}.${b64(fake.resourceClaims ?? { email: fake.resourceEmail, email_verified: true })}.x`,
         })
       }
       const header = b64({ alg: 'RS256', typ: 'JWT', kid: 'k1' })
@@ -414,6 +416,21 @@ describe('the account a quiet connect brings', () => {
       expect(await memberTokens(other)).toHaveLength(0)
     } finally {
       fake.resourceEmail = 'member@optiply.nl'
+    }
+    // Not an unverified email, nor a name that looks like their email.
+    for (const claims of [
+      { email: 'member@optiply.nl', email_verified: false },
+      { email: 'member@optiply.nl' },
+      { name: 'member@optiply.nl' },
+    ]) {
+      await clearHoldBacks()
+      fake.resourceClaims = claims
+      try {
+        await signInAndFollow()
+        expect(await memberTokens(other), JSON.stringify(claims)).toHaveLength(0)
+      } finally {
+        fake.resourceClaims = undefined
+      }
     }
     // Their own account (any case) is kept.
     await clearHoldBacks()
