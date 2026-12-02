@@ -8,10 +8,9 @@ import {
   oauthTokens,
   permissions,
   resourceConfigs,
-  resources,
 } from '@ow/db'
 import { and, eq, isNotNull } from 'drizzle-orm'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { onlyOptiply } from '../src/services/auto-connect'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
 
@@ -203,9 +202,6 @@ async function autoConnectOf(resourceId: string) {
   return (data(res).environments as any[]).find((e) => e.environmentId === prodId)?.autoConnect
 }
 
-const idOf = async (slug: string) =>
-  (await env.db.select().from(resources).where(eq(resources.slug, slug)))[0]!.id
-
 /** The member's held-back (failed) quiet connects. */
 const holdBacks = () =>
   env.db
@@ -342,11 +338,25 @@ async function follow(
   return { end: String(res.headers.location), status: res.statusCode, authorizes, jar, redirects }
 }
 
-describe('connecting own accounts after signing in', () => {
-  let sdkApi: string
+/**
+ * Connects whatever is left from earlier tests (held-back ones too), so each test starts from nothing to connect and
+ * runs the same alone (`-t`) as in the file.
+ */
+async function settle() {
+  await clearHoldBacks()
+  for (let i = 0; i < 6; i++) {
+    if ((await signInAndFollow('/settled')).afterSignIn === '/settled') return
+  }
+  throw new Error('Accounts were still left to connect after 6 sign-ins')
+}
 
+beforeEach(async () => {
+  if (env) await settle()
+})
+
+describe('connecting own accounts after signing in', () => {
   it('connects each Optiply resource quietly, then opens the page asked for', async () => {
-    sdkApi = await restResource('optiply_api')
+    const sdkApi = await restResource('optiply_api')
     // Not connected on their own: tokens that could go elsewhere, a shared account, another provider, a token URL
     // elsewhere, and a resource the member may not use.
     await restResource('elsewhere', { baseUrl: 'https://api.example.com/' })
@@ -391,6 +401,8 @@ describe('connecting own accounts after signing in', () => {
   })
 
   it('goes straight to the page when everything is connected', async () => {
+    await restResource('optiply_connected_first')
+    await signInAndFollow()
     const run = await signInAndFollow('/apps/abc')
     expect(run.afterSignIn).toBe('/apps/abc')
     expect(run.chainStarted).toBe(false)
@@ -398,6 +410,9 @@ describe('connecting own accounts after signing in', () => {
   })
 
   it('connects again when the account needs a reconnect', async () => {
+    const sdkApi = await restResource('optiply_reconnect')
+    await signInAndFollow()
+    expect(await memberTokens(sdkApi)).toHaveLength(1)
     await env.db
       .update(oauthTokens)
       .set({ status: 'reconnect' })
@@ -530,7 +545,9 @@ describe('a chain that runs into trouble', () => {
 
 describe('an account the person disconnected', () => {
   it("isn't connected again by signing in, until they connect it by hand", async () => {
-    const api = await idOf('optiply_api')
+    const api = await restResource('optiply_disconnect_me')
+    await signInAndFollow()
+    expect(await memberTokens(api)).toHaveLength(1)
     const { jar } = await signIn()
     const member = trpc(env.app, jar.header)
     const res = await member.mutate('resources.oauthDisconnect', {
@@ -580,7 +597,7 @@ describe('the chain route', () => {
   })
 
   it("can't be started by a link from elsewhere", async () => {
-    await restResource('optiply_api_4')
+    await restResource('optiply_link_target')
     const cookie = await login(env.app, 'member@optiply.nl')
     const res = await env.app.inject({
       method: 'GET',
@@ -592,6 +609,7 @@ describe('the chain route', () => {
   })
 
   it('only ends on a page of this site', async () => {
+    await restResource('optiply_next_target')
     for (const next of ['https://evil.example/', '//evil.example/x', '/\\evil.example', '/apps/ok']) {
       await clearHoldBacks()
       const run = await signInAndFollow(next, () => ({ error: 'login_required' }))
@@ -601,7 +619,7 @@ describe('the chain route', () => {
   })
 
   it("doesn't go on with another person's chain", async () => {
-    await clearHoldBacks()
+    await restResource('optiply_chain_target')
     const { res: signedIn } = await signIn('/apps')
     const chain = signedIn.cookies.find((c) => c.name === 'ow_autoconnect')
     expect(chain, 'the sign-in started a chain').toBeDefined()
@@ -618,13 +636,6 @@ describe('the chain route', () => {
 })
 
 describe('the browser’s redirect budget and stray answers', () => {
-  /** Connects whatever is left, so a test starts from nothing to connect. */
-  async function settle() {
-    await clearHoldBacks()
-    await signInAndFollow()
-    expect((await signInAndFollow('/x')).afterSignIn).toBe('/x')
-  }
-
   it('connects at most 3 accounts per sign-in (browsers stop after 16-20 redirects), the rest at the next', async () => {
     await settle()
     const ids: string[] = []
@@ -787,7 +798,7 @@ describe('admin approval', () => {
   })
 
   it("shows non-admins whether it's on, not the settings", async () => {
-    const id = await idOf('optiply_shown')
+    const id = await restResource('optiply_shown_member', {}, true, false)
     const member = trpc(env.app, await login(env.app, 'member@optiply.nl'))
     const res = await member.query('resources.oauthConnections', { resourceId: id })
     // biome-ignore lint/suspicious/noExplicitAny: test JSON
