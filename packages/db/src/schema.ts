@@ -316,6 +316,14 @@ export const resourceConfigs = pgTable(
      * Never returned to the browser.
      */
     secrets: text(),
+    /**
+     * The OAuth sign-in settings (consent fingerprint) an admin approved for connecting people's own accounts quietly
+     * when they sign in (session 67). Quiet connects run only while the current settings still have this
+     * fingerprint: any change to them pauses it until an admin approves again. Null: not approved.
+     */
+    autoConnectHash: text(),
+    autoConnectApprovedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    autoConnectApprovedAt: timestamp({ withTimezone: true }),
     updatedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),

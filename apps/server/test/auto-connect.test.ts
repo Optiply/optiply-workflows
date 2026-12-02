@@ -147,6 +147,8 @@ async function restResource(
   slug: string,
   config: { baseUrl?: string; allowedHosts?: string[]; auth?: Record<string, unknown> } = {},
   grant = true,
+  /** An admin approves quiet connects (refused, and left so, for a resource that can't have them). */
+  approve = true,
 ) {
   const created = await admin.mutate('resources.create', { type: 'rest', name: slug, slug })
   expect(created.status, JSON.stringify(created.body)).toBe(200)
@@ -173,7 +175,19 @@ async function restResource(
       level: 'use',
     })
   }
+  if (approve) await approval(id, true)
   return id
+}
+
+/** An admin approves (or withdraws) quiet connects on a resource in production. */
+const approval = (resourceId: string, approved: boolean, as = admin) =>
+  as.mutate('resources.autoConnectApproval', { resourceId, environmentId: prodId, approved })
+
+/** The resource's OAuth state in production, as the panel reads it (as the admin). */
+async function autoConnectOf(resourceId: string) {
+  const res = await admin.query('resources.oauthConnections', { resourceId })
+  // biome-ignore lint/suspicious/noExplicitAny: test JSON
+  return (data(res).environments as any[]).find((e) => e.environmentId === prodId)?.autoConnect
 }
 
 const idOf = async (slug: string) =>
@@ -658,6 +672,78 @@ describe('the browser’s redirect budget and stray answers', () => {
     expect(run.end).toBe('/apps')
     const config = await configOf(id)
     expect((await holdBacks()).map((h) => h.resourceConfigId)).toContain(config.id)
+  })
+})
+
+describe('admin approval', () => {
+  it('connects nothing until an admin approves the settings, and only admins approve', async () => {
+    await clearHoldBacks()
+    await signInAndFollow()
+    const id = await restResource('optiply_unapproved', {}, true, false)
+    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: false })
+    expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
+
+    const member = trpc(env.app, await login(env.app, 'member@optiply.nl'))
+    expect((await approval(id, true, member)).status).toBe(403)
+
+    expect((await approval(id, true)).status).toBe(200)
+    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: true, changed: false })
+    await signInAndFollow()
+    expect(await memberTokens(id)).toHaveLength(1)
+    const audits = await env.db
+      .select()
+      .from(auditEvents)
+      .where(and(eq(auditEvents.action, 'resource.auto_connect_approved'), eq(auditEvents.objectId, id)))
+    expect(audits).toHaveLength(1)
+  })
+
+  it("can't be approved for a resource whose tokens could go elsewhere", async () => {
+    const id = await restResource(
+      'optiply_unapprovable',
+      { baseUrl: 'https://api.example.com/' },
+      true,
+      false,
+    )
+    expect(await autoConnectOf(id)).toEqual({ eligible: false, approved: false, changed: false })
+    const res = await approval(id, true)
+    expect(res.status).toBe(400)
+    expect(JSON.stringify(res.body)).toContain("can't connect accounts on its own")
+  })
+
+  it('pauses when the settings change, until an admin approves them again; withdrawing stops it', async () => {
+    const id = await restResource('optiply_changing')
+    const save = (scope: string) =>
+      admin.mutate('resources.saveConfig', {
+        resourceId: id,
+        environmentId: prodId,
+        config: {
+          baseUrl: 'https://api.optiply.com/v1/',
+          allowedHosts: [],
+          auth: optiplyAuth({ scope }),
+          allowPrivateNetwork: true,
+        },
+        secrets: {},
+      })
+    await clearHoldBacks()
+    await signInAndFollow()
+    expect(await memberTokens(id)).toHaveLength(1)
+    // A new scope: accounts go (as before), and nobody is connected again quietly with it.
+    expect((await save('openid profile email offline_access read:everything')).status).toBe(200)
+    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: true })
+    expect(await memberTokens(id)).toHaveLength(0)
+    expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
+    // Approved again: connects.
+    await approval(id, true)
+    await signInAndFollow()
+    expect(await memberTokens(id)).toHaveLength(1)
+    // Withdrawn, then settings change again: nothing connects.
+    expect((await approval(id, false)).status).toBe(200)
+    expect(await autoConnectOf(id)).toEqual({ eligible: true, approved: false, changed: false })
+    await save('openid email offline_access')
+    expect((await signInAndFollow('/apps')).afterSignIn).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
   })
 })
 

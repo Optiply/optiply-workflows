@@ -1,5 +1,5 @@
 {
-  "id": "5eeca0c9-a9f8-4819-a774-86acaa7661a9",
+  "id": "962316a8-1cab-4f28-9e58-bbb504c9b9eb",
   "prevId": "f1f62055-b2fc-4d46-bcfa-6e69db021f9a",
   "version": "7",
   "dialect": "postgresql",
@@ -4901,6 +4901,24 @@
           "primaryKey": false,
           "notNull": false
         },
+        "auto_connect_hash": {
+          "name": "auto_connect_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "auto_connect_approved_by": {
+          "name": "auto_connect_approved_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "auto_connect_approved_at": {
+          "name": "auto_connect_approved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "updated_by": {
           "name": "updated_by",
           "type": "uuid",
@@ -4970,6 +4988,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "resource_configs_auto_connect_approved_by_users_id_fk": {
+          "name": "resource_configs_auto_connect_approved_by_users_id_fk",
+          "tableFrom": "resource_configs",
+          "tableTo": "users",
+          "columnsFrom": [
+            "auto_connect_approved_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "resource_configs_updated_by_users_id_fk": {

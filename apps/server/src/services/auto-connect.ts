@@ -1,6 +1,13 @@
 import { httpConfigFor, OPTIPLY_LOGIN_URLS } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
-import { type Db, oauthAutoConnectOptouts, oauthTokens, resourceConfigs, resources } from '@ow/db'
+import {
+  type Db,
+  oauthAutoConnectOptouts,
+  oauthTokens,
+  type ResourceConfig,
+  resourceConfigs,
+  resources,
+} from '@ow/db'
 import { and, eq, isNotNull } from 'drizzle-orm'
 import { AUTO_CONNECT_RETRY_MS } from './oauth-connect'
 import { authFingerprint, renewable } from './oauth-tokens'
@@ -34,6 +41,9 @@ const OPTIPLY_TOKEN_HOSTS: ReadonlySet<string> = new Set([
 function optiplyHost(host: string): boolean {
   return OPTIPLY_TOKEN_HOSTS.has(host.trim().toLowerCase())
 }
+
+/** The sign-in provider's origin (scheme, host, port), what quiet connects' providers must have; undefined if none. */
+export const signInOriginOf = (issuer: string | undefined) => originOf(issuer)
 
 const originOf = (url: string | undefined) => {
   try {
@@ -71,11 +81,31 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   return base.protocol === 'https:' && optiplyHost(base.host) && http.allowedHosts.every(optiplyHost)
 }
 
+/** Whether an admin approved quiet connects for this config's current OAuth settings (their fingerprint). */
+export function quietConnectApproved(
+  type: string,
+  row: Pick<ResourceConfig, 'config' | 'overrides' | 'autoConnectHash'>,
+) {
+  return row.autoConnectHash !== null && row.autoConnectHash === authFingerprint(type, effectiveConfig(row))
+}
+
+/**
+ * Whether this config may be connected quietly now: its tokens only reach Optiply (`onlyOptiply`) and an admin approved
+ * its current settings. Checked when listing, when starting and before storing, on the config actually used.
+ */
+export function quietConnectAllowed(
+  type: string,
+  row: Pick<ResourceConfig, 'config' | 'overrides' | 'autoConnectHash'>,
+  signInOrigin: string,
+): boolean {
+  return onlyOptiply(type, effectiveConfig(row), signInOrigin) && quietConnectApproved(type, row)
+}
+
 /**
  * The accounts to connect for this person after signing in through `signInIssuer`: per-person OAuth sign-in on the
- * same provider host (its session is the one the sign-in just made), on resources they may use in environments they
- * may use, whose tokens only reach Optiply (`onlyOptiply`), not disconnected by the person (an opt-out), and not
- * connected yet (or connected under other settings, or needing a reconnect).
+ * same provider (its session is the one the sign-in just made), on resources they may use in environments they may
+ * use, whose tokens only reach Optiply and whose settings an admin approved (`quietConnectAllowed`), not disconnected
+ * by the person (an opt-out) or held back, and not connected yet (or under other settings, or needing a reconnect).
  */
 export async function autoConnectTargets(
   db: Db,
@@ -94,7 +124,7 @@ export async function autoConnectTargets(
   const candidates = rows.filter(({ resource, config }) => {
     try {
       if (!access.level(resource, config.environmentId)) return false
-      return onlyOptiply(resource.type, effectiveConfig(config), signInOrigin)
+      return quietConnectAllowed(resource.type, config, signInOrigin)
     } catch {
       return false
     }

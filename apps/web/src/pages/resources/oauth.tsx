@@ -1,5 +1,6 @@
 import { fillPlaceholders, type OAuthProviderId, oauthPresets } from '@ow/connectors/oauth-presets'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { getRouteApi } from '@tanstack/react-router'
 import { ExternalLink, KeyRound } from 'lucide-react'
 import { type ReactNode, useState } from 'react'
 import { confirmDialog } from '@/components/confirm'
@@ -9,6 +10,8 @@ import { useTRPC } from '@/lib/trpc'
 import { type KeyValue, KeyValueEditor, type ResourceDetail } from './shared'
 
 type Auth = { type: string; [key: string]: unknown }
+
+const appRoute = getRouteApi('/app')
 
 const PROVIDER_ORDER: OAuthProviderId[] = ['custom', 'google', 'hubspot', 'slack', 'microsoft']
 const providerLabel = (id: OAuthProviderId) => (id === 'custom' ? 'Other (custom)' : oauthPresets[id].label)
@@ -349,6 +352,15 @@ export function OAuthConnections({
         </p>
       )}
 
+      {env.autoConnect && (
+        <AutoConnect
+          state={env.autoConnect}
+          resourceId={resource.id}
+          environmentId={environmentId}
+          onChange={refresh}
+        />
+      )}
+
       {env.canConnect ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="primary" loading={connect.isPending} onClick={() => connect.mutate()}>
@@ -389,5 +401,69 @@ export function OAuthConnections({
       )}
       <ErrorNote error={disconnect.error} />
     </Card>
+  )
+}
+
+/**
+ * Connecting people's own accounts quietly when they sign in (session 67): whether it's on here, and for admins the
+ * approval of the current settings (any change to them pauses it until approved again).
+ */
+function AutoConnect({
+  state,
+  resourceId,
+  environmentId,
+  onChange,
+}: {
+  state: { eligible: boolean; approved: boolean; changed: boolean }
+  resourceId: string
+  environmentId: string
+  onChange: () => Promise<void>
+}) {
+  const trpc = useTRPC()
+  const { me } = appRoute.useRouteContext()
+  const approval = useMutation(trpc.resources.autoConnectApproval.mutationOptions({ onSuccess: onChange }))
+  if (!state.eligible && !state.approved && !state.changed) return null
+  const text = state.approved
+    ? 'Connects automatically when people sign in: an admin approved these settings.'
+    : state.changed
+      ? 'Automatic connecting is paused: the sign-in settings changed since an admin approved them.'
+      : 'Can connect people’s accounts automatically when they sign in, once an admin approves these settings.'
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-canvas/50 p-3">
+      <p className="text-sm text-muted">{text}</p>
+      {me.isAdmin && (
+        <div className="flex flex-wrap items-center gap-2">
+          {state.approved ? (
+            <Button
+              loading={approval.isPending}
+              onClick={() => approval.mutate({ resourceId, environmentId, approved: false })}
+            >
+              Stop connecting automatically
+            </Button>
+          ) : (
+            state.eligible && (
+              <Button
+                loading={approval.isPending}
+                onClick={async () => {
+                  if (
+                    await confirmDialog(
+                      'Connect everyone’s own account to this resource when they sign in, without asking them? Their queries here then act as them.',
+                    )
+                  ) {
+                    approval.mutate({ resourceId, environmentId, approved: true })
+                  }
+                }}
+              >
+                {state.changed ? 'Approve the new settings' : 'Approve connecting automatically'}
+              </Button>
+            )
+          )}
+          {state.changed && !state.eligible && (
+            <span className="text-xs text-muted">The new settings can’t connect automatically.</span>
+          )}
+        </div>
+      )}
+      <ErrorNote error={approval.error} />
+    </div>
   )
 }
