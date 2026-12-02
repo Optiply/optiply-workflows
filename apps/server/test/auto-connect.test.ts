@@ -408,18 +408,21 @@ describe('which resources may connect quietly', () => {
     tokens: 'perUser',
   }
 
-  it("an SDK's hosts must all be Optiply's", () => {
+  it('never an SDK, whose snippets get the token itself', () => {
     const sdk = (config: Record<string, unknown>) => onlyOptiply('sdk', { auth, setup: '', ...config }, login)
-    expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(true)
-    expect(
-      sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', '*.optiply.com'] }),
-    ).toBe(true)
-    expect(
-      sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', 'evil.example'] }),
-    ).toBe(false)
-    expect(sdk({ baseUrl: 'https://optiply.com.evil.example' })).toBe(false)
-    // No host at all: nowhere it could go is known.
-    expect(sdk({})).toBe(false)
+    expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(false)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(false)
+  })
+
+  it("REST's hosts must be named Optiply hosts over https", () => {
+    const rest = (config: Record<string, unknown>) => onlyOptiply('rest', { auth, ...config }, login)
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/' })).toBe(true)
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['dashboard.optiply.com'] })).toBe(
+      true,
+    )
+    expect(rest({ baseUrl: 'https://api.optiply.com/v1/', allowedHosts: ['*.optiply.com'] })).toBe(false)
+    expect(rest({ baseUrl: 'http://api.optiply.com/v1/' })).toBe(false)
+    expect(rest({ baseUrl: 'https://optiply.com.evil.example/' })).toBe(false)
   })
 
   it("BigQuery's Optiply sign-in, on the same provider", () => {

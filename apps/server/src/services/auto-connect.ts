@@ -1,4 +1,4 @@
-import { httpConfigFor, sdkAllowedHosts } from '@ow/connectors'
+import { httpConfigFor } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import { type Db, oauthTokens, resourceConfigs, resources } from '@ow/db'
 import { eq } from 'drizzle-orm'
@@ -21,9 +21,13 @@ export interface AutoConnectTarget {
   configId: string
 }
 
-/** Optiply's own hosts: where a quietly connected token may be sent. */
+/**
+ * Optiply's own hosts: where a quietly connected token may be sent. Named hosts only: a wildcard (`*.optiply.com`)
+ * would let it reach any subdomain, one a third party hosts or a dangling DNS record included.
+ */
 function optiplyHost(host: string): boolean {
-  const name = host.trim().toLowerCase().replace(/^\*\./, '').replace(/:\d+$/, '')
+  const name = host.trim().toLowerCase().replace(/:\d+$/, '')
+  if (name.includes('*')) return false
   return name === 'optiply.com' || name.endsWith('.optiply.com')
 }
 
@@ -38,8 +42,10 @@ const hostOf = (url: string | undefined) => {
 /**
  * Whether the tokens of this config can only reach Optiply: the sign-in's own provider (authorize, token and
  * revocation URLs on its host) and Optiply's API hosts. A quiet connect skips the click a person would otherwise make,
- * so a resource pointed elsewhere (a base URL, an allowed host, an SDK's hosts) is never connected on its own.
- * BigQuery's Optiply sign-in sends the token only to Google STS, fixed in code.
+ * so a resource pointed elsewhere (a base URL, an allowed host) is never connected on its own. BigQuery's Optiply
+ * sign-in sends the token only to Google STS, fixed in code. Never an SDK: its code snippets get the token itself
+ * (`token`), and a snippet can return it in any form (only exact copies are scrubbed), so where it goes isn't
+ * up to the SDK's hosts.
  */
 export function onlyOptiply(type: string, config: Record<string, unknown>, signInHost: string): boolean {
   const http = httpConfigFor(type, config)
@@ -48,12 +54,6 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   const providerHosts = [auth.authorizeUrl, auth.tokenUrl, auth.revokeUrl].filter((u): u is string => !!u)
   if (!providerHosts.every((u) => hostOf(u) === signInHost)) return false
   if (type === 'bigquery') return (config.auth as { type?: unknown } | undefined)?.type === 'optiply'
-  if (type === 'sdk') {
-    const sdk = config as { allowedHosts?: string[]; baseUrl?: string }
-    const hosts = sdkAllowedHosts({ allowedHosts: sdk.allowedHosts ?? [], baseUrl: sdk.baseUrl })
-    const base = hostOf(sdk.baseUrl)
-    return hosts.length > 0 && hosts.every(optiplyHost) && (!base || optiplyHost(base))
-  }
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') return false
   const base = new URL(http.baseUrl)
   return base.protocol === 'https:' && optiplyHost(base.host) && http.allowedHosts.every(optiplyHost)
