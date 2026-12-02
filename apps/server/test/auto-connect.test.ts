@@ -17,7 +17,8 @@ import {
   quietConnectProblem,
   quietConnectSummary,
 } from '../src/services/auto-connect'
-import { authFingerprint } from '../src/services/oauth-tokens'
+import { authFingerprint, saveTokens } from '../src/services/oauth-tokens'
+import { effectiveConfig } from '../src/services/resources'
 import { createLocalUser, login, startTestApp, type TestEnv, trpc } from './helpers'
 
 // Connecting people's own accounts when they sign in (session 67): after a sign-in through Auth0, the browser goes
@@ -913,6 +914,22 @@ describe('an SDK resource', () => {
       client_id: CLIENT_ID,
       audience: 'https://api.optiply.com/internal',
     })
+    // A member connected to it (as a quiet connect against a real provider would leave them).
+    const config = await configOf(id)
+    await saveTokens(env.db, env.config.keyring, {
+      resourceConfigId: config.id,
+      environmentId: prodId,
+      userId: memberId,
+      tokens: {
+        accessToken: 'Access-sdk',
+        refreshToken: 'Refresh-sdk',
+        expiresAt: null,
+        scope: null,
+        account: null,
+      },
+      consentHash: authFingerprint('sdk', effectiveConfig(config))!,
+      connectedBy: memberId,
+    })
     // Changing its setup code pauses it (an admin approves again); nobody is disconnected for it.
     const changed = await admin.mutate('resources.saveConfig', {
       resourceId: id,
@@ -929,6 +946,9 @@ describe('an SDK resource', () => {
     })
     expect(changed.status).toBe(200)
     expect(await autoConnectOf(id)).toMatchObject({ eligible: true, approved: false, changed: true })
+    const [kept] = await memberTokens(id)
+    expect(kept).toMatchObject({ status: 'active', userId: memberId })
+    expect(kept!.consentHash).toBe(authFingerprint('sdk', effectiveConfig(await configOf(id))))
   })
 })
 
