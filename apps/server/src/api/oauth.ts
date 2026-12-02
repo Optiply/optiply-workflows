@@ -178,17 +178,34 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
           true,
         )
       } catch (err) {
-        if (!(err instanceof OAuthConnectError)) throw err
-        req.log.info(
-          { resourceId: target.resourceId, reason: err.message },
-          'Skipped connecting after sign-in',
-        )
+        // Whatever it is (a config whose secrets won't decrypt, a database blip), the chain goes on.
+        if (err instanceof OAuthConnectError) {
+          req.log.info(
+            { resourceId: target.resourceId, reason: err.message },
+            'Skipped connecting after sign-in',
+          )
+        } else {
+          req.log.error({ err, resourceId: target.resourceId }, 'Connecting after sign-in failed')
+        }
       }
     }
     return done()
   })
 
   app.get('/api/oauth/callback', async (req, reply) => {
+    const flow = { silent: false }
+    try {
+      return await callback(req, reply, flow)
+    } catch (err) {
+      // A quiet connect after signing in never ends on an error page: the chain goes on.
+      if (!flow.silent) throw err
+      req.log.error({ err }, 'Connecting after sign-in failed')
+      return reply.header('cache-control', 'no-store').redirect('/api/oauth/auto')
+    }
+  })
+
+  /** The provider's answer: stores the tokens; `flow.silent` is set once the pending connect is known to be quiet. */
+  async function callback(req: FastifyRequest, reply: FastifyReply, flow: { silent: boolean }) {
     const query = CallbackQuery.safeParse(req.query)
     if (!query.success)
       return finish(reply, 400, { ok: false, message: 'The provider sent back an incomplete answer' })
@@ -221,6 +238,7 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
     }
     // A quiet connect after signing in shows no page: whatever came of it, the chain goes on to the next account.
     const silent = pending.silent === true
+    flow.silent = silent
     const end = (status: number, result: ConnectResult) => {
       if (!silent) return finish(reply, status, result)
       req.log[result.ok ? 'info' : 'warn'](
@@ -336,5 +354,5 @@ export const oauthApi: FastifyPluginAsync<{ db: Db; config: Config }> = async (a
         : 'Connected. You can close this window.',
       ...ids,
     })
-  })
+  }
 }

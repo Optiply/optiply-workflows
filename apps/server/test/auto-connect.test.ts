@@ -210,7 +210,9 @@ class Jar {
 }
 
 /** How the provider answers a quiet /authorize: a code, or an error. */
-type Answer = (authorize: URL) => { code: string } | { error: string }
+type Answer = (
+  authorize: URL,
+) => { code: string } | { error: string } | Promise<{ code: string } | { error: string }>
 const grantAll: Answer = (authorize) => ({ code: `code-${authorize.searchParams.get('state')!.slice(0, 8)}` })
 
 /**
@@ -262,7 +264,7 @@ async function follow(
     if (location.startsWith(`${fake.base}/authorize`)) {
       const authorize = new URL(location)
       authorizes.push(authorize)
-      const answered = answer(authorize)
+      const answered = await answer(authorize)
       const query = new URLSearchParams({ ...answered, state: authorize.searchParams.get('state')! })
       url = `/api/oauth/callback?${query}`
     } else if (location.startsWith('/api/')) {
@@ -310,6 +312,7 @@ describe('connecting own accounts after signing in', () => {
       scope: 'openid profile email offline_access',
       code_challenge_method: 'S256',
       redirect_uri: 'http://localhost:5173/api/oauth/callback',
+      response_mode: 'query',
     })
     expect(run.jar.has('ow_autoconnect')).toBe(false)
 
@@ -393,6 +396,49 @@ describe('the account a quiet connect brings', () => {
     } finally {
       fake.resourceEmail = 'member@optiply.nl'
     }
+  })
+})
+
+describe('a chain that runs into trouble', () => {
+  const breakSecrets = async (resourceId: string) =>
+    env.db
+      .update(resourceConfigs)
+      .set({ secrets: 'not-a-sealed-value' })
+      .where(eq(resourceConfigs.resourceId, resourceId))
+
+  it("answers as a GET even when the resource's own parameters ask otherwise", async () => {
+    const id = await restResource('optiply_web_message', {
+      auth: optiplyAuth({
+        authorizeParams: [
+          { key: 'audience', value: 'https://api.optiply.com/internal' },
+          { key: 'response_mode', value: 'web_message' },
+        ],
+      }),
+    })
+    const run = await signInAndFollow()
+    expect(run.authorizes.map((a) => a.searchParams.get('response_mode'))).toEqual(['query'])
+    expect(await memberTokens(id)).toHaveLength(1)
+  })
+
+  it('goes on to the page when a resource fails before the provider', async () => {
+    const id = await restResource('optiply_broken_start')
+    await breakSecrets(id)
+    const run = await signInAndFollow('/apps')
+    expect(run.end).toBe('/apps')
+    expect(run.authorizes).toHaveLength(0)
+    await env.db.delete(resourceConfigs).where(eq(resourceConfigs.resourceId, id))
+  })
+
+  it('goes on to the page when a resource fails on the way back', async () => {
+    const id = await restResource('optiply_broken_back')
+    const run = await signInAndFollow('/apps', async (authorize) => {
+      await breakSecrets(id)
+      return grantAll(authorize)
+    })
+    expect(run.status).toBe(302)
+    expect(run.end).toBe('/apps')
+    expect(await memberTokens(id)).toHaveLength(0)
+    await env.db.delete(resourceConfigs).where(eq(resourceConfigs.resourceId, id))
   })
 })
 

@@ -78,9 +78,14 @@ export async function autoConnectTargets(
     .select({ resource: resources, config: resourceConfigs })
     .from(resourceConfigs)
     .innerJoin(resources, eq(resources.id, resourceConfigs.resourceId))
+  // One odd row is skipped, never the whole list.
   const candidates = rows.filter(({ resource, config }) => {
-    if (!access.level(resource, config.environmentId)) return false
-    return onlyOptiply(resource.type, effectiveConfig(config), signInHost)
+    try {
+      if (!access.level(resource, config.environmentId)) return false
+      return onlyOptiply(resource.type, effectiveConfig(config), signInHost)
+    } catch {
+      return false
+    }
   })
   if (!candidates.length) return []
 
@@ -102,8 +107,12 @@ export async function autoConnectTargets(
       if (row?.status !== 'active') return true
       const settings = effectiveConfig(config)
       if (row.consentHash !== authFingerprint(resource.type, settings)) return true
-      // Connected, but run out with no way to renew: connect again.
-      return !renewable(keyring, resource.type, settings, row) && row.expiresAt!.getTime() <= now
+      // Connected, but run out with no way to renew: connect again. Tokens that won't decrypt: left alone.
+      try {
+        return !renewable(keyring, resource.type, settings, row) && row.expiresAt!.getTime() <= now
+      } catch {
+        return false
+      }
     })
     .sort((a, b) => a.resource.slug.localeCompare(b.resource.slug) || a.config.id.localeCompare(b.config.id))
     .map(({ resource, config }) => ({
