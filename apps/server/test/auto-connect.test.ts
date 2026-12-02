@@ -898,7 +898,9 @@ describe('which resources may connect quietly', () => {
     const sdk = (config: Record<string, unknown>) => onlyOptiply('sdk', { auth, setup: '', ...config }, login)
     // As production's Optiply SDK resource: base URL only.
     expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(true)
-    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(true)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com:443'] })).toBe(true)
+    // Listed without a port, the runner's proxy would also pass plain http on 80.
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(false)
     expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', 'pypi.org'] })).toBe(
       false,
     )
@@ -909,7 +911,7 @@ describe('which resources may connect quietly', () => {
     // Its review says its snippets get the token.
     expect(quietConnectSummary('sdk', { auth, setup: '', baseUrl: 'https://api.optiply.com' })).toMatchObject(
       {
-        sendsTo: ['api.optiply.com'],
+        sendsTo: ['api.optiply.com:443'],
         codeGetsToken: true,
       },
     )

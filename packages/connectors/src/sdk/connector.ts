@@ -77,12 +77,17 @@ function httpConfig(config: Config): RestConfig {
   })
 }
 
-/** The hosts the SDK may reach: the resource's list, else its base URL's host. */
+/**
+ * The hosts the SDK may reach: the resource's list, else its base URL's host, on its port: an https base URL without
+ * one gets 443 only (the runner's proxy would otherwise also pass plain http on 80 to it, where a token would cross in
+ * cleartext).
+ */
 export function sdkAllowedHosts(config: Pick<Config, 'allowedHosts' | 'baseUrl'>): string[] {
   if (config.allowedHosts.length) return config.allowedHosts
   if (!config.baseUrl) return []
   const url = new URL(config.baseUrl)
-  return [url.port ? `${url.hostname}:${url.port}` : url.hostname]
+  if (url.port) return [`${url.hostname}:${url.port}`]
+  return [url.protocol === 'https:' ? `${url.hostname}:443` : url.hostname]
 }
 
 interface Client {

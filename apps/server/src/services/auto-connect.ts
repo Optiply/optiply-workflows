@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { httpConfigFor } from '@ow/connectors'
+import { httpConfigFor, sdkAllowedHosts } from '@ow/connectors'
 import type { Keyring } from '@ow/crypto'
 import {
   type Db,
@@ -45,6 +45,9 @@ const QUIET_PARAMS: ReadonlySet<string> = new Set(['audience', 'prompt'])
  * characters (bidi overrides, zero-width) and the line and paragraph separators (U+2028, U+2029).
  */
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+
+/** Where a quietly connected SDK's runner may connect: Optiply's API, https only. */
+const SDK_TOKEN_HOST = 'api.optiply.com:443'
 
 /** The one API a quietly connected token may be for (Auth0's `audience`): Optiply's own. */
 export const OPTIPLY_AUDIENCE = 'https://api.optiply.com/internal'
@@ -142,12 +145,15 @@ export function quietConnectProblem(
       : 'BigQuery must sign in with an Optiply account.'
   }
   if (type === 'sdk') {
-    // Where the runner lets it connect: its allowed hosts, else the base URL's host; never a private network (its
-    // proxy also passes plain http to an allowed host).
+    // Where the runner lets it connect (sdkAllowedHosts: its allowed hosts, else the base URL's host, https on 443
+    // only): Optiply's API over https and nothing else; never a private network. A listed host without a port would
+    // let the proxy pass plain http on 80, so a list must say api.optiply.com:443.
     if (http.allowPrivateNetwork) return 'Private networks must be off.'
     const base = new URL(http.baseUrl)
-    const hosts = http.allowedHosts.length ? http.allowedHosts : [base.host]
-    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every(optiplyHost) ? null : onlyApi
+    const hosts = sdkAllowedHosts({ allowedHosts: http.allowedHosts, baseUrl: http.baseUrl })
+    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every((h) => h === SDK_TOKEN_HOST)
+      ? null
+      : 'Its base URL must be https://api.optiply.com, with no allowed hosts listed (or only api.optiply.com:443).'
   }
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') {
     return 'This kind of resource can’t connect accounts automatically.'
@@ -195,8 +201,8 @@ export function quietConnectSummary(
   const sendsTo =
     type === 'bigquery'
       ? ['Google STS (the Optiply data platform, fixed)']
-      : type === 'sdk' && !http.allowedHosts.length
-        ? [base.host]
+      : type === 'sdk'
+        ? sdkAllowedHosts({ allowedHosts: http.allowedHosts, baseUrl: http.baseUrl })
         : [base.host, ...http.allowedHosts].filter((h, i, all) => all.indexOf(h) === i)
   return {
     provider: originOf(auth.authorizeUrl) ?? auth.authorizeUrl,
