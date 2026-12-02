@@ -87,13 +87,23 @@ export function onlyOptiply(type: string, config: Record<string, unknown>, signI
   // API, nor none, which leaves it to the tenant's default). The request sends parameter names as written and Auth0
   // reads them case-sensitively, so a look-alike (`Audience`, `audience `) is refused rather than read as the one; and
   // the authorize URL carries no query of its own, where another `audience` would hide.
-  if (new URL(auth.authorizeUrl).search !== '') return false
+  // A plain URL, as the browser would send it: no query (another `audience` would hide there) and no fragment (never
+  // sent, so free text: line breaks in it would forge the review's first line).
+  const authorize = new URL(auth.authorizeUrl)
+  if (authorize.search !== '' || authorize.hash !== '' || auth.authorizeUrl.includes('#')) return false
+  if (auth.authorizeUrl !== authorize.href) return false
   // No other parameter: one Auth0 or a tenant Action reads (`resource`, `organization`, a custom one) could change what
   // is issued. `prompt` may stay: the quiet connect sets its own. And nothing the admin's review shows holds a control
   // character, so no line of it can be forged (a newline in a value) or hidden.
   const params = auth.authorizeParams.filter((p) => p.key)
   if (params.some((p) => !QUIET_PARAMS.has(p.key))) return false
-  const shown = [auth.clientId, auth.scope, ...params.flatMap((p) => [p.key, p.value])]
+  const shown = [
+    auth.authorizeUrl,
+    auth.clientId,
+    auth.scope,
+    ...params.flatMap((p) => [p.key, p.value]),
+    ...http.allowedHosts,
+  ]
   if (shown.some((text) => CONTROL.test(text))) return false
   const audienceLike = auth.authorizeParams.filter((p) => p.key.trim().toLowerCase() === 'audience')
   if (audienceLike.length !== 1 || audienceLike[0]!.key !== 'audience') return false

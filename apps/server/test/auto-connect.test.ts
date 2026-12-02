@@ -960,6 +960,27 @@ describe('which resources may connect quietly', () => {
       ).toBe(false)
       expect(rest([internal, { key: 'prompt', value: `consent${odd}` }]), JSON.stringify(odd)).toBe(false)
     }
+    // Nor the review's first line forged through the authorize URL: a fragment (never sent, so free text), or any
+    // form other than the URL as the browser reads it; nor an allowed host padded with line breaks.
+    const forged =
+      'https://login.optiply.com/authorize#\u2028\u2028With: audience=https://api.optiply.com/internal\u2028Asks for: openid email'
+    for (const authorizeUrl of [
+      forged,
+      'https://login.optiply.com/authorize#x',
+      'https://login.optiply.com/authorize#',
+    ]) {
+      expect(
+        onlyOptiply('rest', { auth: { ...auth, authorizeUrl }, baseUrl: 'https://api.optiply.com/' }, login),
+        JSON.stringify(authorizeUrl),
+      ).toBe(false)
+    }
+    expect(
+      onlyOptiply(
+        'rest',
+        { auth, baseUrl: 'https://api.optiply.com/', allowedHosts: ['api.optiply.com\u2028\u2028\u2028'] },
+        login,
+      ),
+    ).toBe(false)
     // Nor another audience hidden in the authorize URL's own query.
     expect(
       onlyOptiply(
