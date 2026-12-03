@@ -2092,14 +2092,22 @@ production used that day.
      The env was removed afterwards.
      - The lock's `node` was empty only because the module was imported: `main()` sets `NODE_VERSION`.
 6. **SDK resources with an IPv6 base URL work: PR #31** (branch `fix/sdk-ipv6-base-url`, 2 commits), merged by me on
-   the user's word as **`cfe30fa`**, for the next 18:00 deploy (or by hand).
+   the user's word as **`cfe30fa`**, then **deployed by hand**.
    - **The bug** (the bug hunter's, already on `main`): `https://[2001:db8::1]/` gave `[2001:db8::1]:443`, which the
      runner refused on every call.
    - **The runner** (`sdk_server.py`): it takes bracketed IPv6 (`IPV6_HOST_PATTERN`, `split_pattern`), compares
      addresses rather than spellings, and shows them in brackets in refusals.
    - **The settings** (`connector.ts`): Allowed hosts take the same form (`validHost`).
    - **Reviews:** both found nothing; the docstring note was fixed.
-   - **CI:** green on the PR.
+   - **CI:** green on the PR and on `main`.
+   - **The deploy by hand:** Deploy run 47105238022 on `main`'s head `7704ee9`, a docs-only commit after `cfe30fa`.
+     No migrations.
+     - Checked: health 200; all five images run `7704ee9`. In the production `sdk-runner`, `valid_host_pattern` and
+       `host_allowed` accept bracketed IPv6 and compare addresses (`2001:db8::1` = `2001:0db8:0::1`); names behave
+       as before (port 80 to a bare host refused).
+     - **Production runs `7704ee9`, rollback `dec8b8b`.** `b4e24a6` was removed from the registry and the VM (disk
+       38% → 32%).
+     - The 18:00 run of 2026-12-03 rebuilds `cfe30fa` once (same code).
 7. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
    from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
    (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
@@ -3244,12 +3252,13 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **The refresh check:** every quietly connected account's granted scope has `offline_access`, so refreshes very
   likely work. Confirm after 2027-01-01 (`refreshed_at`), or before by publishing a live workflow on `optiply_sdk`.
 - **Merged:** PR #29 (PR #27's follow-ups) as `a0776a8`, and PR #30 (npm in nsjail) as `61311eb`.
-- **Deployed by hand: production runs `dec8b8b`** (the same code as `61311eb`), **rollback `b4e24a6`**.
+- **Deployed by hand, twice:** first `dec8b8b` (PRs #29 and #30), then `7704ee9` (PR #31 too). **Production runs
+  `7704ee9`** (the same code as `cfe30fa`), **rollback `dec8b8b`**.
   - Health 200, and the npm jail starts in the production builder.
   - The VM and the registry keep only those two versions.
-  - The 18:00 run of 2026-12-03 rebuilds `61311eb` once (harmless).
+  - The 18:00 run of 2026-12-03 rebuilds `cfe30fa` once (harmless; same code).
   - A real jailed npm install works in production (§14 "Session 68" item 5).
-- **PR #31** (IPv6 SDK base URLs) merged as `cfe30fa`, not deployed yet: the next 18:00 run takes it.
+- **PR #31** (IPv6 SDK base URLs): merged as `cfe30fa` and live.
 - **Open:** two CI flakes to watch (§14 "Session 68" items 2 and 7).
 
 Ask what's next.
