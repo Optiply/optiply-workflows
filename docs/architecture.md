@@ -1697,7 +1697,9 @@ The user asked that resources' "Connect account" happen automatically when someo
   admin was shown. An SDK's code gets each person's token (the user's accepted risk), and its approval says so.
 - **https for connected accounts:** queries (`checkTokenScheme`, first request of `send()`, after the host check) and
   the code exchange, refresh and revocation (`requireHttpsForAccount`) refuse http, except through an SSH tunnel or,
-  with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`). The SDK runner gets
+  with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`); such a request
+  then connects to private addresses only (`privateOnlyLookup`: the client's `privateAgent`, the grants' own agent), so
+  a DNS answer that turns public between the check and the connection is refused. The SDK runner gets
   an https base URL's host as `host:443`; its proxy takes a host listed without a port as 443 only and refuses plain
   http to port 443.
 - **Production:** needs the sign-in issuer on the same domain as the resources (`login.optiply.com`); Auth0 keeps a

@@ -9,6 +9,7 @@ import {
   hostMatches,
   isPrivateAddress,
   type LookupAll,
+  privateOnlyLookup,
 } from './net-guard'
 import { clientCredentialsToken } from './oauth'
 import type { RestConfig, RestQuery, RestSecrets } from './rest'
@@ -28,6 +29,11 @@ export interface HttpClient {
   config: Config
   secrets: Secrets
   agent: Agent
+  /**
+   * On a resource allowed to reach private networks (no SSH tunnel): connects only to private addresses. For http
+   * requests carrying a connected account's credentials, which `checkTokenScheme` let through as private.
+   */
+  privateAgent?: Agent
   token?: { value: string; expiresAt: number }
   /** The SSH tunnel every request goes through (M17), if the resource has one. */
   tunnel?: SshTunnel
@@ -53,18 +59,23 @@ export function createHttpClient(
     connections: 32,
     connect: tunnel ? tunnelConnector(tunnel) : config.allowPrivateNetwork ? {} : { lookup },
   })
+  const privateAgent =
+    !tunnel && config.allowPrivateNetwork
+      ? new Agent({ connections: 32, connect: { lookup: privateOnlyLookup } })
+      : undefined
   return {
     config,
     secrets,
     agent,
+    ...(privateAgent ? { privateAgent } : {}),
     ...(tunnel ? { tunnel } : {}),
     ...(opts.anyPublicHost ? { anyPublicHost: true } : {}),
     ...(privateHosts.length ? { privateHosts } : {}),
   }
 }
 
-export async function destroyHttpClient({ agent, tunnel }: HttpClient): Promise<void> {
-  await agent.close()
+export async function destroyHttpClient({ agent, privateAgent, tunnel }: HttpClient): Promise<void> {
+  await Promise.all([agent.close(), privateAgent?.close()])
   await tunnel?.close()
 }
 
@@ -294,17 +305,18 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
  * Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
  * SSH tunnel, or on a resource allowed to reach private networks (an admin's choice: a local stand-in) to a host that
  * is private by where it is (an IP literal, or every address a name resolves to), http is still allowed; a public host
- * never, whatever its name.
+ * never, whatever its name. True when it was let through as private: the request must then connect to private
+ * addresses only (`privateAgent`), since it looks the name up again.
  */
 export async function checkTokenScheme(
   client: Pick<HttpClient, 'config'>,
   url: URL,
   opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
-): Promise<void> {
+): Promise<boolean> {
   const { config } = client
-  if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return
-  if (config.ssh !== undefined) return
-  if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return
+  if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return false
+  if (config.ssh !== undefined) return false
+  if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return true
   throw new ConnectorError('blocked', "A connected account's token is only sent over https")
 }
 
@@ -357,6 +369,9 @@ async function send(
   let previous: URL | undefined
   let { method, body } = init
   const headers = new Headers(init.headers)
+  // Credentials let through over http to a private host: every hop that still carries them (the same origin) connects
+  // to private addresses only.
+  let privateOnly = false
   for (let hop = 0; ; hop++) {
     try {
       checkHost(client, current)
@@ -371,7 +386,7 @@ async function send(
     }
     // The token's request (the first; a hop to another origin drops it), once its host is one it may reach: no
     // lookup of a name the resource may not reach at all.
-    if (hop === 0) await checkTokenScheme(client, current, { signal })
+    if (hop === 0) privateOnly = await checkTokenScheme(client, current, { signal })
     let res: Response
     try {
       res = await fetch(current, {
@@ -380,7 +395,8 @@ async function send(
         body,
         signal,
         redirect: 'manual',
-        dispatcher: client.agent,
+        dispatcher:
+          privateOnly && current.origin === url.origin ? (client.privateAgent ?? client.agent) : client.agent,
       })
     } catch (err) {
       throw networkError(err, current)

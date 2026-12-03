@@ -22,7 +22,7 @@ const client = (config: Record<string, unknown>) => ({
 describe("a connected account's token", () => {
   it('only goes over https', async () => {
     const c = client({ auth: signIn })
-    await expect(checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).resolves.toBe(false)
     await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).rejects.toThrow(
       /only sent over https/,
     )
@@ -53,7 +53,8 @@ describe("a connected account's token", () => {
       'http://host.docker.internal:3001/x',
       'http://v6.internal/x',
     ]) {
-      await expect(check(url), url).resolves.toBeUndefined()
+      // Let through as private: the request then connects to private addresses only.
+      await expect(check(url), url).resolves.toBe(true)
     }
     // A name says nothing: a one-label name on a public address, one address public, NAT64, or nowhere.
     for (const url of [
@@ -129,7 +130,7 @@ describe("a connected account's token", () => {
 
   it('may use http through an SSH tunnel (what is reached is the SSH server’s network)', async () => {
     const c = { config: { ...client({ auth: signIn }).config, ssh: { hops: [] } as never } }
-    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBe(false)
   })
 
   it('never over http on a resource that may not reach private networks', async () => {
@@ -142,7 +143,7 @@ describe("a connected account's token", () => {
 
   it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
-    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBe(false)
   })
 })
 

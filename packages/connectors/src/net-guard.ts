@@ -111,6 +111,29 @@ function privateForCredentials(address: string): boolean {
 }
 
 /**
+ * The reverse of `guardedLookup`, for http requests carrying credentials that `privateHttpTarget` let through: the
+ * connection may only go to private addresses (by `privateForCredentials`), whatever the name resolves to by then. The
+ * check and the connection each look the name up, so a DNS answer that changes in between (private, then public)
+ * is refused here instead of reaching a public address in cleartext.
+ */
+export function privateOnlyLookup(hostname: string, options: LookupOptions, callback: LookupCallback): void {
+  dnsLookup(hostname, options, (err, address, family) => {
+    if (err) return callback(err, '')
+    const list: LookupAddress[] = Array.isArray(address) ? address : [{ address, family: family ?? 4 }]
+    const bad = list.find((a) => !privateForCredentials(a.address))
+    if (bad) {
+      return callback(
+        new BlockedAddressError(
+          `${hostname} now resolves to a public address (${bad.address}): a connected account's credentials only go there over https`,
+        ) as NodeJS.ErrnoException,
+        '',
+      )
+    }
+    callback(null, address, family)
+  })
+}
+
+/**
  * Whether a host is on a private network, by where it actually is: an IP literal as it is, a name by every address it
  * resolves to (one public, and it isn't; one that doesn't resolve throws `HostLookupError`). What sending credentials over plain http needs on a resource
  * allowed to reach private networks: a name alone (`internal-api`, `ai`) says nothing about where it goes.
