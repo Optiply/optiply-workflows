@@ -15,7 +15,8 @@ the jail on stdin only (never its environment or command line) and are never log
 
 The proxy: one per call, on a Unix socket bind-mounted into the jail (the runner's forwarder on the jail's loopback
 leads there). It takes CONNECT host:port (HTTPS, end to end: no TLS is opened here) and plain-HTTP requests in
-absolute form, lets through only hosts matching `allowedHosts` (exact, or `*.domain` for its subdomains; port 443
+absolute form, lets through only hosts matching `allowedHosts` (exact, `*.domain` for its subdomains, or an IPv6 address in
+brackets, `[2001:db8::1]`, compared as an address; port 443
 unless a pattern names another: plain http needs `host:80` listed, so a host listed bare never gets a token in
 cleartext), resolves the name itself and refuses private, loopback and link-local
 addresses unless `allowPrivate`, then connects to the address it checked (no second lookup to rebind). Each refusal
@@ -50,6 +51,8 @@ HEAD_TIMEOUT_S = 30
 MAX_HEAD_BYTES = 16 * 1024
 MAX_HOSTS = 50
 HOST_PATTERN = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$")
+# An IPv6 address in brackets, as a URL has it (an SDK's base URL https://[2001:db8::1]/ gives [2001:db8::1]:443).
+IPV6_HOST_PATTERN = re.compile(r"^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$")
 # What the proxy refuses unless the resource allows a private network (ipaddress's is_private misses CGNAT).
 BLOCKED_NETS = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15")]
 
@@ -74,13 +77,39 @@ def blocked_address(ip):
     )
 
 
+def ipv6(text):
+    """The IPv6 address `text` spells, or None."""
+    try:
+        return ipaddress.IPv6Address(text)
+    except ValueError:
+        return None
+
+
+def valid_host_pattern(pattern):
+    m = IPV6_HOST_PATTERN.match(pattern)
+    return bool(HOST_PATTERN.match(pattern) or (m and ipv6(m.group(1))))
+
+
+def split_pattern(pattern):
+    """A pattern's name and port ("" for none): `host:8443`, `*.acme.com`, `[2001:db8::1]:8443`."""
+    m = IPV6_HOST_PATTERN.match(pattern)
+    if m:
+        return m.group(1), m.group(2) or ""
+    name, _, pport = pattern.partition(":")
+    return name, pport
+
+
 def host_allowed(host, port, patterns):
     host = host.lower().rstrip(".")
     for pattern in patterns:
-        name, _, pport = pattern.partition(":")
+        name, pport = split_pattern(pattern)
         if port != (int(pport) if pport else 443):
             continue
-        if name.startswith("*."):
+        if ipv6(name):
+            # The same address however it's spelled (2001:db8::1, 2001:0db8:0::1).
+            if ipv6(host) == ipv6(name):
+                return True
+        elif name.startswith("*."):
             if host.endswith(name[1:]) and host != name[2:]:
                 return True
         elif host == name:
@@ -189,24 +218,27 @@ class Proxy:
             port = int(port)
         except ValueError:
             return self._refuse(conn, host, "no port", 400)
+        # How refusals name it: an IPv6 address in brackets, as in a URL.
+        shown = f"[{host}]" if ":" in host else host
+        where = f"{shown}:{port}"
         # Port 443 is TLS: a plain http request there (http://host:443/) would carry its headers, a token included, in
         # cleartext to a host allowed for https only. It never works anyway: the server expects TLS.
         if not tunnel and port == 443:
-            return self._refuse(conn, f"{host}:{port}", "plain http:// to port 443 doesn't go through: use https://")
+            return self._refuse(conn, where, "plain http:// to port 443 doesn't go through: use https://")
         if not host_allowed(host, port, self.allowed):
             # Also through a tunnel: Node's env proxy sends plain http as CONNECT host:80.
             if port == 80 and host_allowed(host, 443, self.allowed):
                 return self._refuse(
-                    conn, f"{host}:{port}", f"plain http:// to {host} doesn't go through: use https://, or list {host}:80"
+                    conn, where, f"plain http:// to {shown} doesn't go through: use https://, or list {shown}:80"
                 )
-            return self._refuse(conn, f"{host}:{port}", f"{host}:{port} isn't in this resource's allowed hosts")
+            return self._refuse(conn, where, f"{where} isn't in this resource's allowed hosts")
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
-            return self._refuse(conn, f"{host}:{port}", f"{host} doesn't resolve ({exc.strerror or exc})", 502)
+            return self._refuse(conn, where, f"{shown} doesn't resolve ({exc.strerror or exc})", 502)
         addresses = [info[4] for info in infos]
         if not self.allow_private and any(blocked_address(a[0]) for a in addresses):
-            return self._refuse(conn, f"{host}:{port}", f"{host} is on a private network (allow it on the resource)")
+            return self._refuse(conn, where, f"{shown} is on a private network (allow it on the resource)")
         upstream = None
         for family, kind, proto, _, address in infos:
             try:
@@ -219,7 +251,7 @@ class Proxy:
                 upstream.close()
                 upstream = None
         if upstream is None:
-            return self._refuse(conn, f"{host}:{port}", f"{host}:{port} didn't answer", 502)
+            return self._refuse(conn, where, f"{where} didn't answer", 502)
         self.connections += 1
         conn.settimeout(None)
         try:
@@ -304,8 +336,8 @@ def check_request(body):
     if not isinstance(body.get("context", {}), dict):
         return "context is an object"
     hosts = body.get("allowedHosts", [])
-    if not isinstance(hosts, list) or len(hosts) > MAX_HOSTS or not all(isinstance(h, str) and HOST_PATTERN.match(h.lower()) for h in hosts):
-        return f"allowedHosts is a list of at most {MAX_HOSTS} host names (api.acme.com, *.acme.com, host:8443)"
+    if not isinstance(hosts, list) or len(hosts) > MAX_HOSTS or not all(isinstance(h, str) and valid_host_pattern(h.lower()) for h in hosts):
+        return f"allowedHosts is a list of at most {MAX_HOSTS} host names (api.acme.com, *.acme.com, host:8443, [2001:db8::1])"
     if not isinstance(body.get("timeoutMs", 30000), int) or not isinstance(body.get("stream", False), bool):
         return "timeoutMs is a number of milliseconds, stream true or false"
     return None

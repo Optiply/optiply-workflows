@@ -183,7 +183,7 @@ export function SdkFields(props: FieldsProps & { resourceId: string }) {
         </Field>
         <Field
           label="Allowed hosts"
-          hint="One per line: api.acme.com, *.acme.com, host:8443. Without a port: https only (plain http needs host:80). Empty: the base URL's host."
+          hint="One per line: api.acme.com, *.acme.com, host:8443, [2001:db8::1]. Without a port: https only (plain http needs host:80). Empty: the base URL's host."
         >
           <Textarea
             rows={2}

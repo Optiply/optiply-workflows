@@ -294,6 +294,26 @@ describe.skipIf(!available)('the SDK runner', () => {
         reason: "plain http:// to example.com doesn't go through: use https://, or list example.com:80",
       },
     ])
+    // An IPv6 address in brackets (an SDK base URL https://[2001:db8::1]/ gives [2001:db8::1]:443), however it's
+    // spelled. 2001:db8::/32 is a documentation range, refused as private: the host check let it through.
+    const v6 = (allowedHosts: string[]) =>
+      python({
+        mode: 'code',
+        code: 'import urllib.request\nreturn urllib.request.urlopen("https://[2001:db8::1]/", timeout=5).status',
+        allowedHosts,
+        allowPrivate: false,
+      })
+    for (const listed of [['[2001:db8::1]:443'], ['[2001:0db8:0::1]'], ['[2001:DB8::1]']]) {
+      expect((await v6(listed)).blocked, listed[0]).toEqual([
+        {
+          host: '[2001:db8::1]:443',
+          reason: '[2001:db8::1] is on a private network (allow it on the resource)',
+        },
+      ])
+    }
+    expect((await v6(['[2001:db8::2]'])).blocked).toEqual([
+      { host: '[2001:db8::1]:443', reason: "[2001:db8::1]:443 isn't in this resource's allowed hosts" },
+    ])
     const privateRefused = await python({ mode: 'call', method: 'items.list', allowPrivate: false })
     expect(privateRefused.blocked[0]?.reason).toMatch(/is on a private network/)
     const wildcard = await python({
@@ -370,6 +390,12 @@ describe.skipIf(!available)('the SDK runner', () => {
       body: JSON.stringify({ language: 'python', mode: 'call', setup: '', allowedHosts: ['http://evil/'] }),
     })
     expect(hosts.status).toBe(400)
+    const badV6 = await fetch(`${sdk.url}/run`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${sdk.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ language: 'python', mode: 'call', setup: '', allowedHosts: ['[zz::1]:443'] }),
+    })
+    expect(badV6.status).toBe(400)
     expect((await fetch(`${sdk.url}/run`, { method: 'POST', body: '{}' })).status).toBe(401)
     expect((await python({ mode: 'describe', envId: 'a'.repeat(32) })).error?.kind).toBe('sdk_install')
   })

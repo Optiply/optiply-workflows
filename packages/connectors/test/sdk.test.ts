@@ -320,6 +320,28 @@ describe('the SDK connector', () => {
       'api.optiply.com:443',
     ])
     expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: 'http://api.acme.com' })).toEqual(['api.acme.com:80'])
+    // An IPv6 base URL: bracketed, as the runner takes it (a URL normalizes the address).
+    expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: 'https://[2001:DB8:0::1]/v1' })).toEqual([
+      '[2001:db8::1]:443',
+    ])
+    expect(sdkAllowedHosts({ allowedHosts: [], baseUrl: 'http://[2001:db8::1]:8080' })).toEqual([
+      '[2001:db8::1]:8080',
+    ])
+    const hosts = (allowedHosts: string[]) =>
+      sdkConnector.configSchema.safeParse({ language: 'python', setup: '', allowedHosts }).success
+    expect(hosts(['[2001:db8::1]', '[2001:db8::1]:8443', '[::ffff:10.0.0.1]', 'api.acme.com:8443'])).toBe(
+      true,
+    )
+    for (const bad of [
+      '[zz::1]',
+      '[2001:db8::1',
+      '2001:db8::1',
+      '[2001:db8::1]:',
+      '[fe80::1%eth0]',
+      '[1.2.3.4]',
+    ]) {
+      expect(hosts([bad]), bad).toBe(false)
+    }
     expect(() => sdkConnector.configSchema.parse({ auth: { type: 'apiKey', name: 'x' } })).toThrow(
       /An SDK signs in/,
     )
