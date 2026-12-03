@@ -1295,7 +1295,11 @@ because there is no example yet. The plan is `~/.claude/plans/imperative-greetin
     default, plain http only to a listed `host:80`), the name resolved by the proxy and private/loopback/link-local/CGNAT/reserved addresses refused unless
     `allowPrivate`, the connection made to the address checked; refusals come back as `blocked` and warn lines. In the
     jail a forwarder on `127.0.0.1:3128` leads to the socket; `HTTPS_PROXY`/`HTTP_PROXY` and `NODE_USE_ENV_PROXY=1`
-    point the SDK there; nothing else gets out (checked: a direct socket is unreachable, DNS fails). The runners make
+    point the SDK there; nothing else gets out (checked: a direct socket is unreachable, DNS fails). A CONNECT tunnel
+    is end to end: the proxy doesn't read the TLS name (SNI) or the `Host` inside it, so code may reach other sites
+    served by an allowed host's front end. **Accepted (2026-12-03, PR #27 follow-up):** `api.optiply.com` is
+    Optiply's own Istio gateway (Envoy, Google Cloud), not a shared CDN, so only other Optiply services sit behind it;
+    and Envoy routes by the encrypted `Host`, so an SNI check alone wouldn't close it (only terminating TLS would). The runners make
     the client with the setup code (Python `client(token, base_url, options, secrets)` with any of them; JS an ES
     module's default export, importing the SDK from the env's `node_modules` linked next to it), then call a dotted
     method (list → positional, object → keywords in Python or one argument in JS), run a snippet (`client`, `params`,
