@@ -32,7 +32,8 @@ has its sdist's hash and `"source": "sdist"`. Failures of that build are kind `s
 
 JavaScript envs (M37) are `envs/node/<envId>/node_modules` (envId: the hash of the dependencies, the registries' scopes
 and URLs, and Node's major version), installed by npm without install scripts (`--ignore-scripts`: no package code
-runs here), with `lock.json` and `used` beside them; the registries' tokens reach npm through a userconfig file
+runs here) in nsjail (npm-jail.cfg: npm's bundled tar 7 unpacks the tarballs, and writes only the env being built and
+npm's home), with `lock.json` and `used` beside them; the registries' tokens reach npm through a userconfig file
 outside the env, removed after. Failures as /build's, kinds `resolve`, `install`, `too_big`, `timeout`, `invalid`.
 
 A lock is {"platform", "packages": [{"name", "version", "sha256", "index"?, "source"?}]}, sorted by name; its env is `envs/<envId>/site`
@@ -77,6 +78,9 @@ MAX_INDEXES = 5
 HERE = os.path.dirname(os.path.abspath(__file__))
 NSJAIL = os.environ.get("NSJAIL", "/usr/local/bin/nsjail")
 SDIST_JAIL = os.path.join(HERE, "sdist-jail.cfg")
+# SDKs' JavaScript packages (M37): npm installs them in nsjail, only the env being built and npm's home writable.
+NPM_JAIL = os.path.join(HERE, "npm-jail.cfg")
+NPM_CLI = "/usr/local/lib/node_modules/npm/bin/npm-cli.js"
 SDIST_MEMORY_MB = int(os.environ.get("PYTHON_SDIST_MEMORY_MB", "2048"))
 SDIST_TIMEOUT_S = float(os.environ.get("PYTHON_SDIST_TIMEOUT_SECONDS", "300"))
 MAX_SDISTS = int(os.environ.get("PYTHON_MAX_SDISTS", "10"))
@@ -941,6 +945,20 @@ def npmrc(registries):
     return "\n".join(lines) + "\n"
 
 
+def npm_jail(work, home, seconds, args):
+    """nsjail's command for running node with `args` in npm-jail.cfg: `work` at /work and `home` at /home/npm, the only
+    places it can write (npm's bundled tar 7 unpacks registries' tarballs)."""
+    return [
+        NSJAIL, "--config", NPM_JAIL, "--quiet",
+        "--time_limit", str(seconds),
+        "--rlimit_cpu", str(seconds),
+        "--bindmount", f"{work}:/work",
+        "--bindmount", f"{home}:/home/npm",
+        "--",
+        "/usr/local/bin/node", *args,
+    ]  # fmt: skip
+
+
 def build_npm(body):
     deps, registries = check_npm(body)
     eid = npm_env_id(deps, registries)
@@ -966,13 +984,17 @@ def build_npm(body):
             with open(userconfig, "w") as f:
                 f.write(npmrc(registries))
             os.chmod(userconfig, 0o600)
-            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "npm_config_cache": os.path.join(home, "cache")}
+            seconds = int(BUILD_TIMEOUT_S)
             try:
+                # In nsjail (npm-jail.cfg): it writes only `work` and `home`, seen as /work and /home/npm.
                 done = subprocess.run(
-                    ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--no-update-notifier",
-                     "--userconfig", userconfig, "--globalconfig", os.path.join(home, "global-npmrc")],
-                    cwd=work, env=env, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
-                )
+                    npm_jail(work, home, seconds, [
+                        NPM_CLI, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev",
+                        "--no-update-notifier", "--userconfig", "/home/npm/.npmrc",
+                        "--globalconfig", "/home/npm/global-npmrc",
+                    ]),
+                    env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=seconds + 10,
+                )  # fmt: skip
             except subprocess.TimeoutExpired:
                 raise BuildError("timeout", f"npm didn't finish within {int(BUILD_TIMEOUT_S)} s")
             output = (done.stdout + done.stderr)[-MAX_LOG_CHARS:]

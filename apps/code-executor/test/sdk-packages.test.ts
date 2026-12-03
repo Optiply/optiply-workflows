@@ -167,6 +167,42 @@ describe.skipIf(!available)('SDK packages', () => {
     expect(called).toEqual({ ok: true, result: 'HELLO ADA', logs: [], blocked: [], connections: 0 })
   })
 
+  it("runs npm in a jail that writes only the env being built and npm's home (npm's tar 7 unpacks tarballs)", () => {
+    // node in npm-jail.cfg, as build_npm runs npm (builder.npm_jail), trying to write everywhere.
+    const script = [
+      "const fs = require('fs'); const out = {}",
+      "for (const p of ['/work/ok', '/home/npm/ok', '/tmp/ok', '/envs/escape', '/envs/node/escape', '/opt/builder/escape', '/usr/local/escape']) {",
+      "  try { fs.writeFileSync(p, 'x'); out[p] = 'wrote' } catch (e) { out[p] = e.code } }",
+      "try { fs.linkSync('/usr/local/bin/node', '/work/node-link'); out.hardlink = 'linked' } catch (e) { out.hardlink = e.code }",
+      "out.envsVisible = fs.existsSync('/envs'); console.log(JSON.stringify(out))",
+    ].join('\n')
+    const py = [
+      'import sys, subprocess, tempfile, json',
+      "sys.path.insert(0, '/opt/builder')",
+      'import builder',
+      "work = tempfile.mkdtemp(prefix='.tmp-', dir='/envs/node'); home = tempfile.mkdtemp()",
+      "done = subprocess.run(builder.npm_jail(work, home, 30, ['-e', sys.argv[1]]), capture_output=True, text=True)",
+      'import os',
+      "print(json.dumps({'jail': done.stdout.strip(), 'err': done.stderr[-500:], 'outside': [p for p in ['/envs/escape', '/envs/node/escape', '/opt/builder/escape'] if os.path.exists(p)], 'work': sorted(os.listdir(work))}))",
+    ].join('\n')
+    const answer = JSON.parse(
+      execFileSync('docker', ['exec', builder.container, 'python3', '-I', '-c', py, script]).toString(),
+    )
+    expect(JSON.parse(answer.jail), answer.err).toEqual({
+      '/work/ok': 'wrote',
+      '/home/npm/ok': 'wrote',
+      '/tmp/ok': 'wrote',
+      '/envs/escape': 'ENOENT',
+      '/envs/node/escape': 'ENOENT',
+      '/opt/builder/escape': 'ENOENT',
+      '/usr/local/escape': 'EROFS',
+      hardlink: 'EXDEV',
+      envsVisible: false,
+    })
+    expect(answer.outside).toEqual([])
+    expect(answer.work).toEqual(['ok'])
+  })
+
   it('takes a scoped package from a private registry with its token, and never says the token', async () => {
     const answer = await buildNpm({ '@acme/private': '0.3.0' }, [
       { scope: '@acme', url: privateRegistry.url, token: TOKEN },

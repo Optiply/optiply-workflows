@@ -1306,8 +1306,11 @@ because there is no example yet. The plan is `~/.claude/plans/imperative-greetin
   - **Installing** (`apps/code-executor/executor/builder.py`, the builder gained Node + npm): Python SDKs through M23's
     `/build` and `python_envs` (`envForRequirements`, the audit naming the resource); JavaScript through `POST
     /build-npm` {dependencies, registries [{scope, url, token}]} into `envs/node/<envId>/node_modules` (envId: the hash
-    of the dependencies, the registries' scopes and URLs and Node's major), npm `--ignore-scripts --omit=dev`, tokens
-    in a userconfig outside the env and hidden in every answer, cached by its inputs, cleaned when unused (the Python
+    of the dependencies, the registries' scopes and URLs and Node's major), npm `--ignore-scripts --omit=dev` **in
+    nsjail** (`npm-jail.cfg`, since 2026-12-03: npm's bundled `tar` 7 has path-traversal and hardlink advisories and no
+    npm release bundles a fixed one; the jail writes only the env being built, at `/work`, and npm's home, at
+    `/home/npm`; the container's network; `/usr` read-only; `/envs` not there), tokens in a userconfig outside the env
+    and hidden in every answer, cached by its inputs, cleaned when unused (the Python
     pass skips `envs/node`). The server (`services/sdk-envs.ts`, `configureSdkPackages`) builds the registries from
     Settings → npm registries (plus `NPM_REGISTRY_URL` unless an admin set a default), remembers an install for 10
     minutes per process, one install per spec at a time; `sdk_install` on failure.
