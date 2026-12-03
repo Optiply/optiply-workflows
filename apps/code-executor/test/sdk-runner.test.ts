@@ -368,11 +368,12 @@ describe.skipIf(!available)('the SDK runner', () => {
 
   it("caps a call's CPU at its timeout and a second, which its code can't raise", async () => {
     // Read, not burnt (a burn would be at the mercy of a busy machine). Each call starts a jail of its own, whose
-    // nsjail limit is the timeout and a second; the runner may only lower it. Node can't read it (no /proc in
-    // the jail), and its jail is the same.
+    // nsjail limit is the timeout and a second; the runner may only lower it. Five seconds, not two: starting
+    // the jail's Python and making the client count toward the timeout too. Node has no API to read the limit
+    // (and the jail no /proc), but its jail gets the same one.
     const limits = await python({
       mode: 'code',
-      timeoutMs: 2000,
+      timeoutMs: 5000,
       code: [
         'import resource',
         'soft, hard = resource.getrlimit(resource.RLIMIT_CPU)',
@@ -384,7 +385,7 @@ describe.skipIf(!available)('the SDK runner', () => {
         'return [soft, hard, raised, resource.getrlimit(resource.RLIMIT_CPU)[1]]',
       ].join('\n'),
     })
-    expect(limits).toMatchObject({ ok: true, result: [3, 3, false, 3] })
+    expect(limits).toMatchObject({ ok: true, result: [6, 6, false, 6] })
   })
 
   it('stops at the timeout and the memory limit; streams logs; refuses bad requests and missing envs', async () => {
