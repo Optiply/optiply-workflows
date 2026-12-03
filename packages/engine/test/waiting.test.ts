@@ -180,16 +180,18 @@ describe('waiting', () => {
   })
 
   it("doesn't count time spent waiting toward the run timeout", async () => {
+    // The run itself takes ~0.1 s, but a CI runner busy with the other test files once stretched it past a
+    // 1.5 s timeout (2026-12-03): three seconds leaves room, and the wait is still longer than that.
     await dispatcher().start()
     const definition = {
       ...wf(
-        [pause('pause', 2.5), hit('after')],
+        [pause('pause', 4.5), hit('after')],
         [
           ['startTrigger', 'pause'],
           ['pause', 'after'],
         ],
       ),
-      settings: { timeoutMs: 1500 },
+      settings: { timeoutMs: 3000 },
     }
     const run = await queueRun(db, definition)
     const done = await waitForFinish(db, run.id)

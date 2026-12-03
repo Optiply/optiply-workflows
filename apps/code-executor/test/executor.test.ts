@@ -365,15 +365,17 @@ describe.skipIf(!available)('the code executor', () => {
     })
 
     it("counts a warm jail's limits from its request, not from its start", async () => {
-      // A second and a half of CPU within a two-second timeout (four on a shared CI runner, 2026-11-03), after
-      // waiting in the pool longer than that: neither the wait nor the imports count.
+      // Half a second of CPU within a two-second timeout (four on a shared CI runner, 2026-11-03), after waiting
+      // in the pool longer than that: the wait doesn't count. (The imports take ~0.4 s of CPU, under the whole
+      // second the limit rounds up to, so they can't be told apart here.) It was 1.5 s of CPU, which ran past
+      // the two seconds when the machine was busy with other tests (2026-12-03).
       const limit = process.env.CI ? 4000 : 2000
       await poolFull()
       await new Promise((resolve) => setTimeout(resolve, limit + 500)) // the jails wait in the pool
       const busy = await run(
         py(
           'import time',
-          'end = time.process_time() + 1.5',
+          'end = time.process_time() + 0.5',
           'while time.process_time() < end: pass',
           'return 1',
         ),
