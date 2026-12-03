@@ -2091,7 +2091,16 @@ production used that day.
      owned by `builder` (10001), with `lock.json` and `used`. A second call was answered from the env (`cached`).
      The env was removed afterwards.
      - The lock's `node` was empty only because the module was imported: `main()` sets `NODE_VERSION`.
-6. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
+6. **SDK resources with an IPv6 base URL work: PR #31** (branch `fix/sdk-ipv6-base-url`, 2 commits), merged by me on
+   the user's word as **`cfe30fa`**, for the next 18:00 deploy (or by hand).
+   - **The bug** (the bug hunter's, already on `main`): `https://[2001:db8::1]/` gave `[2001:db8::1]:443`, which the
+     runner refused on every call.
+   - **The runner** (`sdk_server.py`): it takes bracketed IPv6 (`IPV6_HOST_PATTERN`, `split_pattern`), compares
+     addresses rather than spellings, and shows them in brackets in refusals.
+   - **The settings** (`connector.ts`): Allowed hosts take the same form (`validHost`).
+   - **Reviews:** both found nothing; the docstring note was fixed.
+   - **CI:** green on the PR.
+7. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
    from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
    (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
    they need.
@@ -3240,7 +3249,8 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
   - The VM and the registry keep only those two versions.
   - The 18:00 run of 2026-12-03 rebuilds `61311eb` once (harmless).
   - A real jailed npm install works in production (§14 "Session 68" item 5).
-- **Open:** IPv6-literal SDK base URLs (not done); two CI flakes to watch (§14 "Session 68" items 2 and 6).
+- **PR #31** (IPv6 SDK base URLs) merged as `cfe30fa`, not deployed yet: the next 18:00 run takes it.
+- **Open:** two CI flakes to watch (§14 "Session 68" items 2 and 7).
 
 Ask what's next.
 
