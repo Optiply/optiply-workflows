@@ -366,9 +366,10 @@ describe.skipIf(!available)('the code executor', () => {
 
     it("counts a warm jail's limits from its request, not from its start", async () => {
       // Half a second of CPU within a two-second timeout (four on a shared CI runner, 2026-11-03), after waiting
-      // in the pool longer than that: the wait doesn't count. (The imports take ~0.4 s of CPU, under the whole
-      // second the limit rounds up to, so they can't be told apart here.) It was 1.5 s of CPU, which ran past
-      // the two seconds when the machine was busy with other tests (2026-12-03).
+      // in the pool longer than that: the wait doesn't count. (Whether the imports' ~0.4 s of CPU counts can't
+      // show here: the CPU limit is a second over the timeout, so any run that ends in time is under it. The
+      // test below reads the limit instead.) It was 1.5 s of CPU, which ran past the two seconds when the
+      // machine was busy with other tests (2026-12-03).
       const limit = process.env.CI ? 4000 : 2000
       await poolFull()
       await new Promise((resolve) => setTimeout(resolve, limit + 500)) // the jails wait in the pool
@@ -390,6 +391,29 @@ describe.skipIf(!available)('the code executor', () => {
       await poolFull()
       const memory = await run('b = bytearray(1024 * 1024 * 1024)\nreturn len(b)')
       expect(memory).toMatchObject({ error: { kind: 'memory' }, warm: true })
+    })
+
+    it("lowers a warm jail's CPU limit to its request's timeout, on top of the CPU its imports used", async () => {
+      // nsjail's limit allows for the time in the pool (minutes); the runner lowers it once the request comes.
+      // Read, not burnt: a CPU burn long enough to reach it would be at the mercy of a busy machine.
+      await poolFull()
+      const outcome = await run(
+        py(
+          'import resource',
+          'soft, hard = resource.getrlimit(resource.RLIMIT_CPU)',
+          'used = resource.getrusage(resource.RUSAGE_SELF)',
+          'return [soft, hard, used.ru_utime + used.ru_stime]',
+        ),
+        {},
+        2000,
+      )
+      expect(outcome).toMatchObject({ ok: true, warm: true })
+      const [soft, hard, used] = (outcome as { result: [number, number, number] }).result
+      expect(hard).toBe(soft)
+      expect(used).toBeGreaterThan(0.1) // the imports ran in this process
+      // Two seconds and the second over (cpuSeconds), on top of the imports' CPU rounded up.
+      expect(soft).toBeGreaterThanOrEqual(4)
+      expect(soft).toBeLessThanOrEqual(Math.ceil(used) + 3)
     })
 
     it("gives a warm jail's run the memory a cold one has (its imports don't count)", async () => {

@@ -198,6 +198,27 @@ describe('waiting', () => {
     expect(done).toMatchObject({ status: 'succeeded', error: null })
     expect(await hitsOf(db, run.id)).toEqual({ after: 1 })
   })
+
+  it("times a run out by its own timeout when it doesn't wait (the control for the test above)", async () => {
+    await dispatcher().start()
+    const definition = {
+      ...wf(
+        [sql('sleep', 'select pg_sleep(20)', { timeoutMs: 60_000 }), hit('after')],
+        [
+          ['startTrigger', 'sleep'],
+          ['sleep', 'after'],
+        ],
+      ),
+      settings: { timeoutMs: 1500 },
+    }
+    const started = Date.now()
+    const run = await queueRun(db, definition)
+    const done = await waitForFinish(db, run.id)
+    expect(done).toMatchObject({ status: 'failed', error: { code: 'run_timeout' } })
+    expect(Date.now() - started).toBeLessThan(10_000) // its 1.5 s, not the default timeout or the query's 20 s
+    expect(await hitsOf(db, run.id)).toEqual({})
+    await waitFor(async () => (await activeQueries('pg_sleep(20)')) === 0, 3000)
+  })
 })
 
 describe('cancel', () => {
