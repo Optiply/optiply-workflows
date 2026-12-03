@@ -2012,8 +2012,9 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ## 14. Session 68 (2026-12-03): the refresh check, PR #27's follow-ups, npm in nsjail
 
 The user's list from the end of session 67, in order. Two PRs, both merged by me on the user's word: **PR #29**
-(`a0776a8`) and **PR #30** (`61311eb`), for the weekday 18:00 deploy of 2026-12-03. **Production still runs
-`b4e24a6`** until then (rollback `07aad99`). Neither changes anything production uses today.
+(`a0776a8`) and **PR #30** (`61311eb`), then **deployed by hand** the same morning (item 5): **production runs
+`dec8b8b`** (the handoff commit on top of `61311eb`: the same code), **rollback `b4e24a6`**. Neither changes anything
+production used that day.
 
 1. **Do quietly connected accounts get a refresh token?** Very likely yes; not proven.
    - **The check:** read-only, metadata only, the user's choice (`BEGIN READ ONLY … ROLLBACK`, no token decrypted),
@@ -2077,7 +2078,15 @@ The user's list from the end of session 67, in order. Two PRs, both merged by me
    - **Tests** (`sdk-packages.test.ts`): a confinement test (writes only `/work`, `/home/npm`, `/tmp`; `/usr` `EROFS`;
      a hardlink out `EXDEV`) and a failure test (timeout, jail failure, symlinks).
    - **Production:** the compose already gives the builder what nsjail needs.
-4. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
+5. **Deployed by hand** (the user: "deploy it").
+   - **The run:** Deploy run 47090973700 on `main`'s head `dec8b8b`, a docs-only commit after `61311eb`, which passed
+     CI. No migrations.
+   - **Checked:** health 200; all five images run `dec8b8b`. In the production `python-builder`, `npm_jail` runs
+     `npm --version` (11.21.3, still a `tar` 7 inside) with `/envs` not visible.
+   - **Cleanup:** `07aad99` removed from the registry and the VM, which keep only `dec8b8b` and `b4e24a6` (VM disk 38%
+     → 32%).
+   - **Tonight:** the 18:00 run rebuilds `61311eb` once (expected after a deploy by hand; same code).
+6. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
    from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
    (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
    they need.
@@ -3221,10 +3230,12 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **The refresh check:** every quietly connected account's granted scope has `offline_access`, so refreshes very
   likely work. Confirm after 2027-01-01 (`refreshed_at`), or before by publishing a live workflow on `optiply_sdk`.
 - **Merged:** PR #29 (PR #27's follow-ups) as `a0776a8`, and PR #30 (npm in nsjail) as `61311eb`.
-- **Production runs `b4e24a6`** (rollback `07aad99`) until the weekday 18:00 deploy picks up `61311eb`. Check that it
-  landed: health 200, and the `python-builder` installs an SDK's npm packages. Then remove old versions from the
-  registry and the VM.
-- **Open:** IPv6-literal SDK base URLs (not done); two CI flakes to watch (§14 "Session 68" items 2 and 4).
+- **Deployed by hand: production runs `dec8b8b`** (the same code as `61311eb`), **rollback `b4e24a6`**.
+  - Health 200, and the npm jail starts in the production builder.
+  - The VM and the registry keep only those two versions.
+  - The 18:00 run of 2026-12-03 rebuilds `61311eb` once (harmless). Next time, check that a real SDK npm install
+    still works in production (the Settings or resource page: install an SDK's packages).
+- **Open:** IPv6-literal SDK base URLs (not done); two CI flakes to watch (§14 "Session 68" items 2 and 6).
 
 Ask what's next.
 
