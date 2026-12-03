@@ -2086,6 +2086,11 @@ production used that day.
    - **Cleanup:** `07aad99` removed from the registry and the VM, which keep only `dec8b8b` and `b4e24a6` (VM disk 38%
      → 32%).
    - **Tonight:** the 18:00 run rebuilds `61311eb` once (expected after a deploy by hand; same code).
+   - **A real install, checked in production:** `builder.build_npm({"dependencies": {"is-number": "7.0.0"}})` in the
+     `python-builder` container, from npmjs. It installed in the jail in 4.9 s: version 7.0.0 in `node_modules`,
+     owned by `builder` (10001), with `lock.json` and `used`. A second call was answered from the env (`cached`).
+     The env was removed afterwards.
+     - The lock's `node` was empty only because the module was imported: `main()` sets `NODE_VERSION`.
 6. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
    from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
    (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
@@ -3233,8 +3238,8 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **Deployed by hand: production runs `dec8b8b`** (the same code as `61311eb`), **rollback `b4e24a6`**.
   - Health 200, and the npm jail starts in the production builder.
   - The VM and the registry keep only those two versions.
-  - The 18:00 run of 2026-12-03 rebuilds `61311eb` once (harmless). Next time, check that a real SDK npm install
-    still works in production (the Settings or resource page: install an SDK's packages).
+  - The 18:00 run of 2026-12-03 rebuilds `61311eb` once (harmless).
+  - A real jailed npm install works in production (§14 "Session 68" item 5).
 - **Open:** IPv6-literal SDK base URLs (not done); two CI flakes to watch (§14 "Session 68" items 2 and 6).
 
 Ask what's next.
