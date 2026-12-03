@@ -1291,7 +1291,8 @@ because there is no example yet. The plan is `~/.claude/plans/imperative-greetin
     allowedHosts, allowPrivate, timeoutMs, stream}, bearer `SDK_RUNNER_TOKEN`, NDJSON as the executor's (it reuses
     `server.py`'s `Jail`, `Execution` and handler). Each call: a fresh jail (jail.cfg's namespaces and seccomp, a
     loopback up, 512 MB, 64 tasks, the CA bundle) and **its own proxy** on a Unix socket bind-mounted at `/run/ow`:
-    CONNECT and absolute-form http only, hosts matching `allowedHosts` (exact, `*.domain`, `host:port`; 443 by
+    CONNECT and absolute-form http only, hosts matching `allowedHosts` (exact, `*.domain`, `host:port`, an IPv6 address in brackets compared as an
+    address, `[2001:db8::1]:8443`; 443 by
     default, plain http only to a listed `host:80`), the name resolved by the proxy and private/loopback/link-local/CGNAT/reserved addresses refused unless
     `allowPrivate`, the connection made to the address checked; refusals come back as `blocked` and warn lines. In the
     jail a forwarder on `127.0.0.1:3128` leads to the socket; `HTTPS_PROXY`/`HTTP_PROXY` and `NODE_USE_ENV_PROXY=1`

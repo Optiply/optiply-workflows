@@ -1,3 +1,4 @@
+import { isIPv6 } from 'node:net'
 import { scrubSecretsDeep } from '@ow/crypto'
 import { z } from 'zod'
 import { clientCredentialsToken } from '../oauth'
@@ -15,6 +16,14 @@ const optionalText = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), schema.optional())
 
 const HOST = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/
+/** An IPv6 address in brackets, as a URL has it, with or without a port (`[2001:db8::1]:8443`). */
+const IPV6_HOST = /^\[([0-9a-f:.]+)\](:\d{1,5})?$/
+
+/** A host the SDK runner takes (its sdk_server.py checks the same): a name, `*.domain`, or `[IPv6]`, each with a port. */
+function validHost(host: string): boolean {
+  const v6 = IPV6_HOST.exec(host)
+  return HOST.test(host) || (!!v6 && isIPv6(v6[1]!))
+}
 
 /** REST's sign-in (M9's OAuth, client credentials, a token), as far as an SDK takes a token. */
 const SDK_AUTH_TYPES = ['none', 'bearer', 'oauth2ClientCredentials', 'oauth2AuthorizationCode'] as const
@@ -37,7 +46,13 @@ const configSchema = z.object({
    * plain http needs `host:80`. Empty: the base URL's host.
    */
   allowedHosts: z
-    .array(z.string().trim().toLowerCase().regex(HOST, 'A host name, *.domain, or host:port'))
+    .array(
+      z
+        .string()
+        .trim()
+        .toLowerCase()
+        .refine(validHost, 'A host name, *.domain, [IPv6 address], or host:port'),
+    )
     .max(50)
     .default([]),
   /** The hosts may be on a private network (admins only). */
