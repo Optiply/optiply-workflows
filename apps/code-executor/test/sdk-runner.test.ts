@@ -282,6 +282,18 @@ describe.skipIf(!available)('the SDK runner', () => {
         reason: "plain http:// to example.com doesn't go through: use https://, or list example.com:80",
       },
     ])
+    // The same from Node, whose env proxy may send plain http as CONNECT host:80: the same hint.
+    const bareJs = await node({
+      mode: 'code',
+      code: "try { await fetch('http://example.com/') } catch (e) { return String(e.cause?.message ?? e.message) }",
+      allowedHosts: ['example.com'],
+    })
+    expect(bareJs.blocked).toEqual([
+      {
+        host: 'example.com:80',
+        reason: "plain http:// to example.com doesn't go through: use https://, or list example.com:80",
+      },
+    ])
     const privateRefused = await python({ mode: 'call', method: 'items.list', allowPrivate: false })
     expect(privateRefused.blocked[0]?.reason).toMatch(/is on a private network/)
     const wildcard = await python({

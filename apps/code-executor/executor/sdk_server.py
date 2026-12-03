@@ -194,7 +194,8 @@ class Proxy:
         if not tunnel and port == 443:
             return self._refuse(conn, f"{host}:{port}", "plain http:// to port 443 doesn't go through: use https://")
         if not host_allowed(host, port, self.allowed):
-            if not tunnel and port == 80 and host_allowed(host, 443, self.allowed):
+            # Also through a tunnel: Node's env proxy sends plain http as CONNECT host:80.
+            if port == 80 and host_allowed(host, 443, self.allowed):
                 return self._refuse(
                     conn, f"{host}:{port}", f"plain http:// to {host} doesn't go through: use https://, or list {host}:80"
                 )
