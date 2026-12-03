@@ -127,6 +127,28 @@ describe.skipIf(!available)('the warm pool per env', () => {
     expect((await envPools()).envs[envId]).toMatchObject({ warm: 2, cold: 1 })
   })
 
+  it("lowers an env's warm jail's CPU limit to the request's timeout, on top of its imports", async () => {
+    // As the base pool's (executor.test.ts): nsjail's limit allows for the pool's minutes; the runner lowers it
+    // to the CPU used so far, rounded up, plus the 10 s timeout and a second.
+    const envId = await build(['owtest-c'])
+    await run('return 1', envId)
+    await ready(envId)
+    const outcome = await run(
+      [
+        'import resource',
+        'soft, hard = resource.getrlimit(resource.RLIMIT_CPU)',
+        'used = resource.getrusage(resource.RUSAGE_SELF)',
+        'return [soft, hard, used.ru_utime + used.ru_stime]',
+      ].join('\n'),
+      envId,
+    )
+    expect(outcome).toMatchObject({ ok: true, warm: true })
+    const [soft, hard, used] = outcome.result as [number, number, number]
+    expect(hard).toBe(soft)
+    expect(soft).toBeGreaterThanOrEqual(12)
+    expect(soft).toBeLessThanOrEqual(Math.ceil(used) + 11)
+  })
+
   it('keeps warm jails for the most recently run envs only', async () => {
     const [a, c, d] = [await build(['owtest-a']), await build(['owtest-c']), await build(['owtest-d'])]
     await run('return 1', a)

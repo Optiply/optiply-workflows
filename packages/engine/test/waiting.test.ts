@@ -180,21 +180,44 @@ describe('waiting', () => {
   })
 
   it("doesn't count time spent waiting toward the run timeout", async () => {
+    // The run itself takes ~0.1 s, but a CI runner busy with the other test files once stretched it past a
+    // 1.5 s timeout (2026-12-03): three seconds leaves room, and the wait is still longer than that.
     await dispatcher().start()
     const definition = {
       ...wf(
-        [pause('pause', 2.5), hit('after')],
+        [pause('pause', 4.5), hit('after')],
         [
           ['startTrigger', 'pause'],
           ['pause', 'after'],
         ],
       ),
-      settings: { timeoutMs: 1500 },
+      settings: { timeoutMs: 3000 },
     }
     const run = await queueRun(db, definition)
     const done = await waitForFinish(db, run.id)
     expect(done).toMatchObject({ status: 'succeeded', error: null })
     expect(await hitsOf(db, run.id)).toEqual({ after: 1 })
+  })
+
+  it("times a run out by its own timeout when it doesn't wait (the control for the test above)", async () => {
+    await dispatcher().start()
+    const definition = {
+      ...wf(
+        [sql('sleep', 'select pg_sleep(20)', { timeoutMs: 60_000 }), hit('after')],
+        [
+          ['startTrigger', 'sleep'],
+          ['sleep', 'after'],
+        ],
+      ),
+      settings: { timeoutMs: 1500 },
+    }
+    const started = Date.now()
+    const run = await queueRun(db, definition)
+    const done = await waitForFinish(db, run.id)
+    expect(done).toMatchObject({ status: 'failed', error: { code: 'run_timeout' } })
+    expect(Date.now() - started).toBeLessThan(10_000) // its 1.5 s, not the default timeout or the query's 20 s
+    expect(await hitsOf(db, run.id)).toEqual({})
+    await waitFor(async () => (await activeQueries('pg_sleep(20)')) === 0, 3000)
   })
 })
 
