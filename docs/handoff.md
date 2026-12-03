@@ -2112,6 +2112,30 @@ production used that day.
    from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
    (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
    they need.
+8. **Both flakes fixed: PR #32** (branch `fix/flaky-wait-timeout-test`, 4 commits, test-only), merged by me on the
+   user's word as `ea5bfe1`. CI green on the first try. Not deployed by hand: no code that runs changed.
+   - **Engine, `waiting.test.ts`** "doesn't count time spent waiting": the CI failure (PR #29's first run) was
+     `run_timeout`. The run itself uses ~0.1 s, but a runner busy with the other files (the 10,000-iteration crash
+     test) took it past 1.5 s. Now a 3 s timeout and a 4.5 s pause (still longer). Not a logic bug:
+     `suspendAfterMs` only keeps waits due within 1 s in-process.
+   - **Code executor, `executor.test.ts`** "counts a warm jail's limits": 1.5 s of CPU in a 2 s timeout ran out of
+     wall time on a busy machine; now 0.5 s. With 10 CPU-burning containers the old test failed 3/3, the new one
+     passed 3/3 (with 20, both fail: far over the suite's own load). The imports' CPU (~0.4 s) can't show there,
+     because the CPU limit is a second over the timeout.
+   - **Gaps the reviews found** (older than the branch), closed:
+     - an engine control: a run with no wait stops at its own `settings.timeoutMs` with `run_timeout`. No
+       Postgres-path test hit `run_timeout` before;
+     - CPU limits read, not burnt (deterministic), in each place one is set:
+       - the base warm pool: ≥ 4 and ≤ ceil(used) + 3 for a 2 s timeout;
+       - an env's warm jail: ≥ 12 and ≤ ceil(used) + 11 for 10 s;
+       - an SDK call: exactly 6 for 5 s, and its code can't raise the hard limit.
+   - **Mutation-checked:** each test fails with its behaviour broken (deadline not moved on, `settings.timeoutMs`
+     ignored, warm jail timed from its start, `limit_cpu` not called (22231 s), imports not added,
+     `SdkJail(seconds + 60)`).
+   - **Reviews:** four rounds, the last with 0 findings from each. The Lows were all fixed in the PR: a wrong
+     comment, the gaps above, and a 2 s SDK timeout that could flake.
+   - **Not covered** (the security auditor; low impact): an SDK call can't show `runner_sdk.py` lowering the limit
+     itself, because nsjail's own cap is already timeout + 1 s.
 
 ## 14. Session 67 (2026-12-02): resources connect people's accounts when they sign in
 
@@ -3259,7 +3283,11 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
   - The 18:00 run of 2026-12-03 rebuilds `cfe30fa` once (harmless; same code).
   - A real jailed npm install works in production (§14 "Session 68" item 5).
 - **PR #31** (IPv6 SDK base URLs): merged as `cfe30fa` and live.
-- **Open:** two CI flakes to watch (§14 "Session 68" items 2 and 7).
+- **PR #32** (both CI flakes fixed, plus CPU-limit and run-timeout tests): merged as `ea5bfe1`, test-only (§14
+  "Session 68" item 8).
+- **Open, the user's:** confirm refreshes after 2027-01-01; the customer companies proposal (check B); the Admin
+  Panel Settings workflow (the FE Internal Token secret in Auth0); the BO notes NetSuite workflow (the write test,
+  publish, Retool off, rotate the NetSuite token).
 
 Ask what's next.
 
