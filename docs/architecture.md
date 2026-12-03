@@ -1695,7 +1695,9 @@ The user asked that resources' "Connect account" happen automatically when someo
   plus an SDK's code: setup, packages, package index, options); quiet connects run only while they match. The panel
   shows admins the settings as fields and why a resource doesn't qualify; the approval carries the fingerprint the
   admin was shown. An SDK's code gets each person's token (the user's accepted risk), and its approval says so.
-- **https for connected accounts:** queries (`checkTokenScheme`, first request of `send()`, after the host check) and
+- **https for connected accounts** (and, since the PR #27 follow-ups, for custom auth flows with a form step: their
+  own requests, sign-in and refresh, carry `personalCredentials`, and queries carry the variables they gave the
+  person; shared flows unchanged): queries (`checkTokenScheme`, first request of `send()`, after the host check) and
   the code exchange, refresh and revocation (`requireHttpsForAccount`) refuse http, except through an SSH tunnel or,
   with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`); such a request
   then connects to private addresses only (`privateOnlyLookup`: the client's `privateAgent`, the grants' own agent), so

@@ -41,6 +41,11 @@ export interface HttpClient {
   anyPublicHost?: boolean
   /** Private hosts reachable all the same, by name (patterns as `hostMatches`). */
   privateHosts?: readonly string[]
+  /**
+   * Requests carry a person's own credentials whatever the config's auth says (a custom auth flow's own requests,
+   * with what was typed into its form): https only, as a connected account's token (`checkTokenScheme`).
+   */
+  personalCredentials?: boolean
 }
 
 const MAX_REDIRECTS = 5
@@ -50,7 +55,7 @@ const ERROR_BODY_PREVIEW = 2000
 export function createHttpClient(
   config: Config,
   secrets: Secrets,
-  opts: { anyPublicHost?: boolean; privateHosts?: readonly string[] } = {},
+  opts: { anyPublicHost?: boolean; privateHosts?: readonly string[]; personalCredentials?: boolean } = {},
 ): HttpClient {
   const tunnel = tunnelFor(config, secrets)
   const privateHosts = opts.privateHosts ?? []
@@ -71,6 +76,7 @@ export function createHttpClient(
     ...(tunnel ? { tunnel } : {}),
     ...(opts.anyPublicHost ? { anyPublicHost: true } : {}),
     ...(privateHosts.length ? { privateHosts } : {}),
+    ...(opts.personalCredentials ? { personalCredentials: true } : {}),
   }
 }
 
@@ -301,23 +307,35 @@ function tunnelConnector(tunnel: SshTunnel): buildConnector.connector {
 }
 
 /**
- * A connected account's token (OAuth sign-in) goes only over https: not in cleartext to an http URL a query names.
- * Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
+ * A person's own credentials go only over https: not in cleartext to an http URL a query names. They are a connected
+ * account's token (OAuth sign-in), what a custom auth flow with a form step gives each person (its variables), and
+ * what such a flow's own requests send (`personalCredentials`: what was typed). Checked on the request that carries it (the first: a redirect to another origin, http included, drops it). Through an
  * SSH tunnel, or on a resource allowed to reach private networks (an admin's choice: a local stand-in) to a host that
  * is private by where it is (an IP literal, or every address a name resolves to), http is still allowed; a public host
  * never, whatever its name. True when it was let through as private: the request must then connect to private
  * addresses only (`privateAgent`), since it looks the name up again.
  */
 export async function checkTokenScheme(
-  client: Pick<HttpClient, 'config'>,
+  client: Pick<HttpClient, 'config' | 'personalCredentials'>,
   url: URL,
   opts: { lookup?: LookupAll; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   const { config } = client
-  if (url.protocol !== 'http:' || config.auth.type !== 'oauth2AuthorizationCode') return false
+  if (url.protocol !== 'http:') return false
+  const { auth } = config
+  const account = auth.type === 'oauth2AuthorizationCode'
+  // A flow with a form step (as `flowAsksEachPerson`; rest.ts imports this module).
+  const typed =
+    client.personalCredentials || (auth.type === 'custom' && auth.steps.some((s) => s.type === 'form'))
+  if (!account && !typed) return false
   if (config.ssh !== undefined) return false
   if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return true
-  throw new ConnectorError('blocked', "A connected account's token is only sent over https")
+  throw new ConnectorError(
+    'blocked',
+    account
+      ? "A connected account's token is only sent over https"
+      : 'What a person signs in with is only sent over https',
+  )
 }
 
 /**

@@ -141,6 +141,23 @@ describe("a connected account's token", () => {
     )
   })
 
+  it('covers what a person signs in with through a custom flow with a form step, not a shared flow', async () => {
+    const form = { type: 'form', name: 'signin', fields: [{ name: 'user', label: 'User' }] }
+    const variable = { type: 'variable', name: 'session', value: '{{ signin.user }}' }
+    const url = new URL('http://api.optiply.com/v1/webshops')
+    const perPerson = client({ auth: { type: 'custom', steps: [form, variable] } })
+    await expect(checkTokenScheme(perPerson, url)).rejects.toThrow(
+      /What a person signs in with is only sent over https/,
+    )
+    await expect(checkTokenScheme(perPerson, new URL('https://api.optiply.com/v1/x'))).resolves.toBe(false)
+    // A flow's own requests (auth none on its client) carry what was typed.
+    const flow = { ...client({ auth: { type: 'none' } }), personalCredentials: true }
+    await expect(checkTokenScheme(flow, url)).rejects.toThrow(/only sent over https/)
+    // A shared flow (the resource's own secrets, no form): the admin's choice, as before.
+    const shared = client({ auth: { type: 'custom', steps: [variable] } })
+    await expect(checkTokenScheme(shared, url)).resolves.toBe(false)
+  })
+
   it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
     await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBe(false)
