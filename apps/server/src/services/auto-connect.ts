@@ -48,7 +48,7 @@ const QUIET_PARAMS: ReadonlySet<string> = new Set(['audience', 'prompt'])
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?! )\p{Zs}/u
 
 /** Where a quietly connected SDK's runner may connect: Optiply's API, https only. */
-const SDK_TOKEN_HOST = 'api.optiply.com:443'
+const SDK_TOKEN_HOSTS: ReadonlySet<string> = new Set(['api.optiply.com', 'api.optiply.com:443'])
 
 /** The one API a quietly connected token may be for (Auth0's `audience`): Optiply's own. */
 export const OPTIPLY_AUDIENCE = 'https://api.optiply.com/internal'
@@ -147,14 +147,14 @@ export function quietConnectProblem(
   }
   if (type === 'sdk') {
     // Where the runner lets it connect (sdkAllowedHosts: its allowed hosts, else the base URL's host, https on 443
-    // only): Optiply's API over https and nothing else; never a private network. A listed host without a port would
-    // let the proxy pass plain http on 80, so a list must say api.optiply.com:443.
+    // only): Optiply's API over https and nothing else; never a private network. The proxy takes a host listed
+    // without a port as 443 only, so api.optiply.com and api.optiply.com:443 are the same.
     if (http.allowPrivateNetwork) return 'Private networks must be off.'
     const base = new URL(http.baseUrl)
     const hosts = sdkAllowedHosts({ allowedHosts: http.allowedHosts, baseUrl: http.baseUrl })
-    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every((h) => h === SDK_TOKEN_HOST)
+    return base.protocol === 'https:' && optiplyHost(base.host) && hosts.every((h) => SDK_TOKEN_HOSTS.has(h))
       ? null
-      : 'Its base URL must be https://api.optiply.com, with no allowed hosts listed (or only api.optiply.com:443).'
+      : 'Its base URL must be https://api.optiply.com, with no allowed hosts listed (or only api.optiply.com).'
   }
   if (type !== 'rest' && type !== 'graphql' && type !== 'openapi') {
     return 'This kind of resource can’t connect accounts automatically.'
