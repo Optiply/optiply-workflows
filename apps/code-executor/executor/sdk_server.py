@@ -15,7 +15,8 @@ the jail on stdin only (never its environment or command line) and are never log
 
 The proxy: one per call, on a Unix socket bind-mounted into the jail (the runner's forwarder on the jail's loopback
 leads there). It takes CONNECT host:port (HTTPS, end to end: no TLS is opened here) and plain-HTTP requests in
-absolute form, lets through only hosts matching `allowedHosts` (exact, or `*.domain` for its subdomains; port 443
+absolute form, lets through only hosts matching `allowedHosts` (exact, `*.domain` for its subdomains, or an IPv6 address in
+brackets, `[2001:db8::1]`, compared as an address; port 443
 unless a pattern names another: plain http needs `host:80` listed, so a host listed bare never gets a token in
 cleartext), resolves the name itself and refuses private, loopback and link-local
 addresses unless `allowPrivate`, then connects to the address it checked (no second lookup to rebind). Each refusal
