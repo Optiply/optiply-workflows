@@ -2009,6 +2009,79 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 68 (2026-12-03): the refresh check, PR #27's follow-ups, npm in nsjail
+
+The user's list from the end of session 67, in order. Two PRs, both merged by me on the user's word: **PR #29**
+(`a0776a8`) and **PR #30** (`61311eb`), for the weekday 18:00 deploy of 2026-12-03. **Production still runs
+`b4e24a6`** until then (rollback `07aad99`). Neither changes anything production uses today.
+
+1. **Do quietly connected accounts get a refresh token?** Very likely yes; not proven.
+   - **The check:** read-only, metadata only, the user's choice (`BEGIN READ ONLY … ROLLBACK`, no token decrypted),
+     on `oauth_tokens` over IAP SSH.
+   - **The rows:** 4, two people × `optiply_sdk` and `google_bigquery`. The user's are the quiet ones (2026-12-02
+     18:59 UTC); the other person's were connected by hand at 11:16 UTC.
+   - **Every row's granted scope has `offline_access`**, which Auth0 grants with a refresh token. The quiet rows'
+     ciphertext is ~550 bytes longer than the hand-connected ones, so they lack nothing those have.
+   - **Expiry:** all on 2027-01-01, none refreshed yet.
+   - **To be certain before then:** publish a workflow with a live trigger that uses `optiply_sdk`. Publishing
+     refuses a connection that can't be renewed.
+   - **After 2027-01-01:** `refreshed_at` should fill in. If it doesn't, the person is connected again at their next
+     sign-in; only live runs acting as them fail until then.
+   - gcloud's sign-in on the Mac had expired: the user ran `gcloud auth login`.
+2. **PR #27's follow-ups: PR #29** (branch `fix/pr27-followups`, 6 commits). Production read-only check first: no
+   custom auth flows, no http base URLs, and neither SDK resource (`optiply_sdk`, `netsuite`) lists hosts.
+   - **SDK hosts without a port are https only** (`8480c6e`, `bd5b3c9`).
+     - The runner's proxy (`sdk_server.py`, `host_allowed`) reads a bare host as port 443 only. Plain http needs
+       `host:80` listed; the refusal says "use https://, or list host:80".
+     - The hint covers Node too, whose env proxy sends plain http as `CONNECT host:80`.
+     - `sdkAllowedHosts` gives an http base URL as `host:80`.
+     - Auto-connect accepts SDK hosts `api.optiply.com` or `api.optiply.com:443`.
+   - **http to a private host stays private** (`b32936f`).
+     - `privateOnlyLookup` (`net-guard.ts`) refuses any public address at connect time. The REST client gets a
+       `privateAgent`; account grants (code exchange, refresh, revoke) get `accountDispatcher`.
+     - Used when `checkTokenScheme` or `requireHttpsForAccount` let http through as private, so a DNS answer that
+       turns public between the check and the connection is refused.
+     - Test: `token-https-rebind.test.ts` mocks `node:dns`.
+   - **What a person signs in with goes only over https** (`0d59a01`, `404ffae`).
+     - Covers custom flows with a form step: their own requests (sign-in and refresh, `HttpClient.personalCredentials`)
+       and the queries carrying their variables.
+     - Same exceptions as connected accounts: an SSH tunnel, or a private host on a private-network resource.
+     - Checked on every redirect hop (a 307/308 keeps the body), which the review found missing.
+     - Shared flows are unchanged.
+   - **Accepted: the SDK proxy doesn't read the TLS name (SNI) inside CONNECT** (`9f9acf1`, `docs/architecture.md`).
+     `api.optiply.com` is Optiply's own Istio gateway (Envoy, `34.76.33.190`), not a shared CDN, and Envoy routes by
+     the encrypted `Host`.
+   - **Reviews:** both agents. The redirect gap and the JavaScript hint were fixed; the needs-checks were settled
+     (production has none of the affected settings; all images share one `IMAGE_TAG`). IPv6-literal SDK base URLs
+     don't work, which was already so on `main`: not done.
+   - **CI:** `check` failed once on `packages/engine/test/waiting.test.ts` ("doesn't count time spent waiting toward
+     the run timeout": 1.5 s of active run time is tight on a slow runner; passes locally). The re-run of the failed
+     job was green. A flake to watch.
+3. **npm installs SDK packages in nsjail: PR #30** (branch `fix/npm-install-jail`, 2 commits).
+   - **Why:** no npm release bundles a fixed `tar`. `node:24-bookworm-slim`'s npm 11.19.1 has `tar` 7.5.22, and
+     npm@latest 12.2.3 depends on `tar ^7.5.22`.
+   - **Who could reach it:** registries are admin-only, but SDK editors pick the packages, including from public npm.
+   - **The jail** (`880cd0f`): `apps/code-executor/executor/npm-jail.cfg` has the sdist jail's namespaces and seccomp,
+     plus:
+     - the container's network;
+     - `/usr` read-only, and the `/etc` files DNS needs;
+     - writable only the env being built (`/work`) and npm's home (`/home/npm`: the `.npmrc` with tokens, the cache);
+     - `/envs` not there.
+     - `builder.npm_jail()` builds the command.
+   - **Review fixes** (`f9b6483`):
+     - What npm leaves is read and written with `O_NOFOLLOW`. The test showed the old builder overwrote a file outside
+       the jail through a symlinked `lock.json`.
+     - nsjail's time limit reads as `timeout` again.
+     - A jail that can't start reads as `internal`.
+     - The time limit is at least 1 s.
+   - **Tests** (`sdk-packages.test.ts`): a confinement test (writes only `/work`, `/home/npm`, `/tmp`; `/usr` `EROFS`;
+     a hardlink out `EXDEV`) and a failure test (timeout, jail failure, symlinks).
+   - **Production:** the compose already gives the builder what nsjail needs.
+4. **Flaky under load** (each passes alone): `apps/code-executor/test/executor.test.ts` "counts a warm jail's limits
+   from its request, not from its start" fails in full code-executor runs. Running every package's tests at once
+   (the bug hunter's first run) times out Docker-heavy tests: the review agents were then told to run only the files
+   they need.
+
 ## 14. Session 67 (2026-12-02): resources connect people's accounts when they sign in
 
 The user: "When a user does log in, the resources' connect account should be automatic." Branch
@@ -3143,6 +3216,17 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 68 (2026-12-03):** the user's list from session 67 is done (§14 "Session 68").
+- **The refresh check:** every quietly connected account's granted scope has `offline_access`, so refreshes very
+  likely work. Confirm after 2027-01-01 (`refreshed_at`), or before by publishing a live workflow on `optiply_sdk`.
+- **Merged:** PR #29 (PR #27's follow-ups) as `a0776a8`, and PR #30 (npm in nsjail) as `61311eb`.
+- **Production runs `b4e24a6`** (rollback `07aad99`) until the weekday 18:00 deploy picks up `61311eb`. Check that it
+  landed: health 200, and the `python-builder` installs an SDK's npm packages. Then remove old versions from the
+  registry and the VM.
+- **Open:** IPv6-literal SDK base URLs (not done); two CI flakes to watch (§14 "Session 68" items 2 and 4).
+
+Ask what's next.
 
 **Session 67 (2026-12-02):** resources connect people's own accounts when they sign in, admin-approved (§14
 "Session 67"): PR #27 merged as `07aad99` and **deployed by hand** (production `07aad99`, rollback `dd3f1f7`);
