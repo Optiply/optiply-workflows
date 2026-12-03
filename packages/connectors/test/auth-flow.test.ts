@@ -48,6 +48,10 @@ beforeAll(async () => {
       return json(200, { session: validSession, expiresIn: 600 }, { 'x-csrf': 'csrf-1' })
     }
     if (url.pathname === '/api/login-form') return json(200, { session: 'form-session' })
+    if (url.pathname === '/api/login-moved') {
+      res.writeHead(308, { location: 'http://8.8.8.8/login' })
+      return res.end()
+    }
     if (url.pathname === '/api/data') {
       if (req.headers['x-session'] !== validSession) return json(401, { error: 'expired' })
       return json(200, { ok: true, session: req.headers['x-session'], key: url.searchParams.get('key') })
@@ -302,6 +306,25 @@ describe('form steps', () => {
         form: { signin: { user: 'ada', password: 'pw-Secret-123' } },
       }),
     ).resolves.toEqual({ session: 'session-1' })
+  })
+
+  it('checks every redirect too: a 308 keeps the body, so it may not go to a public http host', async () => {
+    // The sign-in goes to this test's server (private, allowed), which redirects to a public http host (allowed by
+    // name): the typed password would be sent again there in cleartext. Refused before anything is sent.
+    const moved = [{ ...formSteps[1]!, path: 'login-moved' } as AuthFlowStep]
+    const err = await failure(
+      runAuthFlow(
+        { config: config({ allowedHosts: ['8.8.8.8'] }), secrets: secrets({}) },
+        [formSteps[0]!, ...moved, formSteps[2]!],
+        {
+          sandbox,
+          signal: AbortSignal.timeout(5000),
+          form: { signin: { user: 'ada', password: 'pw-Secret-123' } },
+        },
+      ),
+    )
+    expect(err.message).toMatch(/What a person signs in with is only sent over https/)
+    expect(requests.map((r) => r.path)).toEqual(['/api/login-moved'])
   })
 
   it('asks for the form before running any step', async () => {

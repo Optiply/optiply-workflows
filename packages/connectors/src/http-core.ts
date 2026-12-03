@@ -324,10 +324,7 @@ export async function checkTokenScheme(
   if (url.protocol !== 'http:') return false
   const { auth } = config
   const account = auth.type === 'oauth2AuthorizationCode'
-  // A flow with a form step (as `flowAsksEachPerson`; rest.ts imports this module).
-  const typed =
-    client.personalCredentials || (auth.type === 'custom' && auth.steps.some((s) => s.type === 'form'))
-  if (!account && !typed) return false
+  if (!account && !carriesTypedCredentials(client)) return false
   if (config.ssh !== undefined) return false
   if (config.allowPrivateNetwork && (await privateTarget(url, opts))) return true
   throw new ConnectorError(
@@ -336,6 +333,17 @@ export async function checkTokenScheme(
       ? "A connected account's token is only sent over https"
       : 'What a person signs in with is only sent over https',
   )
+}
+
+/**
+ * Whether requests carry what a person typed into a sign-in form, or what such a flow gave them: a flow's own client
+ * (`personalCredentials`), or a custom flow with a form step (as `flowAsksEachPerson`; rest.ts imports this module).
+ * Unlike a connected account's token (the Authorization header), these may sit in a body or a request's own headers,
+ * which a redirect keeps: every hop is checked (`send`).
+ */
+function carriesTypedCredentials(client: Pick<HttpClient, 'config' | 'personalCredentials'>): boolean {
+  const { auth } = client.config
+  return !!client.personalCredentials || (auth.type === 'custom' && auth.steps.some((s) => s.type === 'form'))
 }
 
 /**
@@ -387,8 +395,10 @@ async function send(
   let previous: URL | undefined
   let { method, body } = init
   const headers = new Headers(init.headers)
-  // Credentials let through over http to a private host: every hop that still carries them (the same origin) connects
-  // to private addresses only.
+  // Credentials let through over http to a private host: every hop that still carries them connects to private
+  // addresses only. A connected account's token: the same origin (another drops it). What a person typed: any hop (a
+  // 307/308 keeps the body and the request's own headers), each checked again.
+  const typed = carriesTypedCredentials(client)
   let privateOnly = false
   for (let hop = 0; ; hop++) {
     try {
@@ -403,8 +413,8 @@ async function send(
       )
     }
     // The token's request (the first; a hop to another origin drops it), once its host is one it may reach: no
-    // lookup of a name the resource may not reach at all.
-    if (hop === 0) privateOnly = await checkTokenScheme(client, current, { signal })
+    // lookup of a name the resource may not reach at all. Typed credentials: every hop.
+    if (hop === 0 || typed) privateOnly = await checkTokenScheme(client, current, { signal })
     let res: Response
     try {
       res = await fetch(current, {
@@ -414,7 +424,9 @@ async function send(
         signal,
         redirect: 'manual',
         dispatcher:
-          privateOnly && current.origin === url.origin ? (client.privateAgent ?? client.agent) : client.agent,
+          privateOnly && (typed || current.origin === url.origin)
+            ? (client.privateAgent ?? client.agent)
+            : client.agent,
       })
     } catch (err) {
       throw networkError(err, current)
