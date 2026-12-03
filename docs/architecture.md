@@ -1291,11 +1291,15 @@ because there is no example yet. The plan is `~/.claude/plans/imperative-greetin
     allowedHosts, allowPrivate, timeoutMs, stream}, bearer `SDK_RUNNER_TOKEN`, NDJSON as the executor's (it reuses
     `server.py`'s `Jail`, `Execution` and handler). Each call: a fresh jail (jail.cfg's namespaces and seccomp, a
     loopback up, 512 MB, 64 tasks, the CA bundle) and **its own proxy** on a Unix socket bind-mounted at `/run/ow`:
-    CONNECT and absolute-form http only, hosts matching `allowedHosts` (exact, `*.domain`, `host:port`; 443/80 by
-    default), the name resolved by the proxy and private/loopback/link-local/CGNAT/reserved addresses refused unless
+    CONNECT and absolute-form http only, hosts matching `allowedHosts` (exact, `*.domain`, `host:port`; 443 by
+    default, plain http only to a listed `host:80`), the name resolved by the proxy and private/loopback/link-local/CGNAT/reserved addresses refused unless
     `allowPrivate`, the connection made to the address checked; refusals come back as `blocked` and warn lines. In the
     jail a forwarder on `127.0.0.1:3128` leads to the socket; `HTTPS_PROXY`/`HTTP_PROXY` and `NODE_USE_ENV_PROXY=1`
-    point the SDK there; nothing else gets out (checked: a direct socket is unreachable, DNS fails). The runners make
+    point the SDK there; nothing else gets out (checked: a direct socket is unreachable, DNS fails). A CONNECT tunnel
+    is end to end: the proxy doesn't read the TLS name (SNI) or the `Host` inside it, so code may reach other sites
+    served by an allowed host's front end. **Accepted (2026-12-03, PR #27 follow-up):** `api.optiply.com` is
+    Optiply's own Istio gateway (Envoy, Google Cloud), not a shared CDN, so only other Optiply services sit behind it;
+    and Envoy routes by the encrypted `Host`, so an SNI check alone wouldn't close it (only terminating TLS would). The runners make
     the client with the setup code (Python `client(token, base_url, options, secrets)` with any of them; JS an ES
     module's default export, importing the SDK from the env's `node_modules` linked next to it), then call a dotted
     method (list → positional, object → keywords in Python or one argument in JS), run a snippet (`client`, `params`,
@@ -1689,15 +1693,20 @@ The user asked that resources' "Connect account" happen automatically when someo
   sign-in issuer's origin; `openid` and `email`; PKCE; authorize parameters `audience` (exactly
   `https://api.optiply.com/internal`) and `prompt` only; no query or fragment on the authorize URL; no control, format
   or non-plain space characters in what the review shows; no SSH; tokens only to `api.optiply.com` over https (an
-  SDK: runner hosts exactly `api.optiply.com:443`, no private network), or BigQuery's Optiply sign-in. Checked when
+  SDK: runner hosts only `api.optiply.com` or `api.optiply.com:443`, no private network), or BigQuery's Optiply sign-in. Checked when
   listing, at the start and before the code exchange.
 - **Approval:** an admin approves a config's settings (`resource_configs.auto_connect_hash`: the consent fingerprint,
   plus an SDK's code: setup, packages, package index, options); quiet connects run only while they match. The panel
   shows admins the settings as fields and why a resource doesn't qualify; the approval carries the fingerprint the
   admin was shown. An SDK's code gets each person's token (the user's accepted risk), and its approval says so.
-- **https for connected accounts:** queries (`checkTokenScheme`, first request of `send()`, after the host check) and
+- **https for connected accounts** (and, since the PR #27 follow-ups, for custom auth flows with a form step: their
+  own requests, sign-in and refresh, carry `personalCredentials`, and queries carry the variables they gave the
+  person, checked on every redirect hop since a 307/308 keeps the body; shared flows unchanged): queries (`checkTokenScheme`, first request of `send()`, after the host check) and
   the code exchange, refresh and revocation (`requireHttpsForAccount`) refuse http, except through an SSH tunnel or,
-  with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`). The SDK runner gets
-  an https base URL's host as `host:443`, and its proxy refuses plain http to port 443.
+  with private networks allowed, to a host whose addresses are all private (`privateHttpTarget`); such a request
+  then connects to private addresses only (`privateOnlyLookup`: the client's `privateAgent`, the grants' own agent), so
+  a DNS answer that turns public between the check and the connection is refused. The SDK runner gets
+  an https base URL's host as `host:443`; its proxy takes a host listed without a port as 443 only and refuses plain
+  http to port 443.
 - **Production:** needs the sign-in issuer on the same domain as the resources (`login.optiply.com`); Auth0 keeps a
   separate session per domain.

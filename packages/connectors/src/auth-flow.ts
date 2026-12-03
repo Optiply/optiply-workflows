@@ -1,9 +1,11 @@
 import { scrubSecrets, scrubSecretsDeep } from '@ow/crypto'
 import { type Evaluate, renderTemplate } from '@ow/expressions'
+import { createHttpClient, destroyHttpClient } from './http-core'
 import {
   type AuthFlowStep,
   type AuthFormValues,
   FORM_VALUE_MAX,
+  flowAsksEachPerson,
   type RestConfig,
   type RestSecrets,
   restConnector,
@@ -71,14 +73,15 @@ export async function runAuthFlow(
   }
   const evaluate: Evaluate = (code) =>
     opts.sandbox.evalExpression(code, scope, { timeoutMs: EXPRESSION_TIMEOUT_MS })
-  const client = restConnector.createClient({
-    id: 'auth-flow',
-    resourceId: 'auth-flow',
-    environmentId: 'auth-flow',
-    version: 'auth-flow',
-    config: { ...resource.config, headers: [], params: [], auth: { type: 'none' } },
-    secrets: resource.secrets,
-  }) as Awaited<ReturnType<typeof restConnector.createClient>>
+  // A flow that asks each person (a form step: its sign-in, and its refresh) sends what they typed, or what it gave
+  // them: https only, as a connected account's token.
+  const { auth } = resource.config
+  const personal = formSteps.length > 0 || (auth.type === 'custom' && flowAsksEachPerson(auth.steps))
+  const client = createHttpClient(
+    { ...resource.config, headers: [], params: [], auth: { type: 'none' } },
+    resource.secrets,
+    { personalCredentials: personal },
+  )
   try {
     for (const step of steps) {
       if (opts.signal.aborted) throw opts.signal.reason
@@ -130,7 +133,7 @@ export async function runAuthFlow(
       }
     }
   } finally {
-    await restConnector.destroyClient(client)
+    await destroyHttpClient(client)
   }
   return variables
 }

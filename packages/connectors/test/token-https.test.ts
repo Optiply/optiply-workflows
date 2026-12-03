@@ -22,7 +22,7 @@ const client = (config: Record<string, unknown>) => ({
 describe("a connected account's token", () => {
   it('only goes over https', async () => {
     const c = client({ auth: signIn })
-    await expect(checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('https://api.optiply.com/v1/webshops'))).resolves.toBe(false)
     await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).rejects.toThrow(
       /only sent over https/,
     )
@@ -53,7 +53,8 @@ describe("a connected account's token", () => {
       'http://host.docker.internal:3001/x',
       'http://v6.internal/x',
     ]) {
-      await expect(check(url), url).resolves.toBeUndefined()
+      // Let through as private: the request then connects to private addresses only.
+      await expect(check(url), url).resolves.toBe(true)
     }
     // A name says nothing: a one-label name on a public address, one address public, NAT64, or nowhere.
     for (const url of [
@@ -129,7 +130,7 @@ describe("a connected account's token", () => {
 
   it('may use http through an SSH tunnel (what is reached is the SSH server’s network)', async () => {
     const c = { config: { ...client({ auth: signIn }).config, ssh: { hops: [] } as never } }
-    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('http://internal-api:8080/x'))).resolves.toBe(false)
   })
 
   it('never over http on a resource that may not reach private networks', async () => {
@@ -140,9 +141,26 @@ describe("a connected account's token", () => {
     )
   })
 
+  it('covers what a person signs in with through a custom flow with a form step, not a shared flow', async () => {
+    const form = { type: 'form', name: 'signin', fields: [{ name: 'user', label: 'User' }] }
+    const variable = { type: 'variable', name: 'session', value: '{{ signin.user }}' }
+    const url = new URL('http://api.optiply.com/v1/webshops')
+    const perPerson = client({ auth: { type: 'custom', steps: [form, variable] } })
+    await expect(checkTokenScheme(perPerson, url)).rejects.toThrow(
+      /What a person signs in with is only sent over https/,
+    )
+    await expect(checkTokenScheme(perPerson, new URL('https://api.optiply.com/v1/x'))).resolves.toBe(false)
+    // A flow's own requests (auth none on its client) carry what was typed.
+    const flow = { ...client({ auth: { type: 'none' } }), personalCredentials: true }
+    await expect(checkTokenScheme(flow, url)).rejects.toThrow(/only sent over https/)
+    // A shared flow (the resource's own secrets, no form): the admin's choice, as before.
+    const shared = client({ auth: { type: 'custom', steps: [variable] } })
+    await expect(checkTokenScheme(shared, url)).resolves.toBe(false)
+  })
+
   it("leaves other sign-ins' http as it was", async () => {
     const c = client({ auth: { type: 'none' } })
-    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBeUndefined()
+    await expect(checkTokenScheme(c, new URL('http://api.optiply.com/v1/webshops'))).resolves.toBe(false)
   })
 })
 

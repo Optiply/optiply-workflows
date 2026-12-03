@@ -15,8 +15,9 @@ the jail on stdin only (never its environment or command line) and are never log
 
 The proxy: one per call, on a Unix socket bind-mounted into the jail (the runner's forwarder on the jail's loopback
 leads there). It takes CONNECT host:port (HTTPS, end to end: no TLS is opened here) and plain-HTTP requests in
-absolute form, lets through only hosts matching `allowedHosts` (exact, or `*.domain` for its subdomains; ports 443
-and 80 unless a pattern names another), resolves the name itself and refuses private, loopback and link-local
+absolute form, lets through only hosts matching `allowedHosts` (exact, or `*.domain` for its subdomains; port 443
+unless a pattern names another: plain http needs `host:80` listed, so a host listed bare never gets a token in
+cleartext), resolves the name itself and refuses private, loopback and link-local
 addresses unless `allowPrivate`, then connects to the address it checked (no second lookup to rebind). Each refusal
 is a log line of the call.
 """
@@ -77,8 +78,7 @@ def host_allowed(host, port, patterns):
     host = host.lower().rstrip(".")
     for pattern in patterns:
         name, _, pport = pattern.partition(":")
-        wanted_ports = (int(pport),) if pport else (443, 80)
-        if port not in wanted_ports:
+        if port != (int(pport) if pport else 443):
             continue
         if name.startswith("*."):
             if host.endswith(name[1:]) and host != name[2:]:
@@ -194,6 +194,11 @@ class Proxy:
         if not tunnel and port == 443:
             return self._refuse(conn, f"{host}:{port}", "plain http:// to port 443 doesn't go through: use https://")
         if not host_allowed(host, port, self.allowed):
+            # Also through a tunnel: Node's env proxy sends plain http as CONNECT host:80.
+            if port == 80 and host_allowed(host, 443, self.allowed):
+                return self._refuse(
+                    conn, f"{host}:{port}", f"plain http:// to {host} doesn't go through: use https://, or list {host}:80"
+                )
             return self._refuse(conn, f"{host}:{port}", f"{host}:{port} isn't in this resource's allowed hosts")
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)

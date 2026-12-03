@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Agent, type Dispatcher, fetch, Headers, type Response } from 'undici'
 import { networkError, privateTarget } from './http'
-import { guardedLookup, isPrivateAddress, type LookupAll } from './net-guard'
+import { guardedLookup, isPrivateAddress, type LookupAll, privateOnlyLookup } from './net-guard'
 import type { OAuthProviderId } from './oauth-presets'
 import { ConnectorError } from './types'
 
@@ -51,15 +51,16 @@ export interface TokenRequestOptions {
  * A connected account's grant (the code exchange, refreshes, revocation) goes only over https: the code, the PKCE
  * verifier, the refresh token and any client secret in cleartext would let anyone on the path take the account. On a
  * resource allowed to reach private networks, http to a host that is private by where it is (an IP literal, or every
- * address a name resolves to) is still allowed: a local stand-in.
+ * address a name resolves to) is still allowed: a local stand-in. True when let through that way: the request then
+ * connects to private addresses only (`accountDispatcher`), since it looks the name up again.
  */
-async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Promise<void> {
-  if (url.protocol === 'https:') return
+async function requireHttpsForAccount(url: URL, opts: TokenRequestOptions): Promise<boolean> {
+  if (url.protocol === 'https:') return false
   if (
     opts.allowPrivateNetwork &&
     (await privateTarget(url, { ...(opts.lookup && { lookup: opts.lookup }), signal: opts.signal }))
   ) {
-    return
+    return true
   }
   throw new ConnectorError('blocked', "A connected account's tokens are only exchanged over https")
 }
@@ -197,6 +198,15 @@ const TOKEN_REDIRECTS = new Set([301, 302, 307, 308])
 
 let guardedAgent: Agent | undefined
 let openAgent: Agent | undefined
+let privateOnlyAgent: Agent | undefined
+
+/** A grant's dispatcher: the caller's, else private addresses only when http was let through as private, else shared. */
+function accountDispatcher(opts: TokenRequestOptions, privateOnly: boolean): Dispatcher {
+  if (opts.dispatcher) return opts.dispatcher
+  if (!privateOnly) return sharedAgent(opts.allowPrivateNetwork)
+  privateOnlyAgent ??= new Agent({ connections: 8, connect: { lookup: privateOnlyLookup } })
+  return privateOnlyAgent
+}
 
 /** Token requests made outside a resource's pooled client (the connect flow, refreshes) share these. */
 function sharedAgent(allowPrivateNetwork: boolean): Agent {
@@ -254,7 +264,7 @@ export async function revokeToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
-  await requireHttpsForAccount(url, opts)
+  const privateOnly = await requireHttpsForAccount(url, opts)
   const form = new URLSearchParams({ token: token.value, token_type_hint: token.type })
   const headers = clientRequest(form, { ...auth, clientSecret })
   let res: Response
@@ -265,7 +275,7 @@ export async function revokeToken(
       body: form.toString(),
       signal: opts.signal,
       redirect: 'manual',
-      dispatcher: opts.dispatcher ?? sharedAgent(opts.allowPrivateNetwork),
+      dispatcher: accountDispatcher(opts, privateOnly),
     })
   } catch (err) {
     throw networkError(err, url)
@@ -304,8 +314,8 @@ async function requestToken(
   if (!opts.allowPrivateNetwork && isPrivateAddress(url.hostname)) {
     throw new ConnectorError('blocked', `${url.hostname} is a private address`)
   }
-  if (account) await requireHttpsForAccount(url, opts)
-  const dispatcher = opts.dispatcher ?? sharedAgent(opts.allowPrivateNetwork)
+  const privateOnly = account && (await requireHttpsForAccount(url, opts))
+  const dispatcher = accountDispatcher(opts, privateOnly)
 
   // Redirects are followed by hand, and only on the same origin: the request carries the client secret, and a
   // token URL answered with a redirect is usually a trailing slash (`/oauth/token` → `/oauth/token/`).

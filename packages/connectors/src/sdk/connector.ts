@@ -32,7 +32,10 @@ const configSchema = z.object({
   ),
   /** Handed to the setup code; its host is allowed by default. */
   baseUrl: optionalText(z.string().trim().url().max(2048)),
-  /** Where the SDK may connect (`api.acme.com`, `*.acme.com`, `host:8443`); empty: the base URL's host. */
+  /**
+   * Where the SDK may connect (`api.acme.com`, `*.acme.com`, `host:8443`); a host without a port: https (443) only,
+   * plain http needs `host:80`. Empty: the base URL's host.
+   */
   allowedHosts: z
     .array(z.string().trim().toLowerCase().regex(HOST, 'A host name, *.domain, or host:port'))
     .max(50)
@@ -78,16 +81,15 @@ function httpConfig(config: Config): RestConfig {
 }
 
 /**
- * The hosts the SDK may reach: the resource's list, else its base URL's host, on its port: an https base URL without
- * one gets 443 only (the runner's proxy would otherwise also pass plain http on 80 to it, where a token would cross in
- * cleartext).
+ * The hosts the SDK may reach: the resource's list, else its base URL's host, on its port (443 for https, 80 for
+ * http). The runner's proxy takes a host listed without a port as 443 only: plain http needs `host:80` listed.
  */
 export function sdkAllowedHosts(config: Pick<Config, 'allowedHosts' | 'baseUrl'>): string[] {
   if (config.allowedHosts.length) return config.allowedHosts
   if (!config.baseUrl) return []
   const url = new URL(config.baseUrl)
   if (url.port) return [`${url.hostname}:${url.port}`]
-  return [url.protocol === 'https:' ? `${url.hostname}:443` : url.hostname]
+  return [`${url.hostname}:${url.protocol === 'https:' ? 443 : 80}`]
 }
 
 interface Client {

@@ -986,8 +986,9 @@ describe('which resources may connect quietly', () => {
     // As production's Optiply SDK resource: base URL only.
     expect(sdk({ baseUrl: 'https://api.optiply.com' })).toBe(true)
     expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com:443'] })).toBe(true)
-    // Listed without a port, the runner's proxy would also pass plain http on 80.
-    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(false)
+    // Listed without a port: 443 only (the runner's proxy passes plain http only to a listed host:80).
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com'] })).toBe(true)
+    expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com:80'] })).toBe(false)
     expect(sdk({ baseUrl: 'https://api.optiply.com', allowedHosts: ['api.optiply.com', 'pypi.org'] })).toBe(
       false,
     )
