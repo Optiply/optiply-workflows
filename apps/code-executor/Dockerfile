@@ -26,8 +26,9 @@ COPY --from=nsjail /nsjail/nsjail /usr/local/bin/nsjail
 COPY executor/builder-requirements.lock /opt/builder/requirements.lock
 RUN python -m pip install --no-cache-dir --require-hashes -r /opt/builder/requirements.lock \
  && useradd --uid 10001 --create-home builder && mkdir /envs && chown builder /envs
-COPY executor/builder.py executor/sdist-jail.cfg /opt/builder/
-# SDK resources' JavaScript packages (M37): npm installs them (no install scripts) into envs/node/<envId>.
+COPY executor/builder.py executor/sdist-jail.cfg executor/npm-jail.cfg /opt/builder/
+# SDK resources' JavaScript packages (M37): npm installs them (no install scripts) into envs/node/<envId>, in nsjail
+# (npm-jail.cfg: npm's bundled tar 7 writes only that env and npm's home).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && npm --version

@@ -32,7 +32,8 @@ has its sdist's hash and `"source": "sdist"`. Failures of that build are kind `s
 
 JavaScript envs (M37) are `envs/node/<envId>/node_modules` (envId: the hash of the dependencies, the registries' scopes
 and URLs, and Node's major version), installed by npm without install scripts (`--ignore-scripts`: no package code
-runs here), with `lock.json` and `used` beside them; the registries' tokens reach npm through a userconfig file
+runs here) in nsjail (npm-jail.cfg: npm's bundled tar 7 unpacks the tarballs, and writes only the env being built and
+npm's home), with `lock.json` and `used` beside them; the registries' tokens reach npm through a userconfig file
 outside the env, removed after. Failures as /build's, kinds `resolve`, `install`, `too_big`, `timeout`, `invalid`.
 
 A lock is {"platform", "packages": [{"name", "version", "sha256", "index"?, "source"?}]}, sorted by name; its env is `envs/<envId>/site`
@@ -48,6 +49,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -77,6 +80,9 @@ MAX_INDEXES = 5
 HERE = os.path.dirname(os.path.abspath(__file__))
 NSJAIL = os.environ.get("NSJAIL", "/usr/local/bin/nsjail")
 SDIST_JAIL = os.path.join(HERE, "sdist-jail.cfg")
+# SDKs' JavaScript packages (M37): npm installs them in nsjail, only the env being built and npm's home writable.
+NPM_JAIL = os.path.join(HERE, "npm-jail.cfg")
+NPM_CLI = "/usr/local/lib/node_modules/npm/bin/npm-cli.js"
 SDIST_MEMORY_MB = int(os.environ.get("PYTHON_SDIST_MEMORY_MB", "2048"))
 SDIST_TIMEOUT_S = float(os.environ.get("PYTHON_SDIST_TIMEOUT_SECONDS", "300"))
 MAX_SDISTS = int(os.environ.get("PYTHON_MAX_SDISTS", "10"))
@@ -754,9 +760,32 @@ def dir_size(path):
 
 
 def touch(path):
-    with open(path, "a"):
+    """Creates or touches `path`, never through a symlink (an env's files may have been written in a jail)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o644)
+    try:
+        os.utime(fd)
+    finally:
+        os.close(fd)
+
+
+def read_json_nofollow(path):
+    """A JSON file's content, refusing a symlink (ELOOP) or anything but a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{path} isn't a regular file")
+        return json.load(f)
+
+
+def write_json_new(path, value):
+    """Writes `value` to a new file at `path`: whatever is there (a symlink npm's jail left) is removed, not followed."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
         pass
-    os.utime(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(value, f)
 
 
 def installed(eid):
@@ -941,6 +970,20 @@ def npmrc(registries):
     return "\n".join(lines) + "\n"
 
 
+def npm_jail(work, home, seconds, args):
+    """nsjail's command for running node with `args` in npm-jail.cfg: `work` at /work and `home` at /home/npm, the only
+    places it can write (npm's bundled tar 7 unpacks registries' tarballs)."""
+    return [
+        NSJAIL, "--config", NPM_JAIL, "--quiet",
+        "--time_limit", str(seconds),
+        "--rlimit_cpu", str(seconds),
+        "--bindmount", f"{work}:/work",
+        "--bindmount", f"{home}:/home/npm",
+        "--",
+        "/usr/local/bin/node", *args,
+    ]  # fmt: skip
+
+
 def build_npm(body):
     deps, registries = check_npm(body)
     eid = npm_env_id(deps, registries)
@@ -949,9 +992,13 @@ def build_npm(body):
     with env_lock(f"node-{eid}"):
         lock_path = os.path.join(root, "lock.json")
         if os.path.isfile(lock_path) and os.path.isdir(os.path.join(root, "node_modules")):
-            touch(os.path.join(root, "used"))
-            with open(lock_path) as f:
-                return {"ok": True, "envId": eid, "lock": json.load(f), "sizeBytes": dir_size(root), "cached": True, "log": ""}
+            try:
+                lock = read_json_nofollow(lock_path)
+            except (OSError, ValueError):
+                lock = None  # not the builder's own lock.json: installed again below
+            if lock is not None:
+                touch(os.path.join(root, "used"))
+                return {"ok": True, "envId": eid, "lock": lock, "sizeBytes": dir_size(root), "cached": True, "log": ""}
         if not builds.acquire(timeout=BUILD_TIMEOUT_S):
             return None
         work = home = None
@@ -966,32 +1013,54 @@ def build_npm(body):
             with open(userconfig, "w") as f:
                 f.write(npmrc(registries))
             os.chmod(userconfig, 0o600)
-            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "npm_config_cache": os.path.join(home, "cache")}
+            seconds = max(1, int(BUILD_TIMEOUT_S))
+            started = time.monotonic()
             try:
+                # In nsjail (npm-jail.cfg): it writes only `work` and `home`, seen as /work and /home/npm.
                 done = subprocess.run(
-                    ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--no-update-notifier",
-                     "--userconfig", userconfig, "--globalconfig", os.path.join(home, "global-npmrc")],
-                    cwd=work, env=env, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
-                )
+                    npm_jail(work, home, seconds, [
+                        NPM_CLI, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev",
+                        "--no-update-notifier", "--userconfig", "/home/npm/.npmrc",
+                        "--globalconfig", "/home/npm/global-npmrc",
+                    ]),
+                    env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=seconds + 10,
+                )  # fmt: skip
             except subprocess.TimeoutExpired:
-                raise BuildError("timeout", f"npm didn't finish within {int(BUILD_TIMEOUT_S)} s")
+                raise BuildError("timeout", f"npm didn't finish within {seconds} s")
+            elapsed = time.monotonic() - started
             output = (done.stdout + done.stderr)[-MAX_LOG_CHARS:]
             if done.returncode != 0:
+                npm_said = first_npm_error(output)
+                # nsjail's own errors ([E]/[F] lines) and nothing from npm: the jail never started.
+                jail_errors = [line for line in output.splitlines() if line.startswith(("[E]", "[F]"))]
+                if jail_errors and not re.search(r"^npm ", output, re.M):
+                    reason = jail_errors[0].split("] ", 2)[-1] if "] " in jail_errors[0] else jail_errors[0]
+                    raise BuildError("internal", f"The builder couldn't start npm's jail: {reason}", output)
+                # nsjail's time limit (SIGKILL) or CPU limit (SIGXCPU) ended it: no TimeoutExpired here.
+                if not npm_said and (elapsed >= seconds - 1 or done.returncode == 128 + signal.SIGXCPU):
+                    raise BuildError("timeout", f"npm didn't finish within {seconds} s", output)
                 kind = "resolve" if re.search(r"E404|ETARGET|No matching version|not in this registry", output) else "install"
-                raise BuildError(kind, first_npm_error(output) or f"npm install failed (exit {done.returncode})", output)
+                raise BuildError(kind, npm_said or f"npm install failed (exit {done.returncode})", output)
             size = dir_size(work)
             if size > MAX_ENV_BYTES:
                 raise BuildError("too_big", f"The packages take {size // (1024 * 1024)} MB, over the {MAX_ENV_BYTES // (1024 * 1024)} MB allowed", output)
-            with open(os.path.join(work, "package-lock.json")) as f:
-                locked = json.load(f).get("packages", {})
+            # What npm left in `work` is untrusted (its tar unpacked registries' tarballs there): read and write it
+            # without following symlinks, which would lead out of the jail's reach into the envs volume.
+            try:
+                locked = read_json_nofollow(os.path.join(work, "package-lock.json")).get("packages", {})
+            except (OSError, ValueError) as e:
+                raise BuildError("install", f"npm's package-lock.json can't be read: {e}", output) from None
             packages = {
                 path[len("node_modules/"):]: info.get("version")
                 for path, info in locked.items()
                 if path.startswith("node_modules/") and "/node_modules/" not in path[len("node_modules/"):]
             }
             lock = {"node": NODE_VERSION, "dependencies": deps, "packages": dict(sorted(packages.items()))}
-            with open(os.path.join(work, "lock.json"), "w") as f:
-                json.dump(lock, f)
+            write_json_new(os.path.join(work, "lock.json"), lock)
+            try:
+                os.unlink(os.path.join(work, "used"))
+            except FileNotFoundError:
+                pass
             touch(os.path.join(work, "used"))
             shutil.rmtree(root, ignore_errors=True)
             os.rename(work, root)

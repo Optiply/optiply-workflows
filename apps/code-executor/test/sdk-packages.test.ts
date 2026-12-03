@@ -167,6 +167,81 @@ describe.skipIf(!available)('SDK packages', () => {
     expect(called).toEqual({ ok: true, result: 'HELLO ADA', logs: [], blocked: [], connections: 0 })
   })
 
+  it("runs npm in a jail that writes only the env being built and npm's home (npm's tar 7 unpacks tarballs)", () => {
+    // node in npm-jail.cfg, as build_npm runs npm (builder.npm_jail), trying to write everywhere.
+    const script = [
+      "const fs = require('fs'); const out = {}",
+      "for (const p of ['/work/ok', '/home/npm/ok', '/tmp/ok', '/envs/escape', '/envs/node/escape', '/opt/builder/escape', '/usr/local/escape']) {",
+      "  try { fs.writeFileSync(p, 'x'); out[p] = 'wrote' } catch (e) { out[p] = e.code } }",
+      "try { fs.linkSync('/usr/local/bin/node', '/work/node-link'); out.hardlink = 'linked' } catch (e) { out.hardlink = e.code }",
+      "out.envsVisible = fs.existsSync('/envs'); console.log(JSON.stringify(out))",
+    ].join('\n')
+    const py = [
+      'import sys, subprocess, tempfile, json',
+      "sys.path.insert(0, '/opt/builder')",
+      'import builder',
+      "work = tempfile.mkdtemp(prefix='.tmp-', dir='/envs/node'); home = tempfile.mkdtemp()",
+      "done = subprocess.run(builder.npm_jail(work, home, 30, ['-e', sys.argv[1]]), capture_output=True, text=True)",
+      'import os',
+      "print(json.dumps({'jail': done.stdout.strip(), 'err': done.stderr[-500:], 'outside': [p for p in ['/envs/escape', '/envs/node/escape', '/opt/builder/escape'] if os.path.exists(p)], 'work': sorted(os.listdir(work))}))",
+    ].join('\n')
+    const answer = JSON.parse(
+      execFileSync('docker', ['exec', builder.container, 'python3', '-I', '-c', py, script]).toString(),
+    )
+    expect(JSON.parse(answer.jail), answer.err).toEqual({
+      '/work/ok': 'wrote',
+      '/home/npm/ok': 'wrote',
+      '/tmp/ok': 'wrote',
+      '/envs/escape': 'ENOENT',
+      '/envs/node/escape': 'ENOENT',
+      '/opt/builder/escape': 'ENOENT',
+      '/usr/local/escape': 'EROFS',
+      hardlink: 'EXDEV',
+      envsVisible: false,
+    })
+    expect(answer.outside).toEqual([])
+    expect(answer.work).toEqual(['ok'])
+  })
+
+  it("says when npm ran out of time or its jail didn't start, and never follows what npm left in the env", () => {
+    // build_npm with npm_jail running a script of ours in npm's place (in the same jail), in the real builder.
+    const py = [
+      'import sys, json, os',
+      "sys.path.insert(0, '/opt/builder')",
+      'import builder',
+      'jail = builder.npm_jail',
+      'def run(script, **patch):',
+      "    builder.npm_jail = lambda work, home, seconds, args: jail(work, home, seconds, ['-e', script])",
+      '    for k, v in patch.items(): setattr(builder, k, v)',
+      '    try:',
+      "        r = builder.build_npm({'dependencies': {'acme-' + os.urandom(4).hex(): '1.0.0'}})",
+      "        return {'ok': True, 'lock': r['lock']['packages']}",
+      '    except builder.BuildError as e:',
+      "        return {'kind': e.kind, 'message': str(e)}",
+      'out = {}',
+      "out['timeout'] = run('setInterval(() => {}, 1000)', BUILD_TIMEOUT_S=2)",
+      "out['jail'] = run('0', NPM_JAIL='/nonexistent.cfg', BUILD_TIMEOUT_S=30)",
+      "builder.NPM_JAIL = '/opt/builder/npm-jail.cfg'",
+      "open('/envs/canary', 'w').write('keep')",
+      // A lock.json and a used that lead out of the jail: replaced, not written through.
+      "out['links'] = run(\"const fs = require('fs'); fs.writeFileSync('package-lock.json', JSON.stringify({packages: {'node_modules/a': {version: '1.0.0'}}})); fs.symlinkSync('/envs/canary', 'lock.json'); fs.symlinkSync('/envs/canary', 'used')\")",
+      // A package-lock.json that leads out: refused.
+      "out['lockLink'] = run(\"require('fs').symlinkSync('/envs/canary', 'package-lock.json')\")",
+      "out['canary'] = open('/envs/canary').read()",
+      'print(json.dumps(out))',
+    ].join('\n')
+    const out = JSON.parse(
+      execFileSync('docker', ['exec', builder.container, 'python3', '-I', '-c', py]).toString(),
+    )
+    expect(out.timeout).toEqual({ kind: 'timeout', message: "npm didn't finish within 2 s" })
+    expect(out.jail.kind).toBe('internal')
+    expect(out.jail.message).toMatch(/^The builder couldn't start npm's jail: /)
+    expect(out.links).toEqual({ ok: true, lock: { a: '1.0.0' } })
+    expect(out.lockLink.kind).toBe('install')
+    expect(out.lockLink.message).toMatch(/package-lock\.json can't be read/)
+    expect(out.canary).toBe('keep')
+  })
+
   it('takes a scoped package from a private registry with its token, and never says the token', async () => {
     const answer = await buildNpm({ '@acme/private': '0.3.0' }, [
       { scope: '@acme', url: privateRegistry.url, token: TOKEN },
