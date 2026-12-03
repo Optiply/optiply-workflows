@@ -1309,7 +1309,8 @@ because there is no example yet. The plan is `~/.claude/plans/imperative-greetin
     of the dependencies, the registries' scopes and URLs and Node's major), npm `--ignore-scripts --omit=dev` **in
     nsjail** (`npm-jail.cfg`, since 2026-12-03: npm's bundled `tar` 7 has path-traversal and hardlink advisories and no
     npm release bundles a fixed one; the jail writes only the env being built, at `/work`, and npm's home, at
-    `/home/npm`; the container's network; `/usr` read-only; `/envs` not there), tokens in a userconfig outside the env
+    `/home/npm`; the container's network; `/usr` read-only; `/envs` not there; what it leaves is read and written
+    without following symlinks; nsjail's time limit reads as `timeout`, a jail that can't start as `internal`), tokens in a userconfig outside the env
     and hidden in every answer, cached by its inputs, cleaned when unused (the Python
     pass skips `envs/node`). The server (`services/sdk-envs.ts`, `configureSdkPackages`) builds the registries from
     Settings → npm registries (plus `NPM_REGISTRY_URL` unless an admin set a default), remembers an install for 10
