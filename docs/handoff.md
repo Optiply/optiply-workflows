@@ -2009,6 +2009,47 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 69 (2026-12-05): the start trigger's test input as run defaults; rename from the breadcrumb
+
+The user asked for two things, then went away ("build, fix, run the agents, fix what they report, commit, push, PR,
+merge when green, deploy"). **PR #33** (branch `feat/trigger-defaults-and-rename`, 2 commits) merged as **`12bc028`**
+and **deployed by hand**: **production runs `12bc028`, rollback `ea5bfe1`** (the 18:00 run of 2026-12-04 had deployed
+`ea5bfe1`).
+
+1. **The user's choices** (asked first): the test input as defaults is **opt-in per workflow**, a checkbox; renaming
+   is done by **clicking the workflow's name in the editor's breadcrumb** (not the settings panel or the list).
+2. **Start trigger defaults** (`8d2f872`):
+   - `packages/definition`: `testInputAsDefault` (boolean, absent = off) on the start trigger's config;
+     `startTriggerData(config, incoming)` in `triggers.ts`. When it's on, two objects merge one level deep and the
+     run's keys win (a schedule's `scheduledFor`/`schedule`, a webhook body). No data (null, or an empty text body)
+     gets the test input whole. Arrays, text, and a test input that isn't an object stay as the run brought them.
+   - `packages/engine/src/blocks.ts`: the start trigger executor calls it, so schedules, webhooks, app queries and
+     child runs all get the defaults. The Run button already sends the test input (merged with itself: the same).
+   - Web: the checkbox "Also use as defaults in scheduled, webhook and other runs" under Test input; editing or
+     clearing the test input keeps it.
+3. **Rename** (`8d2f872`): `lib/crumb-rename.ts` (a store through which a page offers the shell's breadcrumb a save)
+   and `RenameCrumb` in `components/breadcrumbs.tsx`. Enter or blur saves, Escape cancels (a ref stops the blur from
+   saving), and the server's error shows beside the field. Offered when the person can edit and the workflow isn't
+   Git-protected; it uses the existing `workflows.update`.
+4. **Reviews:** the security auditor found nothing. Its caveat: with the box ticked on a public webhook, an empty
+   request runs with the whole test input, so don't make values that must be trusted into defaults. The bug hunter
+   found 5 Low issues, all fixed in `e8150a3`:
+   - "Run block" reuse compares the earlier start trigger's result with `startTriggerData(draft config, test input)`
+     (server `startBlockRun`), with a new server test.
+   - An empty text body counts as no data.
+   - The flag is a boolean, so `false` round-trips.
+   - The run panel's Inputs tab is labelled "run input", while copy paths still start with `startTrigger.data`.
+   - The e2e asks the server that Escape saved nothing.
+5. **Rollback caveat:** an older build refuses a release published with the box ticked (strict schema). Rolling back
+   past `12bc028` fails those workflows' live runs until the box is unticked and the workflow is published again.
+6. **CI:** on the PR, `check` failed once on `packages/connectors/test/postgres.test.ts` "enforces the statement
+   timeout and the run timeout, and cancels on abort" (90 s timeout; nothing this PR touched). The rerun was green,
+   so it's a new flake to watch. `main`: green (check, docker, e2e).
+7. **The deploy by hand:** Deploy run 47529987021 on `12bc028`, no migrations, health 200, and all five images run
+   `12bc028`. **Not done: removing old images.** The permission check refused `docker rmi` on the VM. Still there:
+   on the VM, `7704ee9`, `cfe30fa` and `dec8b8b`; in the registry, `7704ee9` and `cfe30fa`. Keep `12bc028` and
+   `ea5bfe1`. VM disk is at 49%. The user can run it, or say the word.
+
 ## 14. Session 68 (2026-12-03): the refresh check, PR #27's follow-ups, npm in nsjail
 
 The user's list from the end of session 67, in order. Two PRs, both merged by me on the user's word: **PR #29**
@@ -3271,6 +3312,16 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 69 (2026-12-05):** PR #33 merged as `12bc028` and **deployed by hand** (§14 "Session 69").
+- **Production runs `12bc028`, rollback `ea5bfe1`.**
+- **The start trigger's test input can be every run's defaults:** a checkbox per workflow, off by default.
+- **A workflow is renamed by clicking its name in the editor's breadcrumb.**
+- **To do:** remove the old images, which the permission check refused me (§14 "Session 69" item 7). Watch the new
+  connectors Postgres timeout flake.
+- **Still open, the user's:** the items listed under session 68 below.
+
+Ask what's next.
 
 **Session 68 (2026-12-03):** the user's list from session 67 is done (§14 "Session 68").
 - **The refresh check:** every quietly connected account's granted scope has `offline_access`, so refreshes very
