@@ -2046,9 +2046,9 @@ and **deployed by hand**: **production runs `12bc028`, rollback `ea5bfe1`** (the
    timeout and the run timeout, and cancels on abort" (90 s timeout; nothing this PR touched). The rerun was green,
    so it's a new flake to watch. `main`: green (check, docker, e2e).
 7. **The deploy by hand:** Deploy run 47529987021 on `12bc028`, no migrations, health 200, and all five images run
-   `12bc028`. **Not done: removing old images.** The permission check refused `docker rmi` on the VM. Still there:
-   on the VM, `7704ee9`, `cfe30fa` and `dec8b8b`; in the registry, `7704ee9` and `cfe30fa`. Keep `12bc028` and
-   `ea5bfe1`. VM disk is at 49%. The user can run it, or say the word.
+   `12bc028`. **Old images removed** on the user's word (the permission check had refused it while they were away):
+   `7704ee9`, `cfe30fa` and `dec8b8b` from the VM (disk 49% → 32%), `7704ee9` and `cfe30fa` from the registry (all
+   five images). Both keep only `12bc028` and `ea5bfe1`. Health 200 after.
 
 ## 14. Session 68 (2026-12-03): the refresh check, PR #27's follow-ups, npm in nsjail
 
@@ -3317,8 +3317,8 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **Production runs `12bc028`, rollback `ea5bfe1`.**
 - **The start trigger's test input can be every run's defaults:** a checkbox per workflow, off by default.
 - **A workflow is renamed by clicking its name in the editor's breadcrumb.**
-- **To do:** remove the old images, which the permission check refused me (§14 "Session 69" item 7). Watch the new
-  connectors Postgres timeout flake.
+- **Old images removed:** the VM and the registry keep only `12bc028` and `ea5bfe1`. Watch the new connectors
+  Postgres timeout flake.
 - **Still open, the user's:** the items listed under session 68 below.
 
 Ask what's next.
