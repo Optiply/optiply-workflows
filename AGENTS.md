@@ -19,6 +19,27 @@ code.
   changes against `origin/main`. Show the user both reports and wait. The user decides what gets fixed; open the PR
   only after that.
 
+# Cloud security checker (report only)
+
+A third read-only subagent, `cloud-security-checker`, checks the Google Cloud project `optiply-workflows`
+(production) against the baseline in `docs/runbooks/cloud-security.md`: Security Command Center findings, firewall,
+IAM, keys, secrets, buckets, the audit log and the €5 a month cap. Three layers keep it read-only (as in the runbook):
+(1) it reads as the service account `ow-cloud-checker` (custom role `owCloudChecker`: no writes, no secret values, no
+bucket objects, no application logs); (2) its only command is a fixed, reviewed script
+(`.claude/tools/cloud-collect.mjs`, run as `/usr/local/bin/node <absolute path>`, sha256 pinned in the guard) that
+runs every check as that account and writes the results to `~/.cache/ow-cloud-check/`, and its guard
+(`.claude/hooks/cloud-agent-guard.mjs`) allows exactly that command and reads only the results, `docs/`, `deploy/`,
+`.claude/agents/` and `AGENTS.md`; (3) the guard fails closed (`onFailure: block`). Changing the script means pinning
+its new hash in the guard in the same PR (a test fails until then). The project holds sensitive
+information: the user wants a high level of security at all times. Never widen the account's role or the guard without
+the user's word.
+
+- **On demand:** run it when asked ("run the cloud security checker", "check the cloud alerts"). It needs a live
+  gcloud sign-in (`gcloud auth login`).
+- **Fixes:** show the user the report and wait. Only after the user's yes, the main session runs each approved fix,
+  one at a time: save the current state first (`describe … --format=yaml` to the scratchpad), make the change, check
+  the site (health 200), then update the baseline page. Never a fix that takes the project over €5 a month.
+
 # PRs or a direct push to `main`
 
 `main` isn't protected on GitHub, but everything that changes what runs goes through a PR. Agreed with the user,

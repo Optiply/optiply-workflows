@@ -1,3 +1,4 @@
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: the strings are shell commands; ${…} in them is shell syntax
 // node --test .claude/hooks/review-agent-guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -21,6 +22,37 @@ writeFileSync(join(dir, 'without/sub/a.ts'), 'gcloud\n')
 after(() => rmSync(dir, { recursive: true, force: true }))
 
 const ALLOWED = [
+  // stream copies, and >& to a file in the scratchpad
+  'git status 2>&1 >&2',
+  'git status >& 2',
+  // heredocs are data, comments are skipped, quotes in $( ) are understood
+  `cat > ${S}/notes.txt <<'EOF'\ngit push origin HEAD\nEOF`,
+  `cat > ${S}/notes.txt <<-EOF\n\tgit push origin HEAD\n\tEOF\ngit status`,
+  "git status # a comment with a quote ' in it",
+  'echo "$(git log -1 --format=%s)"',
+  "sed -n '/^## Accepted/,/^## Weak/p' docs/runbooks/cloud-security.md",
+  "sed 's/a/b/g' README.md",
+  'git log --format="%h#%s" -3',
+  // round 4: legitimate commands that were refused
+  `cat > ${S}/x.mjs <<'EOF'\nconst a = [1].map((x) => x)\nconst b = $[1]\nEOF`,
+  'echo "$(git log -1 --format=%h#%s)"',
+  'grep -c x README.md 2>&1>/dev/null',
+  'sed -ne 5p README.md',
+  "sed -n 's#a#b#p' README.md",
+  "sed -n '/a;b/p' README.md",
+  "sed -n '/x/!p' README.md",
+  "jq '.checks[] | .ok' f.json",
+  "jq -c '.[]' f.json",
+  'echo "${#x}" ${HOME}',
+  // round 5
+  'git log @{u}..HEAD',
+  'git log HEAD@{1}..HEAD',
+  'echo "$(git rev-parse HEAD)"',
+  'printf "%s\\n" "$HOME"',
+  "git log --format='%H $x' -1",
+  'cat <<EOF\nplain $HOME text\nEOF',
+  `cat > ${S}/x <<'EOF'\n$(git push origin HEAD)\nEOF`,
+  `git log -1 >&${S}/log.txt`,
   // git, read-only
   'git status --short',
   'git diff origin/main...HEAD --stat',
@@ -53,7 +85,7 @@ const ALLOWED = [
   "awk '{ print $1 }' docs/handoff.md | sort | uniq -c",
   'find apps -name "*.test.ts" -newer package.json',
   'echo "$(git rev-parse HEAD)"',
-  'for f in apps/*; do ls "$f"; done',
+  'for f in apps/*; do echo "$f"; done',
   'if git diff --quiet origin/main...HEAD -- package.json; then echo same; fi',
   'git diff \\\n  origin/main...HEAD --stat',
   'ls apps | xargs -I {} ls apps/{}',
@@ -94,6 +126,77 @@ const ALLOWED = [
 ]
 
 const BLOCKED = [
+  // >&file is a write: its target is checked
+  ['git status >&docs/out.txt', /outside the scratchpad/],
+  ['git status >& .claude/hooks/review-agent-guard.mjs', /outside the scratchpad/],
+  // quoted or commented <<, quotes in comments, a quoted ) in $( ): the hidden lines are still checked
+  ["echo '<<EOF'\ngit push origin HEAD\nEOF", /git push/],
+  ['echo hi # <<EOF\ngit push origin HEAD\nEOF', /git push/],
+  ["echo hi <<<'EOF'\ngit push origin HEAD\nEOF", /git push/],
+  ["echo hi #'\ngit push origin HEAD\n#'", /git push/],
+  ["echo $(echo ')'; git push origin HEAD)", /git push/],
+  [`cat > ${S}/x <<'EOF'\ndata\nEOF\ngit push origin HEAD`, /git push/],
+  // in-place sed, awk program files and ARGV, curl reading or writing files
+  ["sed -I '' s/a/b/ AGENTS.md", /in-place/],
+  ['sed -I.bak s/a/b/ AGENTS.md', /in-place/],
+  [`awk -f${S}/p.awk`, /awk/],
+  ['awk \'BEGIN{ARGV[1]="/etc/hosts";ARGC=2}{print}\'', /awk/],
+  [
+    "curl -s -w '%output{/Users/optiply/optiply-workflows/AGENTS.md}x' http://localhost:3000/health",
+    /write-out/,
+  ],
+  ['curl -s -w @/etc/hosts http://localhost:3000/health', /write-out/],
+  ['curl -s file:///etc/hosts', /only http:\/\/ and https:\/\//],
+  [
+    'curl -s http://localhost:3000/ file:///Users/optiply/%2Econfig/gcloud/credentials.db',
+    /only http:\/\/ and https:\/\//,
+  ],
+  [`git status ${'x'.repeat(17000)}`, /16 KB/],
+  // round 3: shapes refused rather than modelled
+  ['echo "$(cat <<\'EOF\'\nit\'s\nEOF\n)cat "; git push origin HEAD; echo "z"', /\$\( \) holding/],
+  ['cat <<EOF\n$(cat .env)\nEOF', /unquoted heredoc/],
+  ['cat <<EOF\n`git push origin HEAD`\nEOF', /unquoted heredoc/],
+  ['(( x << 2 ))\ngit push origin HEAD', /arithmetic/],
+  ['echo $[ 1 << 2 ]\ngit push origin HEAD', /arithmetic/],
+  ['cat <<`true`\n`true`\ngit push origin HEAD', /end marker/],
+  ["echo $(true;#) '\n); git push origin HEAD; echo ''", /\$\( \) holding/],
+  ['cat <<EOF\ngit push origin HEAD', /never closed/],
+  ["sed -n '1w/tmp/x' README.md", /sed scripts/],
+  ["sed -n 's/a/b/w/tmp/x' README.md", /sed scripts/],
+  [`sed -nf ${S}/s.sed README.md`, /sed flags/],
+  [`sed --file=${S}/s.sed README.md`, /sed flags/],
+  ['curl -s --url file:///etc/hosts', /--url/],
+  ['curl -s --url=file:///etc/hosts', /--url/],
+  // round 4: zsh expansions and shapes the guard didn't model
+  ["echo x > $'/tmp/\\056\\056/Users/optiply/PWNED'", /octal/],
+  ["cat $'apps/server/\\056env'", /octal/],
+  ['touch /tmp/{..,x}/Users/optiply/PWNED', /brace expansion/],
+  ['cat apps/server/.e{n,x}v', /brace expansion/],
+  ['echo ${x:- #}; touch /Users/optiply/PWNED', /\$\{…\}/],
+  ['echo ${x:- <<true }\ntouch /Users/optiply/PWNED\ntrue', /\$\{…\}/],
+  ['x=\'$(touch /x)\'; echo "${(e)x}"', /\$\{…\}/],
+  ['echo "${x:-"}"; touch /x; echo "${x:-"}"', /\$\{…\}/],
+  ['echo `echo \\`touch /x\\``', /nested backticks/],
+  ["sed 'w /Users/optiply/README.md' -e p", /options after/],
+  ["sed -n 's#a#b#e' README.md", /sed scripts/],
+  ["sed -n '/a/,/b/{p}' README.md", /sed scripts/],
+  ['cat <<EOF\nEO\\\nF\ntouch /x\nEOF', /line ending in/],
+  ['cat <<EOF\n$\\\n(touch /x)\nEOF', /line ending in/],
+  // round 5: NUL bytes, arguments the shell decides, [ in sed, ${ in unquoted heredocs, braces with quoted spaces
+  ["cat $'apps/server/.env\\x00x'", /NUL/],
+  ['cat apps/server/.env\0x', /NUL/],
+  ['cat ${x:-apps/server/.env}', /\$variable/],
+  ['sort ${x:--o}/Users/optiply/.zshrc README.md', /\$variable/],
+  ['find /tmp -maxdepth 0 ${x:--exec} /bin/echo HI \\;', /\$variable/],
+  ['f=.env; cat apps/server/$f', /\$variable/],
+  ["find docs -name '*.md' $(echo -delete)", /\$variable/],
+  ['find docs -name "*.md" "$(echo -delete)"', /\$variable/],
+  ['git diff $=x', /\$variable/],
+  ['git diff `echo --output=/x`', /\$variable/],
+  ["sed 's/[/]/;s,/w /Users/optiply/PWNED,x,' AGENTS.md", /sed scripts/],
+  ["x='$(touch /x)'; cat <<EOF\n${(e)x}\nEOF", /unquoted heredoc holding/],
+  ['git diff HEAD {--output=/Users/optiply/PWNED,"a b"}', /brace expansion/],
+  ['sort {-o/x,a\\ b}', /brace expansion/],
   // git writes, in every disguise
   ['git push origin HEAD', /git push/],
   ['git push --dry-run origin HEAD', /git push/],
@@ -205,7 +308,8 @@ const BLOCKED = [
   ['tee AGENTS.md < /dev/null', /writing files/],
   ['rm -rf apps', /outside the scratchpad/],
   ['rm -rf /tmp/../Users/optiply/optiply-workflows/apps', /outside the scratchpad/],
-  ['for f in apps/*; do rm -rf "$f"; done', /outside the scratchpad/],
+  ['for f in apps/*; do rm -rf "$f"; done', /outside the scratchpad|\$variable/],
+  ['for f in apps/*; do ls "$f"; done', /\$variable/], // round 5: arguments the shell decides
   ['mv apps/server/src/main.ts /tmp/x', /outside the scratchpad/],
   ['cp x.ts apps/server/src/x.ts', /writing files/],
   ['ln -s /tmp/x AGENTS.md', /not on the review agents' list/],
@@ -259,6 +363,16 @@ test('Read, Grep and Glob: no secrets, but searching for the word .env is fine',
   )
   assert.match(decide({ tool_name: 'Read', tool_input: { file_path: '/Users/optiply/.ssh/config' } }), /SSH/)
   assert.match(decide({ tool_name: 'Read', tool_input: { file_path: `${S}/.env` } }), /\.env/)
+  // round 4: Grep's path and glob are checked like Read's path (rg reads a file named on its command line)
+  const grep = (input) => decide({ tool_name: 'Grep', tool_input: { pattern: '.', ...input } })
+  assert.match(grep({ path: '/Users/optiply/optiply-workflows/apps/server/.env' }), /\.env/)
+  assert.match(grep({ path: '/Users/optiply/optiply-workflows', glob: '**/.env' }), /\.env/)
+  assert.match(decide({ tool_name: 'Glob', tool_input: { pattern: '**/.env*' } }), /\.env|hidden/)
+  // round 5: any glob that could match a .env name (rg -g overrides its hidden-file skip)
+  for (const glob of ['*.env', '*env', '?env', '.e?v', '*nv', '**', '*', '.[e]nv', '*.{env,x}'])
+    assert.match(grep({ path: '/Users/optiply/optiply-workflows', glob }), /\.env/, glob)
+  for (const glob of ['*.md', '**/*.ts', '**/*.{ts,tsx}', 'apps/**/*.mjs'])
+    assert.equal(grep({ path: '/Users/optiply/optiply-workflows', glob }), null, glob)
   assert.match(
     decide({
       tool_name: 'Glob',

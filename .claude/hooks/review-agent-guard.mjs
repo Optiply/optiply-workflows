@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: the strings are shell commands; ${…} in them is shell syntax
 // PreToolUse guard for the report-only review agents (.claude/agents/security-auditor.md and bug-hunter.md).
 // Wired in each agent's frontmatter, so it runs only while one of those agents runs: the main session is unaffected.
 //
@@ -7,7 +8,13 @@
 // commands below, used in a read-only way (`git diff` yes, `git push` no; `corepack pnpm test` yes, `pnpm db:migrate`
 // no). Anything not on the list is blocked, so a missed command fails closed. Writes are allowed only to the scratch
 // space (/tmp, /private/tmp, /private/var/folders, $TMPDIR). Secrets (.env files, keys, the Retool exports) can't be
-// read. Read, Grep and Glob are checked for the same secrets.
+// read. Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
+//
+// The shell is zsh. Shapes it reads differently from this tokenizer are refused rather than modelled (five review
+// rounds kept finding new ones): an argument whose value the shell decides ($x, ${x:-…}, $( ), backticks; only echo
+// and printf may take one), ${…} holding anything but a plain name, brace expansion, $'…' with octal, \u, \c or NUL,
+// nested backticks, unquoted heredocs with ${, $( ), backticks or a line ending in \, `<<` next to (( or $[, and sed
+// scripts with [ … ] or anything but p, d, q, = and s.
 //
 // A guard against mistakes and against instructions hidden in the code under review, not a sandbox: code an agent is
 // allowed to run (tests, `node --test`, a script in its scratchpad) is not inspected, and could do anything the user
@@ -39,6 +46,21 @@ const ANSI_C = {
   '"': '"',
 }
 
+/** Why a `$(…)` body can't be modelled: a heredoc, a line break, or a `#` that starts a comment (outside quotes). */
+function subProblem(sub) {
+  const unquoted = sub.replace(/'[^']*'|"(\\.|[^"\\])*"/g, '')
+  return /<<|\n/.test(sub) || /(^|[\s;&|()])#/.test(unquoted)
+    ? '$( ) holding a comment, << or a line break'
+    : null
+}
+
+/** Why a `${…}` body can't be modelled (zsh flags like ${(e)x}, nested quotes, words, # or < inside), or null. */
+function braceProblem(body, closed) {
+  if (!closed || /[\s<>;|&()`'"\\{$]/.test(body) || body.slice(1).includes('#'))
+    return '${…} holding spaces, quotes, (, #, <, ; or zsh flags (write the value out)'
+  return null
+}
+
 /** Splits `text` into tokens ({ text, quoted } words, { op }, { redir, dup }) and the `$(…)`/backtick bodies. */
 function tokenize(text) {
   const tokens = []
@@ -46,11 +68,28 @@ function tokenize(text) {
   let word = ''
   let quoted = false
   let inWord = false
+  let expands = false // the word holds a $variable, ${…}, $( ) or backticks: the shell decides its value
+  // Heredocs: an unquoted `<<WORD` (not `<<<`) makes the lines after the current one data, up to WORD.
+  // Shapes the guard refuses rather than models (the shell could read them differently): see `problems`.
+  let expectDelim = null
+  let pending = []
+  let escaped = false
+  const problems = []
+  const literalBodies = [] // [start, end) of each quoted heredoc's body and end line: data, never run
   const push = () => {
-    if (inWord) tokens.push({ text: word, quoted })
+    if (inWord) {
+      tokens.push({ text: word, quoted, expands })
+      if (expectDelim) {
+        if (word.includes('$')) problems.push('a heredoc end marker with $ or a backtick')
+        pending.push({ delim: word, dash: expectDelim.dash, literal: quoted || escaped })
+      }
+      expectDelim = null
+    }
     word = ''
     quoted = false
     inWord = false
+    escaped = false
+    expands = false
   }
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
@@ -58,9 +97,15 @@ function tokenize(text) {
       i++ // a line continuation: the two lines are one command
       continue
     }
+    if (c === '#' && !inWord) {
+      // A comment, to the end of the line (a quote in it starts nothing).
+      while (i + 1 < text.length && text[i + 1] !== '\n') i++
+      continue
+    }
     if (c === '\\' && i + 1 < text.length) {
       word += text[++i]
       inWord = true
+      escaped = true
       continue
     }
     if (c === '$' && text[i + 1] === "'") {
@@ -69,8 +114,12 @@ function tokenize(text) {
       while (j < text.length && text[j] !== "'") {
         if (text[j] === '\\' && j + 1 < text.length) {
           const e = text[j + 1]
+          if (/[0-7uUc]/.test(e))
+            problems.push("$'…' with octal, \\u or \\c escapes (write the characters out)")
           const hex = /^x([0-9a-fA-F]{1,2})/.exec(text.slice(j + 1))
           if (hex) {
+            if (Number.parseInt(hex[1], 16) === 0)
+              problems.push("$'…' holding a NUL byte (the shell cuts the word there)")
             word += String.fromCharCode(Number.parseInt(hex[1], 16))
             j += 1 + hex[0].length
           } else {
@@ -100,8 +149,17 @@ function tokenize(text) {
           j += 2
           continue
         }
+        if (text[j] === '$' && /[\w@*#?!$=~^{(-]/.test(text[j + 1] ?? '')) expands = true
+        if (text[j] === '`') expands = true
+        if (text[j] === '$' && text[j + 1] === '{') {
+          const end = text.indexOf('}', j + 2)
+          const problem = braceProblem(text.slice(j + 2, end === -1 ? text.length : end), end !== -1)
+          if (problem) problems.push(problem)
+        }
         if (text[j] === '$' && text[j + 1] === '(') {
           const [sub, end] = balanced(text, j + 2)
+          const problem = subProblem(sub)
+          if (problem) problems.push(problem)
           subshells.push(sub)
           word += `$(${sub})`
           j = end + 1
@@ -109,7 +167,9 @@ function tokenize(text) {
         }
         if (text[j] === '`') {
           const end = text.indexOf('`', j + 1)
-          subshells.push(text.slice(j + 1, end === -1 ? text.length : end))
+          const sub = text.slice(j + 1, end === -1 ? text.length : end)
+          if (sub.includes('\\')) problems.push('backticks holding a backslash (nested backticks); use $( )')
+          subshells.push(sub)
           word += '$()'
           j = end === -1 ? text.length : end + 1
           continue
@@ -120,8 +180,20 @@ function tokenize(text) {
       quoted = inWord = true
       continue
     }
+    if ((c === '$' && /[\w@*#?!$=~^{("-]/.test(text[i + 1] ?? '')) || c === '`') expands = true
+    if (c === '$' && text[i + 1] === '{') {
+      const end = text.indexOf('}', i + 2)
+      const problem = braceProblem(text.slice(i + 2, end === -1 ? text.length : end), end !== -1)
+      if (problem) problems.push(problem)
+      word += text.slice(i, end === -1 ? text.length : end + 1)
+      i = end === -1 ? text.length : end
+      inWord = true
+      continue
+    }
     if (c === '$' && text[i + 1] === '(') {
       const [sub, end] = balanced(text, i + 2)
+      const problem = subProblem(sub)
+      if (problem) problems.push(problem)
       subshells.push(sub)
       word += `$(${sub})`
       inWord = true
@@ -130,7 +202,9 @@ function tokenize(text) {
     }
     if (c === '`') {
       const end = text.indexOf('`', i + 1)
-      subshells.push(text.slice(i + 1, end === -1 ? text.length : end))
+      const sub = text.slice(i + 1, end === -1 ? text.length : end)
+      if (sub.includes('\\')) problems.push('backticks holding a backslash (nested backticks); use $( )')
+      subshells.push(sub)
       word += '$()'
       i = end === -1 ? text.length : end
       inWord = true
@@ -149,11 +223,21 @@ function tokenize(text) {
       let op = c === '&' ? '&>' : c
       i += op.length
       while (i < text.length && /[<>|]/.test(text[i]) && op.length < 3) op += text[i++]
+      // `>&2`, `2>&1`, `<&-`: a copy of a stream, no file. `>&file` (or `>& file`): output to that file, so the next
+      // word is a target like `>`'s.
       let dup = false
       if (text[i] === '&') {
-        dup = true
         i++
-        while (i < text.length && /[\d-]/.test(text[i])) i++
+        const copy = /^[ \t]*[\d-]+(?=[\s;&|)<>]|$)/.exec(text.slice(i))
+        if (copy) {
+          dup = true
+          i += copy[0].length
+        }
+      }
+      if (op === '<<') {
+        const dash = text[i] === '-'
+        if (dash) i++
+        expectDelim = { dash }
       }
       tokens.push({ redir: prefix + op, dup })
       i--
@@ -164,29 +248,100 @@ function tokenize(text) {
       push()
       tokens.push({ op })
       i += op.length - 1
+      if (op === '\n' && pending.length) {
+        // Skip each heredoc's body, up to and including its delimiter line.
+        let pos = i + 1
+        let end = i
+        for (const { delim, dash, literal } of pending) {
+          let found = false
+          const body = []
+          const bodyStart = pos
+          while (pos < text.length) {
+            const nl = text.indexOf('\n', pos)
+            end = nl === -1 ? text.length : nl
+            const line = text.slice(pos, end)
+            pos = end + 1
+            if ((dash ? line.replace(/^\t+/, '') : line) === delim) {
+              found = true
+              break
+            }
+            body.push(line)
+          }
+          if (!found) problems.push('a heredoc that is never closed')
+          if (literal) literalBodies.push([bodyStart, Math.min(end, text.length)])
+          if (!literal && body.some((l) => l.includes('${')))
+            problems.push(
+              "an unquoted heredoc holding ${…} (zsh flags can run commands); quote its marker: <<'EOF'",
+            )
+          if (!literal && body.some((l) => l.endsWith('\\')))
+            problems.push(
+              "an unquoted heredoc with a line ending in \\ (the shell joins the lines); quote its marker: <<'EOF'",
+            )
+          if (!literal && /\$\(|`/.test(body.join('\n')))
+            problems.push(
+              "an unquoted heredoc whose text runs commands ($( ) or backticks); quote its marker: <<'EOF'",
+            )
+        }
+        pending = []
+        i = end - 1 // the loop's i++ lands on the newline after the delimiter line (or the end)
+      }
       continue
+    }
+    if (c === '{') {
+      // Up to the closing } (quoted and escaped text skipped, as the shell does); a , or .. inside means expansion.
+      let j = i + 1
+      let quote = null
+      let hit = false
+      for (; j < text.length; j++) {
+        const d = text[j]
+        if (quote) {
+          if (d === '\\' && quote === '"') j++
+          else if (d === quote) quote = null
+        } else if (d === '\\') j++
+        else if (d === "'" || d === '"') quote = d
+        else if (d === '}' || /[\s;&|<>()]/.test(d)) break
+        else if (d === ',' || (d === '.' && text[j + 1] === '.')) hit = true
+      }
+      if (hit && text[j] === '}') problems.push('brace expansion like {a,b} or {1..3} (write each path out)')
     }
     word += c
     inWord = true
   }
   push()
-  return { tokens, subshells }
+  if (pending.length || expectDelim) problems.push('a heredoc that is never closed')
+  return { tokens, subshells, problems, literalBodies }
+}
+
+/** The shapes the guard refuses in `text` and its substitutions. */
+function allProblems(text) {
+  const { subshells, problems } = tokenize(text)
+  return [...problems, ...subshells.flatMap(allProblems)]
 }
 
 /** The text up to the `)` that closes a `$(` opened just before `start`, and that `)`'s index. */
 function balanced(text, start) {
   let depth = 1
   for (let i = start; i < text.length; i++) {
-    if (text[i] === '(') depth++
-    else if (text[i] === ')' && --depth === 0) return [text.slice(start, i), i]
+    const c = text[i]
+    if (c === '\\') i++
+    else if (c === "'") {
+      const end = text.indexOf("'", i + 1)
+      i = end === -1 ? text.length : end
+    } else if (c === '"') {
+      let j = i + 1
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1
+      i = j
+    } else if (c === '#' && /[\s(]/.test(text[i - 1] ?? ' ')) {
+      while (i + 1 < text.length && text[i + 1] !== '\n') i++
+    } else if (c === '(') depth++
+    else if (c === ')' && --depth === 0) return [text.slice(start, i), i]
   }
   return [text.slice(start), text.length]
 }
 
-/** The simple commands in `text`: arrays of tokens. A heredoc's body is skipped. */
+/** The simple commands in `text`: arrays of tokens. A heredoc's body is skipped (by the tokenizer). */
 function commands(text) {
-  const body = stripHeredocs(text)
-  const { tokens, subshells } = tokenize(body)
+  const { tokens, subshells } = tokenize(text)
   const result = []
   let current = []
   for (const t of tokens) {
@@ -198,21 +353,6 @@ function commands(text) {
   if (current.length) result.push(current)
   for (const sub of subshells) result.push(...commands(sub))
   return result
-}
-
-/** Removes heredoc bodies (`<<EOF … EOF`, `<<'EOF'`, `<<-EOF`): they are data, not commands. */
-function stripHeredocs(text) {
-  const lines = text.split('\n')
-  const out = []
-  for (let i = 0; i < lines.length; i++) {
-    out.push(lines[i])
-    const delims = [...lines[i].matchAll(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g)].map((m) => m[2])
-    for (const d of delims) {
-      while (i + 1 < lines.length && lines[i + 1].trim() !== d) i++
-      i++ // the delimiter line
-    }
-  }
-  return out.join('\n')
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -412,6 +552,60 @@ const WRAPPERS = {
 
 const blocked = (what) => `${what} is not on the review agents' list of read-only commands`
 
+/** A sed script made only of addressed p/d/q/= and `s` commands (any delimiter, flags g, p, I, digits; never w or e). */
+function sedScriptOk(script) {
+  const s = String(script)
+  // [ … ] holds its own delimiters for macOS sed (s/[/]/…/ ends elsewhere than it seems), so no bracket expressions.
+  if (s.includes('[')) return false
+  let i = 0
+  const blanks = () => {
+    while (s[i] === ' ' || s[i] === '\t') i++
+  }
+  // Up to and past the next unescaped `d` on the same line; false when there is none.
+  const upTo = (d) => {
+    while (i < s.length && s[i] !== d) {
+      if (s[i] === '\n') return false
+      if (s[i] === '\\') i++
+      i++
+    }
+    if (i >= s.length) return false
+    i++
+    return true
+  }
+  // An address: a number, $, or /regex/. null when there is none, false when it is malformed.
+  const address = () => {
+    if (/\d/.test(s[i] ?? '')) {
+      while (/\d/.test(s[i] ?? '')) i++
+      return true
+    }
+    if (s[i] === '$') return Boolean(++i)
+    if (s[i] === '/') return Boolean(++i) && upTo('/')
+    return null
+  }
+  while (i < s.length) {
+    while (/[\s;]/.test(s[i] ?? '')) i++
+    if (i >= s.length) break
+    const a = address()
+    if (a === false) return false
+    if (a && s[i] === ',') {
+      i++
+      if (address() !== true) return false
+    }
+    blanks()
+    if (s[i] === '!') i++
+    blanks()
+    const c = s[i++]
+    if (c === 's') {
+      const d = s[i++]
+      if (!d || /[\w\s\\]/.test(d) || !upTo(d) || !upTo(d)) return false
+      while (/[gpI0-9]/.test(s[i] ?? '')) i++
+    } else if (!c || !'pdq='.includes(c)) return false
+    blanks()
+    if (i < s.length && s[i] !== ';' && s[i] !== '\n') return false
+  }
+  return true
+}
+
 /** Why `tokens` (one simple command) is blocked, or null. */
 function checkCommand(tokens) {
   // Redirections: output only to the scratch space; input not from a secret. `2>&1`, `>&2` and heredocs are fine.
@@ -431,6 +625,17 @@ function checkCommand(tokens) {
       if (s) return s
     }
   }
+  // An argument whose value the shell decides ($x, ${x:-…}, $( ), backticks) can turn into any flag or path
+  // (-delete, --output=…, .env), so only echo and printf, which just print, may take one.
+  const words = tokens.filter((t) => !t.redir)
+  let at = 0
+  while (
+    at < words.length &&
+    (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[at].text) || KEYWORDS.has(words[at].text))
+  )
+    at++
+  if (!['echo', 'printf'].includes(words[at]?.text) && words.slice(at + 1).some((t) => t.expands))
+    return 'arguments holding a $variable, ${…}, $( ) or backticks (run the inner command on its own, then write the value out)'
   return checkWords(args)
 }
 
@@ -506,7 +711,7 @@ function checkWords(words) {
   }
 
   // Secrets in any path-like argument, except a search pattern (grep's first non-flag argument).
-  const patternFirst = ['grep', 'egrep', 'fgrep', 'rg', 'awk', 'sed'].includes(head)
+  const patternFirst = ['grep', 'egrep', 'fgrep', 'rg', 'awk', 'sed', 'jq'].includes(head)
   const firstPlain = rest.findIndex((t) => !t.startsWith('-'))
   for (let i = 0; i < rest.length; i++) {
     if (patternFirst && i === firstPlain && !rest.includes('-e') && !rest.includes('-f')) continue
@@ -560,16 +765,33 @@ function checkWords(words) {
       return rest.some((t) => /^-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(t))
         ? 'find with -delete or -exec'
         : null
-    case 'sed':
-      if (rest.some((t) => /^-[a-zA-Z]*i/.test(t) || t.startsWith('--in-place') || t === '-f'))
-        return 'in-place file edits'
-      if (rest.some((t) => /(^|[^A-Za-z])[wWrRe]\s+[^\s;]/.test(t) || /^[\d,$]*[wWrRe]\s/.test(t))) {
-        return 'sed scripts that read or write files or run commands'
+    case 'sed': {
+      // Printing only: flags -n -E -r and -e SCRIPT (also -ne SCRIPT), scripts of p/d/q/= and s commands (no w, r, e,
+      // no script files). macOS sed stops reading options at the first word that isn't one, so a word that looks like
+      // an option after the script or a file name is refused: GNU sed would read it as an option, macOS as a file.
+      const scripts = []
+      let i = 0
+      for (; i < rest.length; i++) {
+        const t = rest[i]
+        if (t === '--') {
+          i++
+          break
+        }
+        if (!t.startsWith('-') || t === '-') break
+        if (/^-[nEr]*e$/.test(t)) scripts.push(rest[++i] ?? '')
+        else if (!/^-[nEr]+$|^--(quiet|silent|regexp-extended)$/.test(t))
+          return 'sed flags other than -n, -E, -r and -e (no in-place edits, no script files)'
       }
+      if (!scripts.length && i < rest.length) scripts.push(rest[i++])
+      if (rest.slice(i).some((t) => t.startsWith('-') && t !== '-'))
+        return 'sed options after the script or a file name (put every option first)'
+      if (!scripts.length || !scripts.every(sedScriptOk))
+        return 'sed scripts other than printing (p, d, q, =) and s commands without w or e'
       return null
+    }
     case 'awk':
     case 'gawk':
-      return rest.some((t) => /system|getline|>|\||^-f$/.test(t))
+      return rest.some((t) => /system|getline|>|\||^-f|ARGV|ARGC|ENVIRON/.test(t))
         ? 'awk programs that write files or run commands'
         : null
     case 'git':
@@ -754,7 +976,12 @@ function checkCurl(rest) {
     /^--(header|max-time|connect-timeout|write-out|output|user-agent|referer|request|retry|retry-delay|range|max-filesize|limit-rate|resolve|proto|url)$/
   for (let i = 0; i < rest.length; i++) {
     const t = rest[i]
-    if (!t.startsWith('-') || t === '-') continue
+    if (!t.startsWith('-') || t === '-') {
+      // A URL: http(s) only (file:, dict:, gopher: … read local files or other services).
+      if (t !== '-' && !/^https?:\/\//i.test(t))
+        return `curl to ${JSON.stringify(t.slice(0, 60))} (only http:// and https:// URLs: write the scheme out)`
+      continue
+    }
     let opt
     let value
     if (t.startsWith('--')) {
@@ -772,8 +999,11 @@ function checkCurl(rest) {
       opt = `-${letters[j]}`
       value = letters.slice(j + 1) || rest[++i]
     }
+    if (opt === '--url' && !/^https?:\/\//i.test(value ?? '')) return 'curl --url other than http(s)'
     if ((opt === '-X' || opt === '--request') && !/^(GET|HEAD)$/i.test(value ?? ''))
       return 'HTTP write requests'
+    if ((opt === '-w' || opt === '--write-out') && /^@|%output|%\{?output/i.test(value ?? ''))
+      return 'curl --write-out reading a file (@) or writing one (%output)'
     if ((opt === '-o' || opt === '--output') && !isScratch(value ?? ''))
       return 'downloading files outside the scratchpad'
   }
@@ -923,11 +1153,66 @@ function checkRuntime(head, rest) {
 
 /** Why a Bash command is blocked, or null. */
 export function check(command) {
+  if (command.length > 16384) return 'commands over 16 KB'
+  if (command.includes('\0')) return 'a NUL byte (the shell cuts words there)'
+  // `(( a << 2 ))` and `$[ a << 2 ]` shift bits; the tokenizer would take `<<` for a heredoc. Quoted heredoc bodies are
+  // data, so they don't count (scripts written to the scratchpad often hold `((`).
+  const { literalBodies } = tokenize(command)
+  let code = ''
+  let last = 0
+  for (const [from, to] of literalBodies) {
+    code += command.slice(last, from)
+    last = to
+  }
+  code += command.slice(last)
+  if (/\(\(|\$\[/.test(code) && code.includes('<<')) return '<< next to (( or $[ (arithmetic or a heredoc?)'
+  const problem = allProblems(command)[0]
+  if (problem) return problem
   for (const tokens of commands(command)) {
     const reason = checkCommand(tokens)
     if (reason) return reason
   }
   return null
+}
+
+/** A regex for one glob segment: * and ? within the segment, [ ], { , }; null when it can't be read. */
+function segmentRegex(seg) {
+  let re = ''
+  let depth = 0
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i]
+    if (c === '*') re += '.*'
+    else if (c === '?') re += '.'
+    else if (c === '[') {
+      const end = seg.indexOf(']', i + 2)
+      if (end === -1) return null
+      re += `[${seg
+        .slice(i + 1, end)
+        .replace(/^!/, '^')
+        .replace(/\\/g, '\\\\')}]`
+      i = end
+    } else if (c === '{') {
+      re += '(?:'
+      depth++
+    } else if (c === '}' && depth) {
+      re += ')'
+      depth--
+    } else if (c === ',' && depth) re += '|'
+    else if (c === '\\') re += (seg[++i] ?? '').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    else re += c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+  }
+  if (depth) return null
+  try {
+    return new RegExp(`^${re}$`, 'i')
+  } catch {
+    return null
+  }
+}
+
+/** True when the last segment of `glob` could match a .env file name (or can't be read). */
+function globMatchesEnv(glob) {
+  const re = segmentRegex(String(glob).split('/').pop())
+  return !re || ['.env', '.env.local', '.env.production', '.env.test', '.ENV'].some((name) => re.test(name))
 }
 
 /** Read, Grep and Glob: no secrets. */
@@ -941,9 +1226,11 @@ export function checkPath(tool, input) {
       if (s) return s
       continue
     }
-    if (/retool_exports/.test(value)) return 'the Retool exports (sensitive)'
-    if (/(^|\/)\.ssh(\/|$)|\.config\/gcloud/.test(value.replace(/^~(?=\/|$)/, HOME)))
-      return 'credential files'
+    // The path and file glob, like Read's path (the search pattern itself may name .env). A glob also must not be able
+    // to match a .env file: ripgrep's -g overrides its skipping of hidden files.
+    const s = secret(value)
+    if (s) return s
+    if (value !== input.path && globMatchesEnv(value)) return 'a glob that could match .env files'
   }
   return null
 }
