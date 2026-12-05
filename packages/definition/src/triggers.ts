@@ -278,18 +278,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /**
  * What a run's `startTrigger.data` is. Normally the data the run came with (a webhook's body, a schedule's
  * `{ scheduledFor, schedule }`, the editor's test input). With `testInputAsDefault` on, the test input fills in what
- * the run didn't bring: two objects merge one level deep, the run's own keys winning; a run with no data (null)
- * gets the test input whole; anything else (an array or text body, a test input that isn't an object) stays as the
+ * the run didn't bring: two objects merge one level deep, the run's own keys winning; a run with no data (null, or an
+ * empty text body) gets the test input whole; anything else (an array or text body, a test input that isn't an object) stays as the
  * run brought it.
  */
 export function startTriggerData(
-  config: { testInput?: unknown; testInputAsDefault?: true } | undefined,
+  config: { testInput?: unknown; testInputAsDefault?: boolean } | undefined,
   incoming: unknown,
 ): unknown {
   const data = incoming ?? null
   const defaults = config?.testInputAsDefault ? (config.testInput ?? null) : null
   if (defaults === null) return data
-  if (data === null) return defaults
+  // An empty text body (a webhook sent without JSON) brought no data either.
+  if (data === null || data === '') return defaults
   if (isPlainObject(defaults) && isPlainObject(data)) return { ...defaults, ...data }
   return data
 }

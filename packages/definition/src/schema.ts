@@ -114,9 +114,9 @@ export const startTriggerBlockSchema = z.strictObject({
       testInput: z.json().optional(),
       /**
        * Also every other run's defaults (schedules, webhooks, apps, other workflows): see `startTriggerData`. Off
-       * (absent) by default, so a test input never reaches those runs unless asked.
+       * (absent, or false in a hand-edited file) by default, so a test input never reaches those runs unless asked.
        */
-      testInputAsDefault: z.literal(true).optional(),
+      testInputAsDefault: z.boolean().optional(),
     })
     .optional(),
 })

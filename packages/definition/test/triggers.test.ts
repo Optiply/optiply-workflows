@@ -207,6 +207,8 @@ describe('startTriggerData', () => {
   it('gives a run without data the test input whole, and leaves other shapes alone', () => {
     expect(startTriggerData(on, null)).toEqual(testInput)
     expect(startTriggerData(on, undefined)).toEqual(testInput)
+    expect(startTriggerData(on, '')).toEqual(testInput)
+    expect(startTriggerData({ testInput, testInputAsDefault: false }, null)).toBeNull()
     expect(startTriggerData(on, 'plain text')).toBe('plain text')
     expect(startTriggerData(on, [1, 2])).toEqual([1, 2])
     expect(startTriggerData({ testInput: [1], testInputAsDefault: true }, { a: 1 })).toEqual({ a: 1 })

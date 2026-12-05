@@ -46,6 +46,9 @@ test('the test input as defaults, and renaming from the breadcrumb', async ({ pa
     await crumbs.getByLabel('Name').fill('Throwaway')
     await crumbs.getByLabel('Name').press('Escape')
     await expect(crumbs.getByRole('button', { name: slug })).toBeVisible()
+    // Nothing was saved: not even by the blur as the field went.
+    await page.waitForTimeout(500)
+    expect((await get()).name).toBe(slug)
 
     await crumbs.getByRole('button', { name: slug }).click()
     await crumbs.getByLabel('Name').fill('Renamed workflow')
