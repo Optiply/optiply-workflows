@@ -2009,6 +2009,46 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 71 (2026-12-05): corpus migration, Retool workflows rebuilt as drafts in production (no code)
+
+The user asked to migrate the **221 Active Retool workflows** exported to `~/Desktop/corpus` into the production app,
+one folder per webshop handle, built on the **Optiply SDK + the data platform** (`google_bigquery`), plus app
+resources (`optiply_db` run log, `sendgrid`, `google_sheets`). Work went through Claude in Chrome calling the app's
+tRPC (`workflows.create` / `saveDraft`, `folders.create`, `resources.run` for reads). No repo change.
+
+**Hard rules (the user's):** only reads, row counts and SDK `dry_run` may run; **never run or test a write, update or
+delete** (SDK loops, `last_date_sync` updates, run-log inserts, emails, outside APIs): the user tests them all at the
+end. Every workflow stays an **unpublished draft with its schedule off**. Remote ids (coupling links) come from
+`buy_order_metadata.remote_id` / `webshop_product_metadata.remote_id`, empty today: the team fills them later.
+Outside APIs (Picqer, Exact, Shopify, Returnista…) use the built-in `rest_api` / `graphql` blocks, built like Retool,
+never run; Retool functions become definition `functions` (`await f(a, b)` from code); Python steps are code blocks
+with `language: 'python'`.
+
+1. **26 drafts** built and hash-checked (sorted-key sha256 of the definition, checked in the browser before create):
+   update min stock (ud-autoparts pilot), buy order notes ×4 (getwellis, aldorautomotive, 4phones, 4phones-old) + binqer
+   (Exact via the app's `hotglue` resource), ignore ×4 + lightexpert (Picqer) + cleannutrition (Shopify GraphQL),
+   manual service level ×6, min stock mamaloes, supplier price 4phones, send custom data (email) ×6 (grovet,
+   technea-inv, dartshopper, ledloket, boozyshop low margin, lightexpert).
+2. **9 parked** (doc table "Parked workflows"), e.g. visdeal (stale copy would un-ignore 111,691 products), drogist
+   supplier products (empty free stock shows as 0), nestinox (no plain "complete" in the SDK), logistiekconcurrent
+   (83,605-row CSV, too heavy for the 1 GB VM).
+3. **Where it's recorded:** the Claude Doc "Corpus migration: status and open points"
+   (https://claude.ai/artifact/963GoL1xfgd2nHPA7ehZFc, updated after every workflow: drafts table, check before testing,
+   parked, before publishing) and the detailed log `~/Desktop/corpus-migration-progress.md` (ids, hashes, mappings,
+   supplier id → uuid lookups). Builders in `~/Desktop/corpus-migration/` (`lib.mjs`, `product_rules.build.mjs`,
+   `send_custom_data.build.mjs`, one per outside-API workflow).
+4. **First-run warnings for the user's test** (in the doc): plein would set level 0 on 8,439 products and
+   drogisterijweb 60 on 1,161 (Retool isn't taking effect today); travelbags un-ignores 2,241 on phase-out days (as
+   Retool); the SupplierProductService body shape is unconfirmed; the `sendgrid` resource has **no API key in
+   production** and every email test sends a real email; numeric ids in CSV first columns are uuids now.
+5. **Found on the way:** the app's `optiply_public_api` resource returns **HTTP 401 invalid_token** in production;
+   the SDK refuses destructive calls (by setup); code blocks have **no `setTimeout`**; reading `optiply_production`
+   from the session was blocked by the permission check (not retried).
+6. **Waiting on the user:** (a) copy cleannutrition's hardcoded Shopify token (in the Retool export) into its draft, as
+   decided for Returnista? Left empty for now; (b) return_sales_travelbags (Returnista, fixed buy order 2468903 with
+   numeric ids and line deletes): build like Retool on `optiply_production` + `optiply_public_api`, or data platform +
+   SDK with uuids? Rotate the Returnista token either way. Also a question about plein and drogisterijweb.
+
 ## 14. Session 70 (2026-12-05): the cloud security checker agent; review guard hardening (PR #34)
 
 The user asked to check the Google Cloud security alerts, then for "an agent that checks these alerts and fixes them
@@ -3358,6 +3398,14 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 71 (2026-12-05):** the corpus migration (§14 "Session 71"). No code; nothing deployed.
+- **26 drafts + 9 parked** in production, all unpublished with schedules off; status in the Claude Doc
+  (963GoL1xfgd2nHPA7ehZFc) and `~/Desktop/corpus-migration-progress.md`.
+- **Ask the user first:** the Shopify token for cleannutrition, and how to build Returnista (§14 "Session 71", item 6).
+- **Next:** lightexpert_87 (Picqer + Python), the other outside-API exports, then the email family's multi-email ones
+  (boozyshop, drogisterijweb, rhodos, tiflabs, travelbags). Only reads may run; update the doc after each workflow.
+- **Before the user's write tests:** set the SendGrid API key and refresh the Public API token in production.
 
 **Session 70 (2026-12-05):** the cloud security checker agent and the review guard hardening (§14 "Session 70").
 - **PR #34 merged as `49078b7`** (CI green). It changes only `.claude/`, `docs/` and `AGENTS.md`, so nothing in
