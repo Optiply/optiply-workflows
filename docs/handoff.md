@@ -2057,7 +2057,8 @@ and **deployed by hand**: **production runs `12bc028`, rollback `ea5bfe1`** (the
 9. **The specialist folder** (`~/Desktop/optiply-specialist-project`): 10 copied from `main` again; 00 (a
    Retool-differences bullet) and 01 §1 (a dated line) updated by hand. The other copies matched `main` and the SDK
    repo. The user re-uploaded 00, 01 and 10, but that 10 was the old guide (copied from `origin/main` before the
-   guide commit reached it, see item 10). Copied again from `71c054b`: **the user re-uploads 10 once more.**
+   guide commit reached it, see item 10). Copied again from `71c054b` and **re-uploaded the same
+   day: the Project matches the folder.**
 10. **A slip, put right:** at 14:37 another session switched this shared checkout to its own branch
     `feat/cloud-security-agent` (its uncommitted work: the cloud-security-checker agent and guard, `AGENTS.md`,
     `docs/runbooks/cloud-security.md`). My three docs commits after that landed on that branch, and
@@ -3336,8 +3337,8 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **A workflow is renamed by clicking its name in the editor's breadcrumb.**
 - **Old images removed:** the VM and the registry keep only `12bc028` and `ea5bfe1`. Watch the new connectors
   Postgres timeout flake.
-- **User guide** updated for both features. **The specialist folder** too: 00 and 01 are uploaded; **10 needs one
-  more upload** (the first one was the old guide).
+- **User guide** updated for both features. **The specialist folder** too: 00, 01 and 10 uploaded (10 twice, the
+  first was the old guide), so the Project matches the folder.
 - **Another session's branch** `feat/cloud-security-agent` (unpushed, uncommitted work: the cloud-security-checker
   agent) is checked out in the shared checkout, and it still holds three of my docs commits (§14 "Session 69"
   item 10).
