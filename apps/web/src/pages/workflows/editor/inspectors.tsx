@@ -26,7 +26,7 @@ import { GraphqlApiTargetFields } from '@/components/graphql-api-target'
 import { type MultipartPart, MultipartParts } from '@/components/multipart-parts'
 import { OpenApiQueryForm } from '@/components/openapi-query'
 import { SqlSchemaPanel } from '@/components/sql-schema-panel'
-import { Button, Field, Input, Select, Textarea } from '@/components/ui'
+import { Button, Checkbox, Field, Input, Select, Textarea } from '@/components/ui'
 import { useGraphqlApiSchema, useGraphqlSchema } from '@/lib/graphql-schema'
 import { useOpenApiOperations } from '@/lib/openapi-operations'
 import { defaultQuery, type QueryKind, queryKind } from '@/lib/resource-types'
@@ -338,6 +338,7 @@ function TypeForm({ block, ctx }: { block: Block; ctx: FormContext }) {
 
 function StartTriggerForm({ block, ctx }: { block: BlockOf<'startTrigger'>; ctx: FormContext }) {
   const stored = block.config?.testInput
+  const asDefault = block.config?.testInputAsDefault === true
   const [text, setText] = useState(() => (stored === undefined ? '' : JSON.stringify(stored, null, 2)))
   const [invalid, setInvalid] = useState(false)
   return (
@@ -347,6 +348,8 @@ function StartTriggerForm({ block, ctx }: { block: BlockOf<'startTrigger'>; ctx:
         hint={
           invalid ? (
             <span className="text-danger">Not valid JSON yet; the last valid input is kept.</span>
+          ) : asDefault ? (
+            'JSON the Run button sends as startTrigger.data, and the defaults every other run starts from.'
           ) : (
             'JSON the Run button sends as startTrigger.data.'
           )
@@ -361,15 +364,34 @@ function StartTriggerForm({ block, ctx }: { block: BlockOf<'startTrigger'>; ctx:
             setText(next)
             if (!next.trim()) {
               setInvalid(false)
-              return updateBlock<BlockOf<'startTrigger'>>(block.name, (b) => ({ ...b, config: {} }))
+              return updateBlock<BlockOf<'startTrigger'>>(block.name, (b) => ({
+                ...b,
+                config: b.config?.testInputAsDefault ? { testInputAsDefault: true } : {},
+              }))
             }
             try {
               const testInput = JSON.parse(next)
               setInvalid(false)
-              updateBlock<BlockOf<'startTrigger'>>(block.name, (b) => ({ ...b, config: { testInput } }))
+              updateBlock<BlockOf<'startTrigger'>>(block.name, (b) => ({
+                ...b,
+                config: { ...b.config, testInput },
+              }))
             } catch {
               setInvalid(true)
             }
+          }}
+        />
+        <Checkbox
+          className="mt-2"
+          label="Also use as defaults in scheduled, webhook and other runs"
+          title="Runs that don't come from the Run button get these values for the keys their own data leaves out (a webhook body's keys win), or the whole input when they bring no data."
+          checked={asDefault}
+          onChange={(e) => {
+            const on = e.target.checked
+            updateBlock<BlockOf<'startTrigger'>>(block.name, (b) => {
+              const { testInputAsDefault: _, ...rest } = b.config ?? {}
+              return { ...b, config: on ? { ...rest, testInputAsDefault: true } : rest }
+            })
           }}
         />
       </EditorField>

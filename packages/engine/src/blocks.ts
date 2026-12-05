@@ -7,6 +7,7 @@ import {
   type LibraryReference,
   libraryScope,
   MAX_WAIT_MS,
+  startTriggerData,
   taskOutcomes,
 } from '@ow/definition'
 import {
@@ -114,9 +115,9 @@ export interface Suspension extends WaitState {
 type Executor<T extends Block['type']> = (block: BlockOf<T>, ctx: BlockContext) => Promise<BlockOutput>
 
 const executors: { [T in Block['type']]: Executor<T> } = {
-  async startTrigger(_block, { input }) {
+  async startTrigger(block, { input }) {
     return {
-      data: input.data ?? null,
+      data: startTriggerData(block.config, input.data),
       metadata: {
         headers: input.headers ?? {},
         pathParams: input.pathParams ?? {},

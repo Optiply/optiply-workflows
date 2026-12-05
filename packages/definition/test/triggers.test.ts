@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { matchWebhookAlias, nextScheduleFire, parseWebhookAlias, validateDefinition } from '../src'
+import {
+  matchWebhookAlias,
+  nextScheduleFire,
+  parseWebhookAlias,
+  startTriggerData,
+  validateDefinition,
+} from '../src'
 import { start, wf } from './helpers'
 
 describe('parseWebhookAlias', () => {
@@ -175,5 +181,35 @@ describe('validateDefinition: triggers', () => {
         wf([start], [], { triggers: { sqs: [{ name: 'a', enabled: true, resource: 'q', queue: 'q' }] } }),
       ).diagnostics,
     ).toMatchObject([{ code: 'schema', path: ['triggers'] }])
+  })
+})
+
+describe('startTriggerData', () => {
+  const testInput = { webshopId: 1457, webshopHandle: 'mitari' }
+  const on = { testInput, testInputAsDefault: true as const }
+
+  it("keeps the run's own data while the switch is off", () => {
+    expect(startTriggerData({ testInput }, { scheduledFor: 'x' })).toEqual({ scheduledFor: 'x' })
+    expect(startTriggerData({ testInput }, undefined)).toBeNull()
+    expect(startTriggerData(undefined, { a: 1 })).toEqual({ a: 1 })
+  })
+
+  it("fills in the test input under the run's data when on, the run's keys winning", () => {
+    expect(startTriggerData(on, { scheduledFor: 'x', schedule: 'daily' })).toEqual({
+      webshopId: 1457,
+      webshopHandle: 'mitari',
+      scheduledFor: 'x',
+      schedule: 'daily',
+    })
+    expect(startTriggerData(on, { webshopId: 99 })).toEqual({ webshopId: 99, webshopHandle: 'mitari' })
+  })
+
+  it('gives a run without data the test input whole, and leaves other shapes alone', () => {
+    expect(startTriggerData(on, null)).toEqual(testInput)
+    expect(startTriggerData(on, undefined)).toEqual(testInput)
+    expect(startTriggerData(on, 'plain text')).toBe('plain text')
+    expect(startTriggerData(on, [1, 2])).toEqual([1, 2])
+    expect(startTriggerData({ testInput: [1], testInputAsDefault: true }, { a: 1 })).toEqual({ a: 1 })
+    expect(startTriggerData({ testInputAsDefault: true }, { a: 1 })).toEqual({ a: 1 })
   })
 })
