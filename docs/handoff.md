@@ -2050,6 +2050,22 @@ and **deployed by hand**: **production runs `12bc028`, rollback `ea5bfe1`** (the
    `7704ee9`, `cfe30fa` and `dec8b8b` from the VM (disk 49% → 32%), `7704ee9` and `cfe30fa` from the registry (all
    five images). Both keep only `12bc028` and `ea5bfe1`. Health 200 after.
 
+8. **The user guide** (`docs/manuals/user-guide.md`, docs only): PR #33 hadn't updated it. Now §4.3 covers clicking
+   the name to rename, and §4.5 says what `startTrigger.data` holds for a schedule. §4.9 has "The test input as
+   defaults for every run" (a table per kind of run, the public-webhook caution, the "run input" label), and §4.16
+   gets "Renaming".
+9. **The specialist folder** (`~/Desktop/optiply-specialist-project`): 10 copied from `main` again; 00 (a
+   Retool-differences bullet) and 01 §1 (a dated line) updated by hand. The other copies matched `main` and the SDK
+   repo. **The user re-uploaded 00, 01 and 10 the same day: the Project matches the folder.**
+10. **A slip, put right:** at 14:37 another session switched this shared checkout to its own branch
+    `feat/cloud-security-agent` (its uncommitted work: the cloud-security-checker agent and guard, `AGENTS.md`,
+    `docs/runbooks/cloud-security.md`). My three docs commits after that landed on that branch, and
+    `git push origin main` pushed nothing. They were cherry-picked onto `main` from a separate worktree and pushed
+    with this commit. The originals (`76c3cdf`, `7bc0554`, `133f54d`) are still on the unpushed
+    `feat/cloud-security-agent`, so that branch's PR would carry them as duplicate changes, which merge cleanly. Its
+    owner can drop them with `git rebase --onto 12bc028 133f54d`. **Before committing, check `git branch
+    --show-current`:** sessions share one checkout.
+
 ## 14. Session 68 (2026-12-03): the refresh check, PR #27's follow-ups, npm in nsjail
 
 The user's list from the end of session 67, in order. Two PRs, both merged by me on the user's word: **PR #29**
@@ -3319,6 +3335,11 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 - **A workflow is renamed by clicking its name in the editor's breadcrumb.**
 - **Old images removed:** the VM and the registry keep only `12bc028` and `ea5bfe1`. Watch the new connectors
   Postgres timeout flake.
+- **User guide** updated for both features. **The specialist folder** too: 00, 01 and 10 re-uploaded, so the Project
+  matches the folder.
+- **Another session's branch** `feat/cloud-security-agent` (unpushed, uncommitted work: the cloud-security-checker
+  agent) is checked out in the shared checkout, and it still holds three of my docs commits (§14 "Session 69"
+  item 10).
 - **Still open, the user's:** the items listed under session 68 below.
 
 Ask what's next.
