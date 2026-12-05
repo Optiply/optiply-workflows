@@ -403,6 +403,8 @@ After importing:
 
 **The top bar**, from left to right:
 
+- the workflow's **name** (click it to rename the workflow: type the new name, then **Enter** to save or **Escape**
+  to keep the old one; not on a workflow kept in Git, whose name changes on a branch);
 - the slug and the **save status**. Editing is saved automatically: **Saving…**, **Saved**, and
   **Offline: changes will sync** when your connection drops;
 - the avatars of other people in the editor;
@@ -620,7 +622,7 @@ Blocks reach each other's results by name. A block can only read blocks **before
 
 | Name | What it holds |
 |---|---|
-| `startTrigger.data` | The input: the webhook body, the test input, or the input from an app or another workflow |
+| `startTrigger.data` | The input: the webhook body, the test input, a schedule's `scheduledFor` and `schedule`, or the input from an app or another workflow (with the test input filled in when it's used as defaults, see 4.9) |
 | `startTrigger.headers` | The webhook request's headers |
 | `startTrigger.pathParams` | Values from `:name` parts of the webhook alias |
 | `startTrigger.urlParams` | The webhook URL's query parameters |
@@ -693,6 +695,22 @@ contain Response, Wait, User task or Error handler blocks.
 1. Click the start trigger and fill in its **Test input**: the JSON that the Run button sends as `startTrigger.data`.
 2. Choose the **Environment** in the top bar.
 3. Click **Run**. The draft is saved and run.
+
+**The test input as defaults for every run.** Normally the test input is only for the Run button: a schedule, a
+webhook, an app or another workflow brings its own data. Tick **Also use as defaults in scheduled, webhook and other
+runs** under the test input to make it their starting point too (publish for it to reach live runs):
+
+| The run brings | `startTrigger.data` becomes |
+|---|---|
+| A schedule's `{ scheduledFor, schedule }` | The test input plus `scheduledFor` and `schedule` |
+| A webhook body such as `{ "webshopId": 99 }` | The test input with the body's values on top (the body wins) |
+| Nothing (an empty webhook, an app or workflow call without input) | The test input |
+| A list or plain text | What it brought, unchanged |
+
+It's off by default. Don't use it on a public webhook for values that must be trusted (an account, a "dry run" switch):
+anyone calling the webhook with an empty body runs with them. The run panel's **Inputs** tab for the whole run shows
+the **run input**, what the run brought; the start trigger's own result shows `startTrigger.data` with the defaults
+filled in.
 
 Each block then shows its result at the bottom, with the tabs **Inputs**, **Data**, **JSON**, **Logs** (for code
 blocks) and **Settings**. Lists of objects show as a table, with **Copy as JSON** and **Download as JSON**.
@@ -873,7 +891,7 @@ On a protected workflow:
 - **Commit** shows the changed files and asks for a message, then offers **Open pull request**.
 - Once the pull request is merged, the change is published automatically.
 
-### 4.16 Sharing, folders, duplicating and deleting
+### 4.16 Sharing, folders, renaming, duplicating and deleting
 
 **Sharing.** Owners click the **Access** icon (people) in the editor's top bar.
 
@@ -891,6 +909,8 @@ To change a level, pick another one in the list; to take access away, click the 
 **Folders.** **New folder** creates one (if you may). Owners move a workflow by dragging it onto a folder, or with
 **Move to a folder…** in the row's ⋯ menu. Moving changes who can see it, because folder access applies to what's
 inside.
+
+**Renaming.** Click the workflow's name at the top of the editor (see 4.3).
 
 **Duplicating.** Click the copy icon on a row and give the copy a name and slug. The copy gets the draft with its
 triggers **turned off**; releases and run history stay with the original.
