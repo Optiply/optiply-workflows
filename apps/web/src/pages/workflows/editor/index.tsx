@@ -1,5 +1,5 @@
 import { usedLibraries, type WorkflowDefinition } from '@ow/definition'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { ReactFlowProvider, useReactFlow } from '@xyflow/react'
 import { AlertCircle, History, LayoutGrid, Play, Tag, Users, X } from 'lucide-react'
@@ -12,6 +12,7 @@ import { SaveStatusIndicator } from '@/components/save-status'
 import { TopBarPortal } from '@/components/top-bar'
 import { Badge, Button, Dialog, ErrorNote, Select, Spinner } from '@/components/ui'
 import { UndoButtons } from '@/components/undo-buttons'
+import { useOfferCrumbRename } from '@/lib/crumb-rename'
 import { useEditorKeys } from '@/lib/editor-keys'
 import { useLibraryRefs } from '@/lib/library-refs'
 import { errorMessage, type RouterOutputs, trpcClient, useTRPC } from '@/lib/trpc'
@@ -233,6 +234,28 @@ function EditorLayout({
   )
 }
 
+/**
+ * Clicking the workflow's name in the breadcrumb renames it. Not on a protected workflow: its name lives in the
+ * repo and changes on a branch.
+ */
+function useRenameFromCrumb(workflow: Workflow, canEdit: boolean) {
+  const trpc = useTRPC()
+  const queryClient = useQueryClient()
+  const { mutateAsync } = useMutation(
+    trpc.workflows.update.mutationOptions({
+      onSuccess: () =>
+        Promise.all([
+          queryClient.invalidateQueries({ queryKey: trpc.workflows.get.queryKey() }),
+          queryClient.invalidateQueries({ queryKey: trpc.workflows.list.queryKey() }),
+        ]),
+    }),
+  )
+  const { id } = workflow
+  const allowed = canEdit && !workflow.gitProtected
+  const save = useCallback((name: string) => mutateAsync({ id, name }), [mutateAsync, id])
+  useOfferCrumbRename(allowed ? save : null)
+}
+
 function Header({
   workflow,
   canEdit,
@@ -245,6 +268,7 @@ function Header({
   const { name, slug } = workflow
   const { me } = route.useRouteContext()
   const peers = usePresence((s) => s.peers)
+  useRenameFromCrumb(workflow, canEdit)
   // In the shell's top bar, beside the breadcrumb that names the workflow.
   return (
     <TopBarPortal>

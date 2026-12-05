@@ -27,6 +27,7 @@ import {
   type Diagnostic,
   literalAssignees,
   queriedResources,
+  startTriggerData,
   usedLibraries,
   validateDefinition,
   type WorkflowDefinition,
@@ -102,8 +103,8 @@ export async function startManualRun(
  * (`fromRunId`, or the latest finished run in that environment) instead of running them again. Ancestors that run
  * has no result for (blocks added since, or that failed) run first. Nothing after the block runs. The same checks as
  * a draft run apply. Passing `input` runs every ancestor fresh with it. Passing `testInput` (the editor's current
- * test input) reuses the earlier run only if it ran with that input, else runs every ancestor fresh with it, so a
- * changed test input is never answered from a stale start trigger. With neither, the earlier run's input is reused.
+ * test input) reuses the earlier run only if its start trigger gave what that input gives now (`startTriggerData`),
+ * else runs every ancestor fresh with it, so a changed test input is never answered from a stale start trigger. With neither, the earlier run's input is reused.
  */
 export async function startBlockRun(
   db: Db,
@@ -146,18 +147,27 @@ export async function startBlockRun(
     throw new RunRequestError(404, 'not_found', 'That run is not a run of this workflow in this environment')
   }
 
-  // Every block depends on the start trigger, so new input means nothing upstream can be reused.
+  // Every block depends on the start trigger, so new input means nothing upstream can be reused. What the start
+  // trigger gave counts, not the run's raw input: with "use as defaults" it also depends on the test input then (and
+  // the earlier run may be a schedule or app run with other data), so it's compared with what it would give now.
+  const checkpoints = earlier ? await loadCheckpoints(db, earlier.id) : []
+  const start = definition.blocks.find((b) => b.type === 'startTrigger')
+  const startGave = checkpoints.find((c) => c.key === start?.name && c.status === 'succeeded')
   const earlierInput = (earlier?.input as { data?: unknown } | undefined)?.data ?? null
+  const sameStart = (testInput: unknown) =>
+    startGave
+      ? isDeepStrictEqual(startGave.data ?? null, startTriggerData(start?.config, testInput))
+      : isDeepStrictEqual(earlierInput, testInput)
   const input =
     opts.input !== undefined
       ? opts.input
-      : opts.testInput && (!earlier || !isDeepStrictEqual(earlierInput, opts.testInput.value ?? null))
+      : opts.testInput && (!earlier || !sameStart(opts.testInput.value ?? null))
         ? (opts.testInput.value ?? null)
         : undefined
   const ancestors = buildGraph(definition).ancestors(opts.block)
   const seed =
     earlier && input === undefined
-      ? (await loadCheckpoints(db, earlier.id))
+      ? checkpoints
           .filter((c) => ancestors.has(c.key) && c.status !== 'failed')
           .map((c) => ({
             ...c,

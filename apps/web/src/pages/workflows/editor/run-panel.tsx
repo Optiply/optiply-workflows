@@ -408,6 +408,9 @@ function GlobalResult({ run, tab }: { run: RunView; tab: 'inputs' | 'data' | 'js
       <JsonTree
         value={run.input.data ?? null}
         name={`${name}-input`}
+        // What the run came with, before the start trigger fills in its test input defaults (its own result shows
+        // those). Its keys are startTrigger.data's either way: the run's own win.
+        label="run input"
         root="startTrigger.data"
         className="h-full"
       />

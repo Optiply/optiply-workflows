@@ -49,6 +49,18 @@ describe('readiness and data flow', () => {
     })
   })
 
+  it("fills in the start trigger's test input as defaults when the workflow asks for it", async () => {
+    const def = wf([code('read', 'return startTrigger.data')], [['startTrigger', 'read']])
+    const start = def.blocks[0] as { config?: object }
+    start.config = { testInput: { shop: 'mitari', id: 1457 } }
+    const off = await run(services, def, { input: { data: { scheduledFor: 'x' } } })
+    expect(off.data('read')).toEqual({ scheduledFor: 'x' })
+
+    start.config = { testInput: { shop: 'mitari', id: 1457 }, testInputAsDefault: true }
+    const on = await run(services, def, { input: { data: { scheduledFor: 'x', id: 2 } } })
+    expect(on.data('read')).toEqual({ shop: 'mitari', id: 2, scheduledFor: 'x' })
+  })
+
   it('labels resource queries with the run, so connectors can attribute their work', async () => {
     await run(services, wf([fakeQ('q', {})], [['startTrigger', 'q']]), {
       globals: {

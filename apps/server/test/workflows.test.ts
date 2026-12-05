@@ -513,6 +513,57 @@ describe('run block', () => {
   })
 })
 
+describe('run block with the test input as defaults', () => {
+  it('reuses a start trigger only while it gives what the test input gives now', async () => {
+    const wf = await workflowWith(
+      'block-runs-defaults',
+      [code('read', 'return startTrigger.data')],
+      [['startTrigger', 'read']],
+    )
+    const save = (revision: number, config: object) =>
+      admin.mutate('workflows.saveDraft', {
+        id: wf.id,
+        revision,
+        definition: {
+          schemaVersion: 1,
+          blocks: [
+            { name: 'startTrigger', type: 'startTrigger', config },
+            code('read', 'return startTrigger.data'),
+          ],
+          edges: [{ from: 'startTrigger', port: 'out', to: 'read' }],
+        },
+      })
+    let revision = data(
+      await save(wf.revision, { testInput: { a: 1, b: 2 }, testInputAsDefault: true }),
+    ).revision
+    // A run that brought no data (an app or child run, say): the start trigger gave the defaults.
+    const full = (await rest(adminCookie, 'POST', `/workflows/${wf.slug}/runs`, { input: null })).body.run
+    await waitForRun(full.id)
+    expect((await rest(adminCookie, 'GET', `/runs/${full.id}/blocks/read`)).body.block.data).toEqual({
+      a: 1,
+      b: 2,
+    })
+
+    // The same test input gives the same start trigger: reused.
+    const same = (
+      await rest(adminCookie, 'POST', `/workflows/${wf.slug}/blocks/read/runs`, { testInput: { a: 1, b: 2 } })
+    ).body.run
+    await waitForRun(same.id)
+    const sameStart = (await rest(adminCookie, 'GET', `/runs/${same.id}/blocks`)).body.blocks.find(
+      (b: { key: string }) => b.key === 'startTrigger',
+    )
+    expect(sameStart.metadata).toMatchObject({ cachedFrom: full.id })
+
+    // The test input cleared: the earlier raw input (null) matches, but its start trigger gave the old defaults.
+    revision = data(await save(revision, { testInputAsDefault: true })).revision
+    const cleared = (
+      await rest(adminCookie, 'POST', `/workflows/${wf.slug}/blocks/read/runs`, { testInput: null })
+    ).body.run
+    await waitForRun(cleared.id)
+    expect((await rest(adminCookie, 'GET', `/runs/${cleared.id}/blocks/read`)).body.block.data).toBeNull()
+  })
+})
+
 describe('run block with problems elsewhere (M28)', () => {
   it('runs a block while a sibling is broken, and a block nothing connects to; not a broken one', async () => {
     const wf = await workflowWith(
