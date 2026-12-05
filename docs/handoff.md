@@ -2009,6 +2009,34 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 70 (2026-12-05): the cloud security checker agent; review guard hardening (PR #34)
+
+The user asked to check the Google Cloud security alerts, then for "an agent that checks these alerts and fixes them
+if needed". Choices: it **reports, and the main session fixes only after the user's yes**; a read-only identity by
+impersonation; SCC API on. Standing goals: a high level of security (sensitive data), never over €5 a month.
+
+1. **The agent** `cloud-security-checker` (`.claude/agents/`), its guard `.claude/hooks/cloud-agent-guard.mjs`
+   (`onFailure: block`), its only command `/usr/local/bin/node <repo>/.claude/tools/cloud-collect.mjs` (sha256
+   pinned in the guard; **changing the script means re-pinning in the same PR**, a test fails until then), the
+   baseline `docs/runbooks/cloud-security.md`, and a section in `AGENTS.md`. The script runs 38 checks as
+   `ow-cloud-checker` and writes JSON to `~/.cache/ow-cloud-check`. Needs a live `gcloud auth login`. New agent types
+   load at session start, so it can be run from the next session.
+2. **In production (the user's yes):** SCC + Cloud Resource Manager APIs on; service account `ow-cloud-checker` with
+   custom role `owCloudChecker` (62 reads), `logging.viewAccessor` conditioned to `_Required/_AllLogs`, token creator
+   for the user; **B** DATA_READ audit logs for Secret Manager + Storage; **C** deletion protection on `ow-prod`.
+   Saved states in that session's scratchpad. Health 200 after each. €0.
+3. **The review agents' guard** (`review-agent-guard.mjs`): five review rounds kept finding bypasses in a parsed
+   shell allow-list, so zsh shapes it can't model are now refused (variables/substitutions in arguments except for
+   echo/printf, `${…}` beyond a name, brace expansion, odd `$'…'`, NUL, nested backticks, risky heredocs, sed beyond
+   printing, globs that could match `.env`). The header comment lists them. They can still run `node -e` by design.
+4. **PR #34** (`feat/cloud-security-agent`, commit `59bc1fe`): both review agents, rounds 1–5, reports shown to the
+   user, all round-5 findings fixed. Not merged at the time of writing.
+5. **Seen during the work:** production `/health` gave **502 once (about 18:44 WET)**, then 200 but slow (5–18 s) for
+   a few minutes; 200 on every later run. Not investigated.
+6. **Open, the user's:** A (narrow the default compute account's `roles/editor`; needs a PR + test deploy), D
+   (tighten the WIF condition), E (turn off Backup and DR), F (a separate gcloud config for the check), a log view so
+   the check can read data_access logs, and the OS sandbox for the review agents (proposed as the next PR).
+
 ## 14. Session 69 (2026-12-05): the start trigger's test input as run defaults; rename from the breadcrumb
 
 The user asked for two things, then went away ("build, fix, run the agents, fix what they report, commit, push, PR,
@@ -3330,6 +3358,19 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 70 (2026-12-05):** the cloud security checker agent and the review guard hardening (§14 "Session 70").
+- **PR #34** (`feat/cloud-security-agent`, `59bc1fe`) is open: check CI, then the user merges. It changes only
+  `.claude/`, `docs/` and `AGENTS.md`, so nothing in production changes when it deploys.
+- **Done in production already:** SCC + Cloud Resource Manager APIs, `ow-cloud-checker` + `owCloudChecker`,
+  data-access logs (B), deletion protection on `ow-prod` (C).
+- **Run it:** "run the cloud security checker" (needs `gcloud auth login`). Fixes only after the user's yes, one at a
+  time, the state saved first, then health 200 and the baseline page updated.
+- **Watch:** one 502 and slow `/health` around 18:44 WET on 2026-12-05.
+- **Open, the user's:** A, D, E, F and the data_access log view (runbook "Weak spots"); the OS sandbox for the review
+  agents; the items under session 68 below.
+
+Ask what's next.
 
 **Session 69 (2026-12-05):** PR #33 merged as `12bc028` and **deployed by hand** (§14 "Session 69").
 - **Production runs `12bc028`, rollback `ea5bfe1`.**
