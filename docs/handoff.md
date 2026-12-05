@@ -2030,7 +2030,7 @@ impersonation; SCC API on. Standing goals: a high level of security (sensitive d
    echo/printf, `${…}` beyond a name, brace expansion, odd `$'…'`, NUL, nested backticks, risky heredocs, sed beyond
    printing, globs that could match `.env`). The header comment lists them. They can still run `node -e` by design.
 4. **PR #34** (`feat/cloud-security-agent`, commit `59bc1fe`): both review agents, rounds 1–5, reports shown to the
-   user, all round-5 findings fixed. Not merged at the time of writing.
+   user, all round-5 findings fixed. CI green (check, docker, e2e). **Merged as `49078b7`** on the user's word.
 5. **Seen during the work:** production `/health` gave **502 once (about 18:44 WET)**, then 200 but slow (5–18 s) for
    a few minutes; 200 on every later run. Not investigated.
 6. **Open, the user's:** A (narrow the default compute account's `roles/editor`; needs a PR + test deploy), D
@@ -3360,8 +3360,8 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 ## 15. How to start the next session
 
 **Session 70 (2026-12-05):** the cloud security checker agent and the review guard hardening (§14 "Session 70").
-- **PR #34** (`feat/cloud-security-agent`, `59bc1fe`) is open: check CI, then the user merges. It changes only
-  `.claude/`, `docs/` and `AGENTS.md`, so nothing in production changes when it deploys.
+- **PR #34 merged as `49078b7`** (CI green). It changes only `.claude/`, `docs/` and `AGENTS.md`, so nothing in
+  production changes when the next weekday 18:00 run deploys it (production runs `12bc028` until then).
 - **Done in production already:** SCC + Cloud Resource Manager APIs, `ow-cloud-checker` + `owCloudChecker`,
   data-access logs (B), deletion protection on `ow-prod` (C).
 - **Run it:** "run the cloud security checker" (needs `gcloud auth login`). Fixes only after the user's yes, one at a
