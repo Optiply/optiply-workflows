@@ -103,7 +103,9 @@ Anything not listed here is drift: report it.
     "Weak spots", the default compute account).
   - `ow-builder` (Cloud Build runs `deploy/cloudbuild.yaml` as it, since 2026-12-07, keyless): project
     `logging.logWriter` only; `artifactregistry.writer` on the `ow` repository and `storage.objectViewer` on
-    `optiply-workflows_cloudbuild` (resource level). Anything more: report it.
+    `optiply-workflows_cloudbuild` (resource level). Its own policy: only `gh-deployer` with
+    `iam.serviceAccountUser`; no user-managed keys. Anything more (another role, another member, a token creator, a
+    key): report it as High.
   - `ow-cloud-checker` (this check, impersonated, keyless): custom `owCloudChecker` and the conditioned
     `logging.viewAccessor` (see "How to run it"). Token creator: exactly one owner (the one who set it up).
     `owCloudChecker`'s 62 permissions (2026-12-05), all reads; `versions.get` on secrets is version metadata, not the
@@ -144,7 +146,7 @@ Anything not listed here is drift: report it.
   `data_access`: **High**.
 - **Data Access, DATA_READ, for `secretmanager.googleapis.com` and `storage.googleapis.com`** (since 2026-12-05):
   every read of a secret value and of a bucket object is logged in the `_Default` bucket (30 days). Expected readers:
-  `ow-vm-prod` (the deploy reads `ow-env`, the backup job writes and lists) and the deploy's Cloud Build. Anyone
+  `ow-vm-prod` (the deploy reads `ow-env`, the backup job writes and lists) and `ow-builder` (reads the build source in `optiply-workflows_cloudbuild`). Anyone
   else reading `ow-env` or a backup: **High**. Owners see these in Logs Explorer; `ow-cloud-checker` can't read the
   `_Default` bucket yet (it would need a log view limited to `data_access`).
 
@@ -211,9 +213,18 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   1. Done 2026-12-07: `ow-builder` created with the three grants above; `gh-deployer` may act as it. A test build of
      `deploy/cloudbuild.yaml` as `ow-builder` (tag `test-ow-builder`, images deleted afterwards) passed.
   2. The PR that sets `serviceAccount:` in `deploy/cloudbuild.yaml`; then a deploy that builds (by hand or 18:00).
-  3. After that deploy is green: remove `roles/editor` from the default compute account, `gh-deployer`'s
-     `iam.serviceAccountUser` on it and its objectViewer on the cloudbuild bucket (state saved first). Undo: add them
-     back. Then update this page (docs-only commit to `main`).
+  3. After that deploy is green **and its build ran as `ow-builder`** (`gcloud builds describe <id> --region us-east1
+     --format='value(serviceAccount)'`; a green deploy of an older commit builds as the default account and doesn't
+     count): save the state, then remove `roles/editor` from the default compute account, `gh-deployer`'s
+     `iam.serviceAccountUser` on it and its objectViewer on the cloudbuild bucket. Then check nothing else runs as it
+     (no VM, no other service: `ow-prod` runs as `ow-vm-prod`) and disable it (`gcloud iam service-accounts disable`),
+     so anything that falls back to it fails instead of running quietly. Undo: enable it, add the grants back. Then
+     update this page (docs-only commit to `main`). Until step 3, `gh-deployer` can still choose the Editor account
+     for a build: the `serviceAccount:` line is a convention, not a control, so don't leave a gap.
+  4. Later (with F): the checker can't see Cloud Build yet (`owCloudChecker` has no `cloudbuild.*` read; widening it
+     needs the user's yes and a re-pin), so "builds running as another account" can't be reported until then. Also
+     open: pin the deploy's actions to commit SHAs; the legacy `961583540192@cloudbuild` account still has
+     `roles/cloudbuild.builds.builder` (check whether a caller can pick it; if so, remove its role or disable it).
 - **The check trusts this user's own gcloud and its settings.** The script and `node` are pinned, but gcloud
   (`~/google-cloud-sdk`), its settings and its own Python environment (`~/.config/gcloud`, `virtenv/`) belong to the
   user, so anything running as the user
