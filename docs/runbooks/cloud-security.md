@@ -99,8 +99,8 @@ Anything not listed here is drift: report it.
 - Service accounts and their project roles:
   - `gh-deployer` (GitHub Actions, through Workload Identity, keyless): custom `owProjectReader`
     (only `compute.projects.get`), `cloudbuild.builds.editor`, `iap.tunnelResourceAccessor` with the condition
-    `destination.port == 22` ("ssh-only"), `serviceusage.serviceUsageConsumer`. It may act as `ow-vm-prod` and `ow-builder` (and, until step 3 of
-    "Weak spots", the default compute account).
+    `destination.port == 22` ("ssh-only"), `serviceusage.serviceUsageConsumer`. It may act as `ow-vm-prod` and `ow-builder` only (not the
+    default compute account, since 2026-12-07).
   - `ow-builder` (Cloud Build runs `deploy/cloudbuild.yaml` as it, since 2026-12-07, keyless): project
     `logging.logWriter` only; `artifactregistry.writer` on the `ow` repository and `storage.objectViewer` on
     `optiply-workflows_cloudbuild` (resource level). Its own policy: only `gh-deployer` with
@@ -124,8 +124,10 @@ Anything not listed here is drift: report it.
     - `serviceusage`: services.get/list/use (`use` lets calls made as the account bill to this project)
     - `storage`: buckets.get/getIamPolicy/list
   - `ow-vm-prod` (the VM): `logging.logWriter`; reads `ow-env` and the `ow` images; writes and reads the backups bucket.
-  - `961583540192-compute@` (default compute account; builds no longer run as it): `roles/editor` until step 3 of
-    "Weak spots", then **no project roles**. Builds running as it again: report it as High.
+  - `961583540192-compute@` (default compute account): **disabled, no project roles, nobody may act as it** (since
+    2026-12-07, A). Enabled again, any role on it, or builds running as it: report it as High. It is still the
+    project's default Cloud Build account (`gcloud builds get-default-service-account`), so a build that doesn't
+    name `ow-builder` fails, which is intended.
   - `sdk-index-reader`: **no project roles**; reader on the `optiply-python` repository only.
   - Google's own service agents (`service-961583540192@…`, `…@cloudbuild…`, `…@cloudservices…`): their usual roles.
 - `roles/bigquery.jobUser` for the data platform's workload identity pool members (per-person BigQuery sign-in).
@@ -163,8 +165,7 @@ Anything not listed here is drift: report it.
   prevention **enforced**, no public members, 7-day soft delete (the only way back if backups are deleted).
   Backups: `ow-vm-prod` objectCreator + objectViewer, plus the project's legacy owner/editor/viewer roles.
   Cloudbuild: `gh-deployer` `roles/storage.admin` (since 2026-11-21; could be narrowed, needs a test deploy), the
-  `ow-builder` objectViewer, the default compute account objectViewer (removed in step 3 of "Weak spots"), plus the
-  legacy project roles.
+  `ow-builder` objectViewer, plus the legacy project roles.
 - Artifact Registry `ow` (Docker, `us-east1`): reader `ow-vm-prod`, writer `ow-builder`; cleanup policies `keep-3-newest` and
   `delete-older` (older than 1 day, any tag); ≈2 GB, ≈$0.15 a month.
 - Artifact Registry `optiply-python` (Python): reader `sdk-index-reader`.
@@ -209,18 +210,20 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
 'refs/heads/main'`), undo E with `gcloud services enable backupdr.googleapis.com`.
 
 - **Default compute account had `roles/editor`** on the project, and Cloud Build builds ran as it (A, approved
-  2026-12-07). Free. Steps:
+  2026-12-07). Free. **Steps 1–3 done on 2026-12-07**; step 4 is open.
   1. Done 2026-12-07: `ow-builder` created with the three grants above; `gh-deployer` may act as it. A test build of
      `deploy/cloudbuild.yaml` as `ow-builder` (tag `test-ow-builder`, images deleted afterwards) passed.
-  2. The PR that sets `serviceAccount:` in `deploy/cloudbuild.yaml`; then a deploy that builds (by hand or 18:00).
+  2. Done 2026-12-07: PR #35 merged as `7f5fb4a`; the by-hand deploy (run 47806874011) built it as `ow-builder`
+     (build `0395fe15`) and went green. Production runs `7f5fb4a`, rollback `12bc028`.
   3. After that deploy is green **and its build ran as `ow-builder`** (`gcloud builds describe <id> --region us-east1
      --format='value(serviceAccount)'`; a green deploy of an older commit builds as the default account and doesn't
      count): save the state, then remove `roles/editor` from the default compute account, `gh-deployer`'s
      `iam.serviceAccountUser` on it and its objectViewer on the cloudbuild bucket. Then check nothing else runs as it
      (no VM, no other service: `ow-prod` runs as `ow-vm-prod`) and disable it (`gcloud iam service-accounts disable`),
      so anything that falls back to it fails instead of running quietly. Undo: enable it, add the grants back. Then
-     update this page (docs-only commit to `main`). Until step 3, `gh-deployer` can still choose the Editor account
-     for a build: the `serviceAccount:` line is a convention, not a control, so don't leave a gap.
+     update this page (docs-only commit to `main`). Done 2026-12-07, health 200 after each change; nothing else ran
+     as it (one VM, on `ow-vm-prod`; no templates, keys or serverless APIs). A redeploy of `7f5fb4a` afterwards (run
+     47811149640, no build) went green, so deploys don't need the old account.
   4. Later (with F): the checker can't see Cloud Build yet (`owCloudChecker` has no `cloudbuild.*` read; widening it
      needs the user's yes and a re-pin), so "builds running as another account" can't be reported until then. Also
      open: pin the deploy's actions to commit SHAs; the legacy `961583540192@cloudbuild` account still has

@@ -116,8 +116,8 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   repository's principalSet only):
   `roles/cloudbuild.builds.editor` + `roles/serviceusage.serviceUsageConsumer` (project), `roles/storage.admin` on
   `gs://optiply-workflows_cloudbuild`, `roles/iam.serviceAccountUser` on `ow-builder` (builds run as it since 2026-12-07; it may
-  only write the `ow` registry, read the source bucket and write logs), on the default compute SA (until step 3 of
-  cloud-security.md's "Weak spots" removes it) and on `ow-vm-prod`, `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
+  only write the `ow` registry, read the source bucket and write logs) and on `ow-vm-prod` (not on the default compute SA: it is disabled since
+  2026-12-07), `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
   on the project with the condition `destination.port == 22` (Google refuses that role on a single VM), and the custom
   role `owProjectReader` (only `compute.projects.get`) on the project: `gcloud compute ssh` reads the project's metadata
   before it connects. Without it the deploy stops at "Copy deploy/ to the VM" (2026-11-15).
