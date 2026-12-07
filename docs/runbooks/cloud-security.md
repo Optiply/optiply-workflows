@@ -99,8 +99,13 @@ Anything not listed here is drift: report it.
 - Service accounts and their project roles:
   - `gh-deployer` (GitHub Actions, through Workload Identity, keyless): custom `owProjectReader`
     (only `compute.projects.get`), `cloudbuild.builds.editor`, `iap.tunnelResourceAccessor` with the condition
-    `destination.port == 22` ("ssh-only"), `serviceusage.serviceUsageConsumer`. It may act as `ow-vm-prod` and the
-    default compute account.
+    `destination.port == 22` ("ssh-only"), `serviceusage.serviceUsageConsumer`. It may act as `ow-vm-prod` and `ow-builder` (and, until step 3 of
+    "Weak spots", the default compute account).
+  - `ow-builder` (Cloud Build runs `deploy/cloudbuild.yaml` as it, since 2026-12-07, keyless): project
+    `logging.logWriter` only; `artifactregistry.writer` on the `ow` repository and `storage.objectViewer` on
+    `optiply-workflows_cloudbuild` (resource level). Its own policy: only `gh-deployer` with
+    `iam.serviceAccountUser`; no user-managed keys. Anything more (another role, another member, a token creator, a
+    key): report it as High.
   - `ow-cloud-checker` (this check, impersonated, keyless): custom `owCloudChecker` and the conditioned
     `logging.viewAccessor` (see "How to run it"). Token creator: exactly one owner (the one who set it up).
     `owCloudChecker`'s 62 permissions (2026-12-05), all reads; `versions.get` on secrets is version metadata, not the
@@ -119,7 +124,8 @@ Anything not listed here is drift: report it.
     - `serviceusage`: services.get/list/use (`use` lets calls made as the account bill to this project)
     - `storage`: buckets.get/getIamPolicy/list
   - `ow-vm-prod` (the VM): `logging.logWriter`; reads `ow-env` and the `ow` images; writes and reads the backups bucket.
-  - `961583540192-compute@` (default compute account, used by Cloud Build): `roles/editor` (see "Weak spots").
+  - `961583540192-compute@` (default compute account; builds no longer run as it): `roles/editor` until step 3 of
+    "Weak spots", then **no project roles**. Builds running as it again: report it as High.
   - `sdk-index-reader`: **no project roles**; reader on the `optiply-python` repository only.
   - Google's own service agents (`service-961583540192@…`, `…@cloudbuild…`, `…@cloudservices…`): their usual roles.
 - `roles/bigquery.jobUser` for the data platform's workload identity pool members (per-person BigQuery sign-in).
@@ -140,7 +146,7 @@ Anything not listed here is drift: report it.
   `data_access`: **High**.
 - **Data Access, DATA_READ, for `secretmanager.googleapis.com` and `storage.googleapis.com`** (since 2026-12-05):
   every read of a secret value and of a bucket object is logged in the `_Default` bucket (30 days). Expected readers:
-  `ow-vm-prod` (the deploy reads `ow-env`, the backup job writes and lists) and the deploy's Cloud Build. Anyone
+  `ow-vm-prod` (the deploy reads `ow-env`, the backup job writes and lists) and `ow-builder` (reads the build source in `optiply-workflows_cloudbuild`). Anyone
   else reading `ow-env` or a backup: **High**. Owners see these in Logs Explorer; `ow-cloud-checker` can't read the
   `_Default` bucket yet (it would need a log view limited to `data_access`).
 
@@ -157,8 +163,9 @@ Anything not listed here is drift: report it.
   prevention **enforced**, no public members, 7-day soft delete (the only way back if backups are deleted).
   Backups: `ow-vm-prod` objectCreator + objectViewer, plus the project's legacy owner/editor/viewer roles.
   Cloudbuild: `gh-deployer` `roles/storage.admin` (since 2026-11-21; could be narrowed, needs a test deploy), the
-  default compute account objectViewer, plus the legacy project roles.
-- Artifact Registry `ow` (Docker, `us-east1`): reader `ow-vm-prod`; cleanup policies `keep-3-newest` and
+  `ow-builder` objectViewer, the default compute account objectViewer (removed in step 3 of "Weak spots"), plus the
+  legacy project roles.
+- Artifact Registry `ow` (Docker, `us-east1`): reader `ow-vm-prod`, writer `ow-builder`; cleanup policies `keep-3-newest` and
   `delete-older` (older than 1 day, any tag); ≈2 GB, ≈$0.15 a month.
 - Artifact Registry `optiply-python` (Python): reader `sdk-index-reader`.
 
@@ -201,9 +208,23 @@ unused Backup and DR API turned off (E). The state before each change is in that
 undo D by setting the old condition back (`assertion.repository == 'Optiply/optiply-workflows' && assertion.ref ==
 'refs/heads/main'`), undo E with `gcloud services enable backupdr.googleapis.com`.
 
-- **Default compute account has `roles/editor`** on the project, and Cloud Build builds run as it. Narrowing it to a
-  dedicated build account with only the roles a build needs is free and lowers the blast radius of a bad build.
-  Not done yet: it needs a test deploy. Proposed, waiting on the user.
+- **Default compute account had `roles/editor`** on the project, and Cloud Build builds ran as it (A, approved
+  2026-12-07). Free. Steps:
+  1. Done 2026-12-07: `ow-builder` created with the three grants above; `gh-deployer` may act as it. A test build of
+     `deploy/cloudbuild.yaml` as `ow-builder` (tag `test-ow-builder`, images deleted afterwards) passed.
+  2. The PR that sets `serviceAccount:` in `deploy/cloudbuild.yaml`; then a deploy that builds (by hand or 18:00).
+  3. After that deploy is green **and its build ran as `ow-builder`** (`gcloud builds describe <id> --region us-east1
+     --format='value(serviceAccount)'`; a green deploy of an older commit builds as the default account and doesn't
+     count): save the state, then remove `roles/editor` from the default compute account, `gh-deployer`'s
+     `iam.serviceAccountUser` on it and its objectViewer on the cloudbuild bucket. Then check nothing else runs as it
+     (no VM, no other service: `ow-prod` runs as `ow-vm-prod`) and disable it (`gcloud iam service-accounts disable`),
+     so anything that falls back to it fails instead of running quietly. Undo: enable it, add the grants back. Then
+     update this page (docs-only commit to `main`). Until step 3, `gh-deployer` can still choose the Editor account
+     for a build: the `serviceAccount:` line is a convention, not a control, so don't leave a gap.
+  4. Later (with F): the checker can't see Cloud Build yet (`owCloudChecker` has no `cloudbuild.*` read; widening it
+     needs the user's yes and a re-pin), so "builds running as another account" can't be reported until then. Also
+     open: pin the deploy's actions to commit SHAs; the legacy `961583540192@cloudbuild` account still has
+     `roles/cloudbuild.builds.builder` (check whether a caller can pick it; if so, remove its role or disable it).
 - **The check trusts this user's own gcloud and its settings.** The script and `node` are pinned, but gcloud
   (`~/google-cloud-sdk`), its settings and its own Python environment (`~/.config/gcloud`, `virtenv/`) belong to the
   user, so anything running as the user

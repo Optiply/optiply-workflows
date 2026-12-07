@@ -29,11 +29,17 @@ Run from the repo on a machine with `gcloud` signed in as a project owner. `P=op
 1. **Services:** `gcloud services enable compute.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com secretmanager.googleapis.com storage.googleapis.com iap.googleapis.com --project $P`
 2. **Budget alert at €5** (Billing → Budgets & alerts, or `gcloud billing budgets create`): 50 %, 90 %, 100 %.
 3. **Registry:** `gcloud artifacts repositories create ow --repository-format=docker --location=us-east1 --project $P`, with a cleanup policy keeping the 3 newest versions.
-4. **Build the images:** `gcloud builds submit --project $P --region us-east1 --config deploy/cloudbuild.yaml --substitutions _TAG=$(git rev-parse --short HEAD) .` (uploads the source without `.env`: `.gcloudignore`).
-5. **The VM's identity:** a service account `ow-vm-prod` (IDs need 6+ characters) with `roles/artifactregistry.reader`, `roles/secretmanager.secretAccessor` (on `ow-env`) and `roles/storage.objectCreator` and `roles/storage.objectViewer` (both on the backups bucket: `backup.sh` streams the dump, and a streamed upload also reads the object, so Creator alone fails with 403; neither can delete a backup), plus `roles/logging.logWriter`.
-6. **Address and VM:** a static IP `ow-prod-ip` in `us-east1`; the VM `ow-prod` (`e2-micro`, `us-east1-b`, Debian 12, 30 GB **pd-standard**, service account `ow-vm-prod`, scope `cloud-platform`, tag `ow-prod`). Firewall (target tag `ow-prod`): `ow-allow-web` 80 and 443 from anywhere; `ow-allow-iap-ssh` 22 from IAP's range `35.235.240.0/20` (priority 800); `ow-deny-admin-ports` 22 and 3389 from anywhere (priority 900, over the default network's open SSH/RDP rules). SSH: `gcloud compute ssh ow-prod --zone us-east1-b --tunnel-through-iap`.
-7. **The backups bucket:** `gs://optiply-workflows-backups` in `us-east1`, standard class, uniform access, lifecycle "delete after 30 days".
-8. **Sign-in, Optiply's Auth0** (session 58, as the feedback app): the Auth0 application "Optiply Workflows" (single-page
+4. **The build's identity** (since 2026-12-07; `deploy/cloudbuild.yaml` names it, so a build fails without it): create
+   the source bucket `gs://optiply-workflows_cloudbuild` (`US`, uniform access, public access prevention enforced) and
+   a service account `ow-builder` with `roles/logging.logWriter` (project), `roles/artifactregistry.writer` on the `ow`
+   repository and `roles/storage.objectViewer` on that bucket; no keys. Give `roles/iam.serviceAccountUser` on
+   `ow-builder` to `gh-deployer` (once it exists, see "Sign-in without a key") and to whoever runs step 5 by hand
+   (owners already have it).
+5. **Build the images:** `gcloud builds submit --gcs-source-staging-dir gs://optiply-workflows_cloudbuild/source --project $P --region us-east1 --config deploy/cloudbuild.yaml --substitutions _TAG=$(git rev-parse --short HEAD) .` (uploads the source without `.env`: `.gcloudignore`).
+6. **The VM's identity:** a service account `ow-vm-prod` (IDs need 6+ characters) with `roles/artifactregistry.reader`, `roles/secretmanager.secretAccessor` (on `ow-env`) and `roles/storage.objectCreator` and `roles/storage.objectViewer` (both on the backups bucket: `backup.sh` streams the dump, and a streamed upload also reads the object, so Creator alone fails with 403; neither can delete a backup), plus `roles/logging.logWriter`.
+7. **Address and VM:** a static IP `ow-prod-ip` in `us-east1`; the VM `ow-prod` (`e2-micro`, `us-east1-b`, Debian 12, 30 GB **pd-standard**, service account `ow-vm-prod`, scope `cloud-platform`, tag `ow-prod`). Firewall (target tag `ow-prod`): `ow-allow-web` 80 and 443 from anywhere; `ow-allow-iap-ssh` 22 from IAP's range `35.235.240.0/20` (priority 800); `ow-deny-admin-ports` 22 and 3389 from anywhere (priority 900, over the default network's open SSH/RDP rules). SSH: `gcloud compute ssh ow-prod --zone us-east1-b --tunnel-through-iap`.
+8. **The backups bucket:** `gs://optiply-workflows-backups` in `us-east1`, standard class, uniform access, lifecycle "delete after 30 days".
+9. **Sign-in, Optiply's Auth0** (session 58, as the feedback app): the Auth0 application "Optiply Workflows" (single-page
    app, no client secret) allows `https://<SITE_ADDRESS>` as its callback and logout URL, so the sign-in comes back to
    the site's root (`OIDC_CALLBACK_PATH=/`; the server answers `/` with `code` and `state` before the web app) and
    signing out returns there. (Checked 2026-11-18: Auth0 answered 403 to `/api/auth/oidc/callback`, 302 to the root;
@@ -44,10 +50,10 @@ Run from the repo on a machine with `gcloud` signed in as a project owner. `P=op
    are matched by email, so existing accounts carry over. (Before: Google: Google Cloud console → APIs & Services →
    OAuth consent screen **Internal**; an OAuth client ID, Web application, redirect URI
    `https://<SITE_ADDRESS>/api/auth/oidc/callback`; `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, issuer the default.)
-9. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
-10. **On the VM:** copy `deploy/*` and `apps/code-executor/seccomp.json` to `/opt/ow`, then `sudo bash /opt/ow/vm-setup.sh`.
-11. **The data:** see "Moving the data" below. Then `sudo /opt/ow/deploy.sh <tag>`.
-12. **Check:** `https://<SITE_ADDRESS>/api/health` gives 200; sign in (straight to Auth0); approve colleagues in Settings → Users.
+10. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
+11. **On the VM:** copy `deploy/*` and `apps/code-executor/seccomp.json` to `/opt/ow`, then `sudo bash /opt/ow/vm-setup.sh`.
+12. **The data:** see "Moving the data" below. Then `sudo /opt/ow/deploy.sh <tag>`.
+13. **Check:** `https://<SITE_ADDRESS>/api/health` gives 200; sign in (straight to Auth0); approve colleagues in Settings → Users.
 
 Until `workflows.optiply.nl` exists, `SITE_ADDRESS` is the IP as an sslip.io name, e.g. `34-75-1-2.sslip.io`.
 
@@ -61,7 +67,7 @@ payloads and the run logs with it). Then `deploy.sh`. The encryption keys in `ow
 
 ## Everyday
 
-- **Deploy a version:** build it (step 4, tag = the commit's short hash), then on the VM `sudo /opt/ow/deploy.sh <tag>`.
+- **Deploy a version:** build it (step 5, tag = the commit's short hash), then on the VM `sudo /opt/ow/deploy.sh <tag>`.
   Migrations run by themselves (`migrate`).
 - **Roll back:** `sudo /opt/ow/deploy.sh $(cat /opt/ow/.previous-tag)`. Migrations only add things, so an older image
   runs on the newer schema; for a migration that doesn't, restore the backup taken before.
@@ -105,12 +111,13 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   the 1 GB VM went deep into swap pulling five images at once, the app restarted, and the SSH session running
   `deploy.sh` dropped after it had already rewritten `.env` and `.previous-tag`.
 - **Old images:** the workflow doesn't remove them: keep two versions (see "Everyday").
-- **Sign-in without a key:** Workload Identity pool `github`, provider `github-actions` (condition: repository
-  `Optiply/optiply-workflows` and ref `refs/heads/main`), service account `gh-deployer` (workloadIdentityUser for that
+- **Sign-in without a key:** Workload Identity pool `github`, provider `github-actions` (condition, since
+  2026-12-07: the repository's numeric ID `1463075571`, ref `refs/heads/main` and the workflow `deploy.yml`), service account `gh-deployer` (workloadIdentityUser for that
   repository's principalSet only):
   `roles/cloudbuild.builds.editor` + `roles/serviceusage.serviceUsageConsumer` (project), `roles/storage.admin` on
-  `gs://optiply-workflows_cloudbuild`, `roles/iam.serviceAccountUser` on the default compute SA (builds run as it) and on
-  `ow-vm-prod`, `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
+  `gs://optiply-workflows_cloudbuild`, `roles/iam.serviceAccountUser` on `ow-builder` (builds run as it since 2026-12-07; it may
+  only write the `ow` registry, read the source bucket and write logs), on the default compute SA (until step 3 of
+  cloud-security.md's "Weak spots" removes it) and on `ow-vm-prod`, `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
   on the project with the condition `destination.port == 22` (Google refuses that role on a single VM), and the custom
   role `owProjectReader` (only `compute.projects.get`) on the project: `gcloud compute ssh` reads the project's metadata
   before it connects. Without it the deploy stops at "Copy deploy/ to the VM" (2026-11-15).
@@ -162,5 +169,5 @@ useless without `ENCRYPTION_KEYS` (in `ow-env`), which is why they're kept apart
   --machine-type e2-small` (2 GB) or `e2-medium` (4 GB), start it. Not free: about €13 or €25 a month. Then raise
   `WORKER_CONCURRENCY`, `PYTHON_MAX_CONCURRENT`, `SDK_MAX_CONCURRENT`, `JDBC_HEAP_MB` in `ow-env`.
 - **To Europe:** there's no free VM in Europe (an e2-micro there is ~€7 a month). A new VM in, say, `europe-west4`
-  (steps 5–6, 10), a backup restored on it, the address moved (DNS, or a new sslip.io name), the old VM deleted.
+  (steps 6–7, 11), a backup restored on it, the address moved (DNS, or a new sslip.io name), the old VM deleted.
   About an hour, a few minutes offline.
