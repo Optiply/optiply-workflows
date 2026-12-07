@@ -12,25 +12,43 @@ project against it and reports what differs. Set up in session 69 (2026-12-05).
 
 Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
 
-- It needs a live gcloud sign-in. If it reports "Reauthentication failed", run `gcloud auth login` and ask again.
+- **It signs in for each run** (since 2026-12-07, F), not through your gcloud, and stores nothing long-lived: the
+  script opens the browser for a Google sign-in of yours that asks only for the `iam` scope (usually it goes straight
+  through when you're signed in to Google; allow it the first time). It keeps that token in memory, asks for a
+  15-minute `ow-cloud-checker` token (in this project only that account has a token creator, and Owner/Editor don't
+  include it), and revokes your token at once. So **be at the Mac when you ask for a check**: it waits 2 minutes for
+  the sign-in. A grant with any wider scope is refused. Why not a stored sign-in: the `iam` scope also opens the IAM
+  API with your rights (tested 2026-12-07: listing service accounts answered 200), so a stolen copy could create keys
+  for any service account. One stored sign-in was made and tested that day, then revoked and deleted.
+  - Once, the project's Desktop OAuth client (free; done 2026-12-07): Cloud Console → Google Auth Platform → Clients →
+    Create client → **Desktop app**, name `ow-cloud-check` → Create → **Download JSON**, then
+    `install -m 600 ~/Downloads/client_secret_<…>.json ~/.config/ow-cloud-check/client.json` (folder 700) and delete
+    the download. A Desktop client's secret is not secret by design; the consent screen "Optiply Workflows" is
+    internal (Optiply accounts only).
 - It is **report only**, with three layers:
-  1. **A read-only identity.** Every gcloud call runs as the service account `ow-cloud-checker` (impersonated; no
-     key file). Its custom role `owCloudChecker` holds only list/get/getIamPolicy permissions on the resources below
+  1. **A read-only identity.** Every gcloud call runs as the service account `ow-cloud-checker`, with a 15-minute
+     token the script asks for with your sign-in for that run (no key file, nothing stored; your gcloud sign-in is
+     never used). Its custom role `owCloudChecker` holds only list/get/getIamPolicy permissions on the resources below
      (62 on 2026-12-05, including image listing in Artifact Registry: names and tags, not contents),
-     plus `logging.viewAccessor` limited by an IAM condition to the `_Required` log bucket's `_AllLogs` view (Admin
-     Activity and System Event audit logs). Tested 2026-12-05: Google **denies** it the `ow-env` value, the backup
-     objects, application logs and writes.
+     plus `logging.viewAccessor` limited by IAM conditions to two log views: the `_Required` bucket's `_AllLogs`
+     (Admin Activity and System Event audit logs) and, since 2026-12-07, the `_Default` bucket's `ow-data-access` (see
+     "Audit logs"). Tested 2026-12-05: Google **denies** it the `ow-env` value, the backup objects, application logs
+     and writes; 2026-12-07: it reads `ow-data-access` and is denied the rest of `_Default`.
   2. **One fixed, reviewed script, no free-form commands.** The agent's only command is
      `/usr/local/bin/node /Users/optiply/optiply-workflows/.claude/tools/cloud-collect.mjs` (absolute paths, no arguments: a relative
      path would run whatever is in the current folder, and `node` from PATH could be one of this user's). The guard
      runs it only while the script's sha256 is the one pinned in the guard, so a script changed outside a reviewed PR
      (by a person, a tool or an agent) is not run; changing the script means pinning its new hash in the same PR (a
-     test fails until then). The script calls gcloud by its absolute path with only the system folders on PATH, and
-     the hook itself runs on `/usr/local/bin/node` too. The script runs every check as `ow-cloud-checker` (gcloud without a shell, prompts off, stdin
+     test fails until then). The script calls gcloud by its absolute path with only the system folders on PATH, in a
+     settings folder of its own (`~/.config/ow-cloud-check/gcloud`), with only the checker's token (an access token
+     file in a private folder, removed when the run ends) and a pinned Python (root's
+     `/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13`; gcloud storage and artifacts need 3.10+), so
+     your gcloud settings, credentials and Python environment (`~/.config/gcloud`, `virtenv/`) play no part. The hook
+     itself runs on `/usr/local/bin/node` too. The script runs every check as `ow-cloud-checker` (gcloud without a shell, prompts off, stdin
      closed) and writes the results to `~/.cache/ow-cloud-check/` (mode 700, files 600; not under `/tmp`, where the
      review agents may write). A run removes the previous results first and swaps its own in at the end, so a run that
      fails or is stopped leaves nothing that could pass for current; its temporary folder is removed too. The whole
-     run stops starting gcloud calls after 7 minutes. The two audit-log reads stop at 500 entries and say so
+     run stops starting gcloud calls after 7 minutes. The five log reads stop at 500 entries and say so
      (`truncated`); the other lists are complete. The agent
      reads those files and this page; its guard (`.claude/hooks/cloud-agent-guard.mjs`) allows exactly that command
      and reads only there, in `docs/`, `deploy/`, `.claude/agents/` and `AGENTS.md`, after resolving symlinks and
@@ -106,8 +124,9 @@ Anything not listed here is drift: report it.
     `optiply-workflows_cloudbuild` (resource level). Its own policy: only `gh-deployer` with
     `iam.serviceAccountUser`; no user-managed keys. Anything more (another role, another member, a token creator, a
     key): report it as High.
-  - `ow-cloud-checker` (this check, impersonated, keyless): custom `owCloudChecker` and the conditioned
-    `logging.viewAccessor` (see "How to run it"). Token creator: exactly one owner (the one who set it up).
+  - `ow-cloud-checker` (this check, keyless): custom `owCloudChecker` and `logging.viewAccessor` twice, each with a
+    condition naming one view (`_Required/_AllLogs`, `_Default/ow-data-access`; see "How to run it"). Token creator:
+    exactly one owner (the one who set it up).
     `owCloudChecker`'s 62 permissions (2026-12-05), all reads; `versions.get` on secrets is version metadata, not the
     value (`versions.access` is not in it). Anything added beyond this list: report it.
     - `artifactregistry`: dockerimages.get/list, repositories.get/getIamPolicy/list
@@ -141,7 +160,11 @@ Anything not listed here is drift: report it.
 
 - Admin Activity: always on (the `_Required` bucket, 400 days, locked).
 - Log buckets: `_Required` (400 days, locked) and `_Default` (30 days). Views on `_Default`: Google's `_AllLogs` and
-  `_Default` only. No exclusions; the audit check lists bucket, view and exclusion changes.
+  `_Default`, and `ow-data-access` (since 2026-12-07) with exactly the filter `resource.type="audited_resource" OR
+  resource.type="gcs_bucket" OR resource.type="service_account"`: the audit logs of Secret Manager, OS Login, IAM
+  Credentials and Storage, never BigQuery's (they hold people's query text) or the VM's (application logs). A view
+  filter may nest only one level, so it lists resource types rather than adding `LOG_ID(data_access)`. A wider
+  filter: **High**. No exclusions; the audit check lists bucket, view and exclusion changes.
 - Log sinks: only Google's two, `_Required` (Admin Activity, System Event and Access Transparency audit logs) and
   `_Default` (everything else, including data access), each into the bucket of the same name in this project, with
   Google's standard filters. Another sink (logs copied out of the project) or a `_Default` filter that leaves out
@@ -149,8 +172,10 @@ Anything not listed here is drift: report it.
 - **Data Access, DATA_READ, for `secretmanager.googleapis.com` and `storage.googleapis.com`** (since 2026-12-05):
   every read of a secret value and of a bucket object is logged in the `_Default` bucket (30 days). Expected readers:
   `ow-vm-prod` (the deploy reads `ow-env`, the backup job writes and lists) and `ow-builder` (reads the build source in `optiply-workflows_cloudbuild`). Anyone
-  else reading `ow-env` or a backup: **High**. Owners see these in Logs Explorer; `ow-cloud-checker` can't read the
-  `_Default` bucket yet (it would need a log view limited to `data_access`).
+  else reading `ow-env` or a backup: **High**. Owners see these in Logs Explorer; the check reads them through
+  `ow-data-access` (`data-access-secrets-storage-30d`), with who asked for service account tokens
+  (`data-access-tokens-14d`: the check's own runs for `ow-cloud-checker` are expected, any other is **High**) and
+  people's SSH sign-ins (`ssh-people-14d`).
 
 ### Keys and secrets
 
@@ -179,8 +204,7 @@ cloudbuild, cloudtrace, compute, containerregistry, dataform, dataplex, datastor
 monitoring, oslogin, privilegedaccessmanager, pubsub, secretmanager, securitycenter, securitycentermanagement,
 cloudresourcemanager, servicemanagement, servicenetworking, serviceusage, sql-component, storage-api, storage-component, storage,
 telemetry. None has paid resources. **Backup and DR (`backupdr`) disabled on 2026-12-07 (E)**: it held no plans or
-vaults. The check's `backup-plans` and `backup-vaults` calls now fail with "API not enabled" (SERVICE_DISABLED):
-that is the expected state, not a failed check. The API enabled again: report it. A newly enabled paid API (Cloud NAT, Cloud Armor, SCC Premium, Cloud SQL, …) is
+vaults. The check no longer lists plans and vaults; the API enabled again (in `services`): report it. A newly enabled paid API (Cloud NAT, Cloud Armor, SCC Premium, Cloud SQL, …) is
 cost drift: report it.
 
 BigQuery: a per-project daily query quota (set 2026-11-26, 30 GiB a day) keeps per-person queries
@@ -228,13 +252,23 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
      needs the user's yes and a re-pin), so "builds running as another account" can't be reported until then. Also
      open: pin the deploy's actions to commit SHAs; the legacy `961583540192@cloudbuild` account still has
      `roles/cloudbuild.builds.builder` (check whether a caller can pick it; if so, remove its role or disable it).
-- **The check trusts this user's own gcloud and its settings.** The script and `node` are pinned, but gcloud
-  (`~/google-cloud-sdk`), its settings and its own Python environment (`~/.config/gcloud`, `virtenv/`) belong to the
-  user, so anything running as the user
-  could change them; and gcloud signs in as the user (an owner) to impersonate the account. Proposed (F): a separate
-  gcloud settings folder for the check whose only credential can do nothing but impersonate `ow-cloud-checker`.
-  Waiting on the user (it changes how the check signs in).
-- **The review agents can run `node -e`** (inline code) by design, so their guard is not a hard wall: anything they
-  can be tricked into running could change files as the user. Proposed: Claude Code's OS sandbox for the review
-  agents, with writes allowed only to their scratch folders. Waiting on the user.
+- **The check's own sign-in (F), done 2026-12-07.** The check no longer uses your gcloud settings, credentials or
+  Python environment, and stores no sign-in: you sign in (iam scope) for each run, that token is revoked as soon as
+  the checker's 15-minute token exists; see "How to run it". Left: the gcloud program itself
+  (`~/google-cloud-sdk`) is still yours (writable by anything running as you), and the pinned Python is writable by
+  the macOS admin group; both run only with the checker's read-only token.
+- **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
+  (see "Audit logs").
+- **The review agents' OS sandbox, done 2026-12-07.** Their guard (`.claude/hooks/review-agent-guard.mjs`) now runs
+  every Bash command it allows inside macOS's Seatbelt sandbox (`/usr/bin/sandbox-exec`): writes only to the scratch
+  space and build output/caches (`dist`, `.turbo`, `node_modules/.cache|.vite|.vite-temp|.vitest`,
+  `*.tsbuildinfo`), no reads of credentials (`~/.ssh`, `~/.config/gcloud`, `~/.config/ow-cloud-check`, `.env`
+  files, the Retool exports and corpus), no keychain, Docker socket, DNS or network but localhost. Commands made
+  only of outside-reading tools (`gh`, `curl`, `git ls-remote`, `pnpm audit|outdated|view|why`, `docker` reads, text
+  filters) get the network, `gh`'s sign-in and Docker's socket, with the same write and secret limits. Claude Code's
+  own sandbox couldn't do it: it is session-wide. Tested 2026-12-07: git, biome, typecheck and the whole server
+  test suite (embedded Postgres) pass inside; reading `.env` and credentials, writing to source or home, remote
+  network, DNS, keychain and Docker are refused. Side effects: `git fetch` fails inside (it writes `.git`: fetch
+  before starting the agents), and the cloud guard's tests can't run there (they touch `~/.cache/ow-cloud-check`;
+  CI runs them). Without `sandbox-exec` the guard blocks all Bash (fail closed).
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

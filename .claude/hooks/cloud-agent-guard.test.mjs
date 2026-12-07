@@ -77,6 +77,7 @@ test('Read: the results, the baseline and the docs only, with real paths and any
     `${REPO}/.claude/hooks/cloud-agent-guard.mjs`,
     `${homedir()}/.config/gcloud/application_default_credentials.json`,
     `${homedir()}/.config//gcloud/credentials.db`,
+    `${homedir()}/.config/ow-cloud-check/application_default_credentials.json`,
     `/USERS/${homedir().split('/').pop()}/.Config/GCloud/credentials.db`,
     '~optiply/.zsh_history',
     '~/.zsh_history',

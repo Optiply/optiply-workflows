@@ -2,12 +2,20 @@
 // node --test .claude/hooks/review-agent-guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { check, decide, isScratch } from './review-agent-guard.mjs'
+import {
+  check,
+  decide,
+  isScratch,
+  SANDBOX_EXEC,
+  sandboxed,
+  sandboxMode,
+  sandboxProfile,
+} from './review-agent-guard.mjs'
 
 const S = '/private/tmp/claude-501/x/scratchpad'
 const SHIM = `PATH="${S}/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0`
@@ -394,10 +402,102 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
   const blocked = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' } }))
   assert.equal(blocked.status, 2)
   assert.match(blocked.stderr, /review-agent guard: git push/)
-  assert.equal(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } })).status, 0)
   assert.equal(run('not json').status, 2)
-  // The cwd from the hook input is where relative paths resolve.
+  // Read, Grep and Glob are not rewritten (and need no sandbox).
+  const read = run(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: '/tmp/a.txt' } }))
+  assert.equal(read.status, 0)
+  assert.equal(read.stdout, '')
+  const allowed = run(
+    JSON.stringify({
+      tool_name: 'Bash',
+      tool_input: { command: 'git status', description: 'Show status', timeout: 5000 },
+    }),
+  )
+  // Bash runs only inside macOS's sandbox: without sandbox-exec (CI runs on Linux) every Bash call is blocked.
   const grep = { tool_name: 'Bash', tool_input: { command: 'grep -rn SECRET .' } }
+  if (!existsSync(SANDBOX_EXEC)) {
+    assert.equal(allowed.status, 2)
+    assert.match(allowed.stderr, /OS sandbox can't be set up/)
+    assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'with') })).status, 2)
+    return
+  }
+  assert.equal(allowed.status, 0)
+  // Allowed Bash comes back rewritten to run in the sandbox, every other field kept, no permission decision of its own.
+  const out = JSON.parse(allowed.stdout).hookSpecificOutput
+  assert.equal(out.hookEventName, 'PreToolUse')
+  assert.equal(out.permissionDecision, undefined)
+  assert.equal(out.updatedInput.description, 'Show status')
+  assert.equal(out.updatedInput.timeout, 5000)
+  assert.ok(out.updatedInput.command.startsWith(`${SANDBOX_EXEC} -p '`))
+  assert.ok(out.updatedInput.command.endsWith(` /bin/zsh -c 'git status'`))
+  // The cwd from the hook input is where relative paths resolve.
   assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'with') })).status, 2)
   assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') })).status, 0)
+})
+
+test('gh auth status may not print the token', () => {
+  assert.equal(check('gh auth status'), null)
+  for (const c of ['gh auth status -t', 'gh auth status --show-token', 'gh auth status -ht'])
+    assert.match(check(c) ?? '', /show-token/, c)
+})
+
+test('sandbox mode: outside reads get the network, anything that runs code stays local', () => {
+  for (const c of [
+    'gh pr view 35 --json body | jq .body',
+    'corepack pnpm audit --prod',
+    'npm view dompurify version',
+    'curl -s https://example.com | head -1',
+    'git ls-remote origin',
+    'docker ps',
+  ])
+    assert.equal(sandboxMode(c), 'outside', c)
+  for (const c of [
+    'git status',
+    'git fetch origin',
+    'corepack pnpm test',
+    'node -e 1',
+    'gh pr view 1 | node -e 1',
+    'FOO=1 gh api repos/x',
+    'echo hi',
+    'xargs gh pr view',
+    'bash -c "gh pr view 1"',
+  ])
+    assert.equal(sandboxMode(c), 'local', c)
+})
+
+test('sandbox profile: writes, secrets, keychain and network', () => {
+  const local = sandboxProfile('local', '/r/repo', '/h')
+  const outside = sandboxProfile('outside', '/r/repo', '/h')
+  for (const p of [local, outside]) {
+    assert.match(p, /^\(version 1\)\n\(allow default\)\n\(deny file-write\*\)/)
+    assert.ok(p.includes('(subpath "/private/tmp") (subpath "/private/var/folders")'))
+    for (const secret of ['.ssh', '.config/gcloud', '.config/ow-cloud-check', 'Desktop/retool_exports'])
+      assert.ok(p.includes(`(subpath "/h/${secret}")`), secret)
+    assert.ok(p.includes('(regex #"/\\.env(\\.[^/]+)?$"))'))
+    assert.ok(p.includes('^/r/repo/((apps|packages)/[^/]+/)?(dist|'))
+  }
+  // Only the local profile shuts the network, the keychain, Docker and gh's sign-in.
+  for (const rule of [
+    '(deny network-outbound (remote ip))',
+    'com.apple.SecurityServer',
+    '.config/gh',
+    'docker.sock',
+  ]) {
+    assert.ok(local.includes(rule), rule)
+    assert.ok(!outside.includes(rule), rule)
+  }
+  // Regex metacharacters in the repo path are escaped; paths that could break out of a string are refused.
+  assert.ok(sandboxProfile('local', '/r/a.b+c', '/h').includes('^/r/a\\.b\\+c/'))
+  assert.throws(() => sandboxProfile('local', '/r/a"b', '/h'))
+})
+
+test('sandboxed commands run in Seatbelt: the same text, scratch writes only', {
+  skip: !existsSync(SANDBOX_EXEC),
+}, () => {
+  const sh = (command) => spawnSync('/bin/zsh', ['-c', sandboxed(command, 'local')], { encoding: 'utf8' })
+  assert.equal(sh(`printf '%s|' 'a b' "it's" c`).stdout, "a b|it's|c|")
+  const scratch = mkdtempSync(join(tmpdir(), 'sbx-'))
+  assert.equal(sh(`echo ok > ${scratch}/f && cat ${scratch}/f`).stdout, 'ok\n')
+  assert.notEqual(sh(`touch ${process.env.HOME}/.sbx-guard-test`).status, 0)
+  rmSync(scratch, { recursive: true, force: true })
 })

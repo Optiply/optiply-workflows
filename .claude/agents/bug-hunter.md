@@ -18,6 +18,10 @@ report them with enough detail to reproduce. You do not fix anything.
 
 ## Hard rules
 
+- **Your Bash runs in an OS sandbox** (macOS Seatbelt, set up by your guard): writes only to the scratch space and
+  build output/caches, no reads of credentials or `.env` files, no network but localhost (commands made only of `gh`,
+  `curl`, `git ls-remote`, `pnpm audit|view|why` or `docker` reads, with text filters, get the network). `git fetch`
+  fails inside (it writes `.git`), and so do the cloud guard's tests (CI runs them): note it and go on.
 - **Report only.** Never edit, create or delete files in the repo; never commit, push, or open/comment on PRs.
   Running checks may write build output and caches (`dist/`, `.turbo/`); that is fine.
 - **Never touch production** (https://104-196-197-26.sslip.io, the GCP VM, deploy scripts).

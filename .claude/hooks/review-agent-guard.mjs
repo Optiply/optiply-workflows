@@ -16,13 +16,21 @@
 // nested backticks, unquoted heredocs with ${, $( ), backticks or a line ending in \, `<<` next to (( or $[, and sed
 // scripts with [ … ] or anything but p, d, q, = and s.
 //
-// A guard against mistakes and against instructions hidden in the code under review, not a sandbox: code an agent is
-// allowed to run (tests, `node --test`, a script in its scratchpad) is not inspected, and could do anything the user
-// can. Exit 2 blocks the call; stderr is the reason the agent sees.
+// The OS sandbox (2026-12-07): code an agent is allowed to run (tests, `node --test`, a script in its scratchpad) is not
+// inspected by this allow-list, so every allowed Bash command is also run inside macOS's Seatbelt sandbox
+// (/usr/bin/sandbox-exec, profile built by `sandboxProfile`): writes only to the scratch space and to build output and
+// caches (dist, .turbo, node_modules/.cache, *.tsbuildinfo), no reads of credentials, .env files or the Retool exports,
+// no keychain, no Docker socket and no network but localhost. A command made only of tools that read from outside and
+// run no code of the repo's (gh, curl, git fetch, pnpm audit, docker reads, plus text filters) gets the network, gh's
+// sign-in and Docker's socket, with the same write limits. Claude Code's own sandbox can't do this: it is session-wide,
+// and the main session needs the network. Without sandbox-exec, Bash is blocked (fail closed).
+//
+// Allowed Bash calls come back rewritten (updatedInput, no permissionDecision: the normal permission flow still decides);
+// exit 2 blocks the call, stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -359,6 +367,8 @@ function commands(text) {
 // Paths.
 
 const HOME = homedir()
+/** The session's project folder (the hook's own repo): build output and caches may be written there. */
+const REPO_DIR = posix.resolve(posix.dirname(fileURLToPath(import.meta.url)), '../..')
 
 /** True when `p` is in the scratch space (after resolving `~`, `$TMPDIR` and `..`), or a harmless device. */
 export function isScratch(p) {
@@ -943,6 +953,8 @@ function checkGh(rest) {
   }
   if (!(group in GH_READS))
     return `gh ${group ?? ''} (only reading PRs, issues, runs and the API is allowed)`.trim()
+  if (group === 'auth' && rest.some((t) => /^(-[a-zA-Z]*t[a-zA-Z]*|--show-token)$/.test(t)))
+    return 'gh auth status --show-token (it prints the GitHub token)'
   const reads = GH_READS[group]
   return reads === null || reads.includes(action)
     ? null
@@ -1175,6 +1187,117 @@ export function check(command) {
   return null
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The OS sandbox (macOS Seatbelt) every allowed Bash command runs in.
+
+export const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+
+/** Tools that read from outside and run no code of the repo's: a command made only of these may use the network. */
+const OUTSIDE_READS = {
+  gh: () => true,
+  curl: () => true,
+  docker: () => true,
+  // Not git fetch: it writes into .git, which the sandbox doesn't allow (fetch before starting the agents).
+  git: (rest) => rest.find((t) => !t.startsWith('-')) === 'ls-remote',
+  pnpm: (rest) => ['audit', 'outdated', 'view', 'info', 'why'].includes(rest[0]),
+  npm: (rest) => ['audit', 'outdated', 'view', 'info'].includes(rest[0]),
+  corepack: (rest) => ['pnpm', 'npm'].includes(rest[0]) && OUTSIDE_READS[rest[0]](rest.slice(1)),
+}
+/** Text filters that may sit next to them in a pipeline (they read their input and print). */
+const FILTERS = new Set([
+  'grep',
+  'head',
+  'tail',
+  'jq',
+  'sort',
+  'uniq',
+  'wc',
+  'cut',
+  'tr',
+  'echo',
+  'printf',
+  'cat',
+])
+
+/** 'outside' when every command in `command` is an outside read or a filter (at least one outside read), else 'local'. */
+export function sandboxMode(command) {
+  let outside = false
+  for (const tokens of commands(command)) {
+    const words = tokens.filter((t) => !t.redir).map((t) => t.text)
+    let at = 0
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) at++
+    if (at >= words.length) continue
+    if (at > 0) return 'local' // FOO=bar gh …: an environment change, keep it local
+    const head = posix.basename(words[0])
+    const rest = words.slice(1)
+    if (head in OUTSIDE_READS && OUTSIDE_READS[head](rest)) outside = true
+    else if (!FILTERS.has(head)) return 'local'
+  }
+  return outside ? 'outside' : 'local'
+}
+
+/** A literal path for a Seatbelt profile (paths with quotes, backslashes or line breaks are refused). */
+function sbPath(p) {
+  if (!/^\/[^"\\\n\r]*$/.test(p))
+    throw new Error(`a path the sandbox profile can't hold: ${JSON.stringify(p)}`)
+  return `"${p}"`
+}
+
+/** A Seatbelt regex matching `p` literally as a prefix (ERE metacharacters escaped). */
+function sbPrefix(p) {
+  sbPath(p)
+  return p.replace(/[.^$*+?()[\]{}|]/g, (c) => `\\${c}`)
+}
+
+/**
+ * The Seatbelt profile for `mode` ('local' or 'outside'). Later rules win over earlier ones. `repo` is the session's
+ * project folder (build output and caches may be written there), `home` the user's home.
+ */
+export function sandboxProfile(mode, repo = REPO_DIR, home = HOME) {
+  const h = (rel) => sbPath(`${home}/${rel}`)
+  const r = sbPrefix(repo)
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+    // Writes: the scratch space, devices, and build output and caches in the project folder only.
+    '(deny file-write*)',
+    '(allow file-write*',
+    '  (subpath "/private/tmp") (subpath "/private/var/folders")',
+    '  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr")',
+    '  (literal "/dev/dtracehelper") (regex #"^/dev/(fd/[0-9]+|tty[a-z0-9]*)$")',
+    `  (regex #"^${r}/((apps|packages)/[^/]+/)?(dist|\\.turbo|node_modules/\\.(cache|vite|vite-temp|vitest))(/|$)")`,
+    `  (regex #"^${r}/((apps|packages)/[^/]+/)?[^/]*\\.tsbuildinfo$"))`,
+    // Secrets: never read, whatever runs.
+    '(deny file-read*',
+    `  (subpath ${h('.ssh')}) (subpath ${h('.config/gcloud')}) (subpath ${h('.config/ow-cloud-check')})`,
+    `  (subpath ${h('.aws')}) (subpath ${h('.gnupg')}) (subpath ${h('Desktop/retool_exports')})`,
+    `  (subpath ${h('Desktop/corpus')}) (regex #"^${sbPrefix(home)}/Desktop/corpus-")`,
+    `  (literal ${h('.netrc')}) (literal ${h('.npmrc')}) (literal ${h('.git-credentials')})`,
+    `  (literal ${h('.docker/config.json')}) (literal ${h('.claude.json')})`,
+    '  (regex #"/\\.env(\\.[^/]+)?$"))',
+    '(allow file-read* (regex #"/\\.env\\.example$"))',
+  ]
+  if (mode === 'outside') return lines.join('\n')
+  return [
+    ...lines,
+    // Local: no gh sign-in, no keychain, no Docker, no DNS and no network but localhost.
+    `(deny file-read* (subpath ${h('.config/gh')}))`,
+    '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))',
+    '(deny network-outbound (remote ip))',
+    '(allow network-outbound (remote ip "localhost:*"))',
+    '(deny network-outbound (literal "/private/var/run/mDNSResponder")',
+    `  (literal "/private/var/run/docker.sock") (literal "/var/run/docker.sock") (subpath ${h('.docker/run')}))`,
+  ].join('\n')
+}
+
+/** zsh single quotes around `text`. */
+const quote = (text) => `'${text.replace(/'/g, `'\\''`)}'`
+
+/** The command as it runs: the same text, by zsh, inside the sandbox. */
+export function sandboxed(command, mode = sandboxMode(command)) {
+  return `${SANDBOX_EXEC} -p ${quote(sandboxProfile(mode))} /bin/zsh -c ${quote(command)}`
+}
+
 /** A regex for one glob segment: * and ? within the segment, [ ], { , }; null when it can't be read. */
 function segmentRegex(seg) {
   let re = ''
@@ -1257,6 +1380,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   } catch (error) {
     reason = `the guard failed (${error.message}), so the call is blocked`
   }
+  // Bash runs only inside the sandbox: no sandbox-exec, no Bash.
+  let output = null
+  if (!reason && event.tool_name === 'Bash') {
+    try {
+      if (!existsSync(SANDBOX_EXEC)) throw new Error(`${SANDBOX_EXEC} is missing`)
+      const input = event.tool_input ?? {}
+      output = {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          updatedInput: { ...input, command: sandboxed(String(input.command ?? '')) },
+        },
+      }
+    } catch (error) {
+      reason = `the OS sandbox can't be set up (${error.message}), so the call is blocked`
+    }
+  }
   if (reason) {
     process.stderr.write(
       `Blocked by the review-agent guard: ${reason}. This agent is report-only: describe in your report what you ` +
@@ -1264,5 +1403,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     )
     process.exit(2)
   }
+  if (output) process.stdout.write(`${JSON.stringify(output)}\n`)
   process.exit(0)
 }

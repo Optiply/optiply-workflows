@@ -4,9 +4,19 @@
 // The agent's guard runs it only while this file's sha256 matches the one pinned in .claude/hooks/cloud-agent-guard.mjs.
 //
 // Runs a fixed list of read-only checks on the Google Cloud project optiply-workflows, every gcloud call as the
-// read-only service account ow-cloud-checker (impersonated), and writes the results as JSON files in OUT for the agent
-// to read. Takes no arguments and no input; gcloud runs without a shell (execFile), with prompts disabled, stdin closed
-// and identity-changing environment variables removed. Changing what is collected means editing this file in a PR.
+// read-only service account ow-cloud-checker, and writes the results as JSON files in OUT for the agent to read. Takes no
+// arguments and no input; gcloud runs without a shell (execFile), with prompts disabled, stdin closed and
+// identity-changing environment variables removed. Changing what is collected means editing this file in a PR.
+//
+// Its own sign-in per run (F, 2026-12-07), never the user's gcloud and nothing long-lived stored: each run opens the
+// browser for a Google sign-in of the user's that asks only for the `iam` scope (through the project's Desktop OAuth
+// client in CLIENT; online access, so no refresh token), keeps the access token in memory, asks the IAM Credentials API
+// for a 15-minute ow-cloud-checker token, and revokes the user's token at once. gcloud then runs with only the checker's
+// token (an access token file in a private folder, removed when the run ends), in a settings folder of its own
+// (GCLOUD_CONFIG) and with a pinned Python, so the user's gcloud settings, credentials and Python environment
+// (~/.config/gcloud, virtenv) play no part. A grant with any wider scope is refused. (A stored iam sign-in was tried and
+// dropped: the iam scope also opens the IAM API with the user's rights, so a stolen copy could take over every service
+// account.) See docs/runbooks/cloud-security.md, "How to run it".
 //
 // OUT (~/.cache/ow-cloud-check, outside every scratch folder) is a directory of this user's, mode 700. Each run writes a
 // fresh temporary folder next to it and swaps it in at the end, so a reader never sees two runs mixed. The previous
@@ -15,21 +25,53 @@
 // kind (an array of { name, …results }), so a resource's name can never overwrite another resource's file.
 
 import { execFile } from 'node:child_process'
-import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 
 export const OUT = `${homedir()}/.cache/ow-cloud-check`
 const PROJECT = 'optiply-workflows'
 const CHECKER = 'ow-cloud-checker@optiply-workflows.iam.gserviceaccount.com'
-const AS = [`--project=${PROJECT}`, `--impersonate-service-account=${CHECKER}`]
-const IMP = [`--impersonate-service-account=${CHECKER}`]
+const AS = [`--project=${PROJECT}`]
+const IMP = []
+/** The check's own folder: the OAuth client, gcloud's settings for the check, and each run's token (removed after). */
+export const CHECK_HOME = `${homedir()}/.config/ow-cloud-check`
+/** The project's Desktop OAuth client (downloaded from the console; a Desktop client's secret is not secret). */
+const CLIENT = `${CHECK_HOME}/client.json`
+const GCLOUD_CONFIG = `${CHECK_HOME}/gcloud`
+/** The sign-in asks for these and refuses a grant with more: `iam` is what asking for the checker's token needs. */
+const IAM_SCOPE = 'https://www.googleapis.com/auth/iam'
+const SIGN_IN_SCOPES = ['openid', 'https://www.googleapis.com/auth/userinfo.email', IAM_SCOPE]
+/** How long the run waits for the browser sign-in. */
+const SIGN_IN_MS = 2 * 60_000
+/** A system Python (root's, not the user's virtenv): gcloud storage and artifacts need 3.10+, macOS ships 3.9. */
+const PYTHON = '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13'
 const SITE = 'https://104-196-197-26.sslip.io'
 const AUDIT = `logName="projects/${PROJECT}/logs/cloudaudit.googleapis.com%2Factivity"`
 const LIMIT = 500
 /** gcloud by its absolute path, so nothing earlier on PATH stands in for it. */
 const GCLOUD = `${homedir()}/google-cloud-sdk/bin/gcloud`
-/** The whole run stops starting gcloud calls after this long (the agent's Bash timeout is 10 minutes). */
-const DEADLINE = Date.now() + 7 * 60_000
+/** The run stops starting gcloud calls 7 minutes after the sign-in (sign-in ≤ 2 + 7 < the agent's 10-minute timeout). */
+let DEADLINE = Date.now() + 9 * 60_000
+/** Where the data-access audit logs are read: a view on _Default the checker may read, holding no BigQuery logs. */
+const DATA_ACCESS = [
+  '--bucket=_Default',
+  '--location=global',
+  '--view=ow-data-access',
+  `--limit=${LIMIT}`,
+  ...AS,
+]
 
 /** Methods worth seeing in the audit log whoever called them (substring match, case-insensitive). */
 const SENSITIVE = [
@@ -90,7 +132,17 @@ const SENSITIVE = [
 ]
 
 /** The checks whose lists are cut at LIMIT (the audit-log reads); the others return everything. */
-const LIMITED = new Set(['audit-people-14d', 'audit-sensitive-30d'])
+const LIMITED = new Set([
+  'audit-people-14d',
+  'audit-sensitive-30d',
+  'data-access-secrets-storage-30d',
+  'data-access-tokens-14d',
+  'ssh-people-14d',
+])
+
+/** This run's token file (in a private folder of its own, removed when the run ends). */
+let tokenDir = null
+let tokenFile = null
 
 /** gcloud's environment: this user's, minus anything that changes its identity or output, and no prompts. */
 function gcloudEnv() {
@@ -99,7 +151,11 @@ function gcloudEnv() {
     if (!/^(CLOUDSDK_|GOOGLE_|BOTO_)/.test(k)) env[k] = v
   }
   env.CLOUDSDK_CORE_DISABLE_PROMPTS = '1'
-  // System folders only: gcloud's wrapper looks for python3 on PATH, and this user's own folders come first there.
+  // The check's own settings folder and only the checker's token: nothing of the user's gcloud sign-in is used.
+  env.CLOUDSDK_CONFIG = GCLOUD_CONFIG
+  env.CLOUDSDK_AUTH_ACCESS_TOKEN_FILE = tokenFile
+  env.CLOUDSDK_PYTHON = PYTHON
+  // System folders only: nothing of this user's (earlier on PATH) stands in for a program gcloud starts.
   env.PATH = '/usr/bin:/bin'
   return env
 }
@@ -191,8 +247,6 @@ const CHECKS = {
   'log-buckets': ['logging', 'buckets', 'list', ...AS],
   'log-views-default': ['logging', 'views', 'list', '--bucket=_Default', '--location=global', ...AS],
   routes: ['compute', 'routes', 'list', ...AS],
-  'backup-plans': ['backup-dr', 'backup-plans', 'list', '--location=us-east1', ...AS],
-  'backup-vaults': ['backup-dr', 'backup-vaults', 'list', '--location=us-east1', ...AS],
   'audit-people-14d': [
     'logging',
     'read',
@@ -209,6 +263,189 @@ const CHECKS = {
     `--limit=${LIMIT}`,
     ...AS,
   ],
+  // Who read a secret value or a bucket object (DATA_READ for Secret Manager and Storage since 2026-12-05).
+  'data-access-secrets-storage-30d': [
+    'logging',
+    'read',
+    'protoPayload.serviceName=("secretmanager.googleapis.com" OR "storage.googleapis.com")',
+    '--freshness=30d',
+    ...DATA_ACCESS,
+  ],
+  // Who asked for a service account's token, and for which account (the check's own runs included).
+  'data-access-tokens-14d': [
+    'logging',
+    'read',
+    'protoPayload.serviceName="iamcredentials.googleapis.com"',
+    '--freshness=14d',
+    ...DATA_ACCESS,
+  ],
+  // SSH sign-ins to the VM by people (deploys are service accounts; the VM's own OS Login checks name no one).
+  'ssh-people-14d': [
+    'logging',
+    'read',
+    'protoPayload.serviceName="oslogin.googleapis.com" AND protoPayload.authenticationInfo.principalEmail:"@" AND NOT protoPayload.authenticationInfo.principalEmail:"gserviceaccount.com"',
+    '--freshness=14d',
+    ...DATA_ACCESS,
+  ],
+}
+
+/** Throws unless `path` is a plain file (not a symlink) of this user's that no one else can read. */
+function assertPrivateFile(path) {
+  const st = lstatSync(path)
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error(`${path} is not a plain file`)
+  if (st.uid !== process.getuid()) throw new Error(`${path} is not owned by this user`)
+  if ((st.mode & 0o077) !== 0) throw new Error(`${path} is open to other users (chmod 600 it)`)
+}
+
+/** POSTs `body` to `url` and returns the JSON answer; throws with Google's error (never the request) when refused. */
+async function post(url, body, headers, what) {
+  let r
+  try {
+    r = await fetch(url, { method: 'POST', body, headers, signal: AbortSignal.timeout(20_000) })
+  } catch (e) {
+    throw new Error(`${what}: no answer (${e.message ?? e})`)
+  }
+  const json = await r.json().catch(() => ({}))
+  if (!r.ok) {
+    const why = json.error_description ?? json.error?.message ?? json.error ?? `HTTP ${r.status}`
+    throw new Error(`${what} was refused (${String(why).slice(0, 200)})`)
+  }
+  return json
+}
+
+/**
+ * The user's sign-in for this run: the browser opens Google's sign-in for the iam scope only (PKCE, a one-time state, a
+ * loopback port, online access: no refresh token). Resolves the token answer; nothing is written.
+ */
+function browserSignIn(client) {
+  const verifier = randomBytes(48).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  const state = randomBytes(24).toString('base64url')
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    const done = (fn, value) => {
+      clearTimeout(timer)
+      server.close()
+      fn(value)
+    }
+    const timer = setTimeout(
+      () => done(reject, new Error('no sign-in in the browser within 2 minutes: run the check again')),
+      SIGN_IN_MS,
+    )
+    server.on('error', (e) => done(reject, e))
+    server.listen(0, '127.0.0.1', () => {
+      const redirect = `http://127.0.0.1:${server.address().port}/`
+      const url = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirect,
+        response_type: 'code',
+        scope: SIGN_IN_SCOPES.join(' '),
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+        access_type: 'online',
+      })}`
+      process.stdout.write('Sign in in the browser (Google, iam scope only) for this run.\n')
+      execFile('/usr/bin/open', [url], () => {})
+      server.on('request', async (req, res) => {
+        const q = new URL(req.url ?? '/', redirect).searchParams
+        const reply = (status, text) => {
+          res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end(text)
+        }
+        if (!q.has('code') && !q.has('error')) return reply(404, 'Not found')
+        if (q.get('state') !== state) return reply(400, 'Wrong state: run the check again.')
+        if (q.get('error')) {
+          reply(400, 'Sign-in refused. You can close this tab.')
+          return done(reject, new Error(`the sign-in was refused (${q.get('error')})`))
+        }
+        try {
+          const token = await post(
+            'https://oauth2.googleapis.com/token',
+            new URLSearchParams({
+              grant_type: 'authorization_code',
+              code: q.get('code'),
+              client_id: client.client_id,
+              client_secret: client.client_secret,
+              redirect_uri: redirect,
+              code_verifier: verifier,
+            }),
+            { 'content-type': 'application/x-www-form-urlencoded' },
+            'the sign-in code exchange',
+          )
+          reply(200, 'Signed in for this cloud security check. You can close this tab.')
+          done(resolve, token)
+        } catch (e) {
+          reply(500, 'Sign-in failed. You can close this tab.')
+          done(reject, e)
+        }
+      })
+    })
+  })
+}
+
+/**
+ * The checker's 15-minute token for this run: the user signs in (iam scope only), that token asks the IAM Credentials
+ * API for ow-cloud-checker's token and is revoked at once. Returns what the auth record shows (never a token).
+ */
+async function checkerToken() {
+  let client
+  try {
+    assertPrivateDir(CHECK_HOME)
+    assertPrivateFile(CLIENT)
+    client = JSON.parse(readFileSync(CLIENT, 'utf8')).installed
+  } catch (e) {
+    throw new Error(
+      `the check's OAuth client (${CLIENT}) is missing, not private or not readable (${e.message}): see the runbook, "How to run it"`,
+    )
+  }
+  if (!client?.client_id || !client.client_secret)
+    throw new Error(`${CLIENT} is not a "Desktop app" OAuth client: see the runbook, "How to run it"`)
+  // Token folders left by runs that were stopped (their tokens have expired; removed all the same).
+  for (const entry of readdirSync(CHECK_HOME, { withFileTypes: true }))
+    if (entry.isDirectory() && entry.name.startsWith('run-')) remove(`${CHECK_HOME}/${entry.name}`)
+
+  const user = await browserSignIn(client)
+  try {
+    const scopes = String(user.scope ?? '')
+      .split(/\s+/)
+      .filter(Boolean)
+    const wider = scopes.filter((sc) => !SIGN_IN_SCOPES.includes(sc))
+    if (!scopes.includes(IAM_SCOPE) || wider.length)
+      throw new Error(`the sign-in must hold only the iam scope, it holds ${scopes.join(', ') || 'none'}`)
+    const sa = await post(
+      `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${CHECKER}:generateAccessToken`,
+      JSON.stringify({ scope: ['https://www.googleapis.com/auth/cloud-platform'], lifetime: '900s' }),
+      { authorization: `Bearer ${user.access_token}`, 'content-type': 'application/json' },
+      `asking for ${CHECKER}'s token`,
+    )
+    if (typeof sa.accessToken !== 'string' || !sa.accessToken) throw new Error(`no token for ${CHECKER}`)
+    mkdirSync(GCLOUD_CONFIG, { recursive: true, mode: 0o700 })
+    assertPrivateDir(GCLOUD_CONFIG)
+    tokenDir = mkdtempSync(`${CHECK_HOME}/run-`)
+    chmodSync(tokenDir, 0o700)
+    assertPrivateDir(tokenDir)
+    tokenFile = `${tokenDir}/token`
+    writeFileSync(tokenFile, sa.accessToken, { mode: 0o600, flag: 'wx' })
+    DEADLINE = Date.now() + 7 * 60_000
+    return {
+      ok: true,
+      data: {
+        signIn: 'per run (iam scope only, revoked after)',
+        scopes,
+        as: CHECKER,
+        expires: sa.expireTime,
+      },
+    }
+  } finally {
+    // The user's token can do more than ask for the checker's (the iam scope opens the IAM API): gone at once.
+    await fetch('https://oauth2.googleapis.com/revoke', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: user.access_token ?? '' }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {})
+  }
 }
 
 /** Runs `tasks` (functions returning promises) with at most `n` at a time, keeping their order. */
@@ -306,7 +543,7 @@ async function main() {
     })
   }
 
-  save('auth', await gcloud(['auth', 'list']))
+  save('auth', await checkerToken())
   const names = Object.keys(CHECKS)
   const results = await pool(
     names.map((n) => () => gcloud(CHECKS[n])),
@@ -444,4 +681,5 @@ main()
   })
   .finally(() => {
     if (tmp) remove(tmp)
+    if (tokenDir) remove(tokenDir)
   })
