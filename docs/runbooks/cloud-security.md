@@ -123,9 +123,11 @@ Anything not listed here is drift: report it.
   - `sdk-index-reader`: **no project roles**; reader on the `optiply-python` repository only.
   - Google's own service agents (`service-961583540192@…`, `…@cloudbuild…`, `…@cloudservices…`): their usual roles.
 - `roles/bigquery.jobUser` for the data platform's workload identity pool members (per-person BigQuery sign-in).
-- Workload Identity: pool `github`, provider `github-actions`, condition
-  `assertion.repository == 'Optiply/optiply-workflows' && assertion.ref == 'refs/heads/main'`. Any wider condition:
-  report it.
+- Workload Identity: pool `github`, provider `github-actions`, condition (since 2026-12-07, D)
+  `assertion.repository_id == '1463075571' && assertion.ref == 'refs/heads/main' &&
+  assertion.workflow_ref.startsWith('Optiply/optiply-workflows/.github/workflows/deploy.yml@')`: only `deploy.yml`
+  on `main` of the repository with that numeric ID (a deleted and re-created repository of the same name doesn't
+  match). Any wider condition (by name only, another workflow, another branch): report it.
 
 ### Audit logs
 
@@ -163,12 +165,14 @@ Anything not listed here is drift: report it.
 ### APIs
 
 Security Command Center (Standard) enabled 2026-12-05 so findings can be read from the CLI. Cloud Resource Manager enabled 2026-12-05 (calls made as `ow-cloud-checker` are billed to this
-project, so it needs the API to read the project's IAM policy). Enabled on 2026-12-05: analyticshub, apptopology, artifactregistry, backupdr (no plans or vaults), bigquery and its connection,
+project, so it needs the API to read the project's IAM policy). Enabled on 2026-12-05: analyticshub, apptopology, artifactregistry, bigquery and its connection,
 datapolicy, datatransfer, migration, reservation and storage APIs, billingbudgets, cloudapis, cloudbilling,
 cloudbuild, cloudtrace, compute, containerregistry, dataform, dataplex, datastore, iam, iamcredentials, iap, logging,
 monitoring, oslogin, privilegedaccessmanager, pubsub, secretmanager, securitycenter, securitycentermanagement,
 cloudresourcemanager, servicemanagement, servicenetworking, serviceusage, sql-component, storage-api, storage-component, storage,
-telemetry. None has paid resources. A newly enabled paid API (Cloud NAT, Cloud Armor, SCC Premium, Cloud SQL, …) is
+telemetry. None has paid resources. **Backup and DR (`backupdr`) disabled on 2026-12-07 (E)**: it held no plans or
+vaults. The check's `backup-plans` and `backup-vaults` calls now fail with "API not enabled" (SERVICE_DISABLED):
+that is the expected state, not a failed check. The API enabled again: report it. A newly enabled paid API (Cloud NAT, Cloud Armor, SCC Premium, Cloud SQL, …) is
 cost drift: report it.
 
 BigQuery: a per-project daily query quota (set 2026-11-26, 30 GiB a day) keeps per-person queries
@@ -191,8 +195,11 @@ A finding past its review date counts as new.
 ## Weak spots to revisit
 
 Done on 2026-12-05 (after the first live check): data-access logs for Secret Manager and Storage (B), deletion
-protection on `ow-prod` (C). Still open from that check: the Workload Identity condition on the repository's
-numeric ID and `deploy.yml` only (D), and turning off the unused Backup and DR API (E).
+protection on `ow-prod` (C). Done on 2026-12-07: the Workload Identity condition on the repository's numeric ID and
+`deploy.yml` only (D; tested the same day with a by-hand redeploy of `12bc028`, run 47799139522, green), and the
+unused Backup and DR API turned off (E). The state before each change is in that session's scratchpad (gone now):
+undo D by setting the old condition back (`assertion.repository == 'Optiply/optiply-workflows' && assertion.ref ==
+'refs/heads/main'`), undo E with `gcloud services enable backupdr.googleapis.com`.
 
 - **Default compute account has `roles/editor`** on the project, and Cloud Build builds run as it. Narrowing it to a
   dedicated build account with only the roles a build needs is free and lowers the blast radius of a bad build.
