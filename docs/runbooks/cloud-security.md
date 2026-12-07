@@ -13,11 +13,12 @@ project against it and reports what differs. Set up in session 69 (2026-12-05).
 Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
 
 - **It signs in for each run** (since 2026-12-07, F), not through your gcloud, and stores nothing long-lived: the
-  script opens the browser for a Google sign-in of yours that asks only for the `iam` scope (usually it goes straight
-  through when you're signed in to Google; allow it the first time). It keeps that token in memory, asks for a
+  script opens the browser for a Google sign-in of yours that asks only for the `iam` scope (the account chooser
+  every time, so no sign-in goes through unseen; allow it the first time). It keeps that token in memory, asks for a
   15-minute `ow-cloud-checker` token (in this project only that account has a token creator, and Owner/Editor don't
-  include it), and revokes your token at once. So **be at the Mac when you ask for a check**: it waits 2 minutes for
-  the sign-in. A grant with any wider scope is refused. Why not a stored sign-in: the `iam` scope also opens the IAM
+  include it), and revokes your token at once (`auth.json` records whether the revoke worked; if not, it expires
+  within the hour). So **be at the Mac when you ask for a check**: it waits 2 minutes for the sign-in. A grant with
+  any wider scope is refused. Stopped by a signal, the run removes its token file and half-written results. Why not a stored sign-in: the `iam` scope also opens the IAM
   API with your rights (tested 2026-12-07: listing service accounts answered 200), so a stolen copy could create keys
   for any service account. One stored sign-in was made and tested that day, then revoked and deleted.
   - Once, the project's Desktop OAuth client (free; done 2026-12-07): Cloud Console → Google Auth Platform → Clients →
@@ -41,14 +42,15 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
      (by a person, a tool or an agent) is not run; changing the script means pinning its new hash in the same PR (a
      test fails until then). The script calls gcloud by its absolute path with only the system folders on PATH, in a
      settings folder of its own (`~/.config/ow-cloud-check/gcloud`), with only the checker's token (an access token
-     file in a private folder, removed when the run ends) and a pinned Python (root's
+     file in a private folder, removed when the run ends), an allow-listed environment (no `PYTHONPATH`,
+     `VIRTUAL_ENV`, proxies or `CLOUDSDK_*` of yours; Python run with `-S -I`) and a pinned Python (root's
      `/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13`; gcloud storage and artifacts need 3.10+), so
      your gcloud settings, credentials and Python environment (`~/.config/gcloud`, `virtenv/`) play no part. The hook
      itself runs on `/usr/local/bin/node` too. The script runs every check as `ow-cloud-checker` (gcloud without a shell, prompts off, stdin
      closed) and writes the results to `~/.cache/ow-cloud-check/` (mode 700, files 600; not under `/tmp`, where the
      review agents may write). A run removes the previous results first and swaps its own in at the end, so a run that
      fails or is stopped leaves nothing that could pass for current; its temporary folder is removed too. The whole
-     run stops starting gcloud calls after 7 minutes. The five log reads stop at 500 entries and say so
+     run stops starting gcloud calls 6½ minutes after the sign-in. The five log reads stop at 500 entries and say so
      (`truncated`); the other lists are complete. The agent
      reads those files and this page; its guard (`.claude/hooks/cloud-agent-guard.mjs`) allows exactly that command
      and reads only there, in `docs/`, `deploy/`, `.claude/agents/` and `AGENTS.md`, after resolving symlinks and
@@ -259,16 +261,18 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   the macOS admin group; both run only with the checker's read-only token.
 - **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
   (see "Audit logs").
-- **The review agents' OS sandbox, done 2026-12-07.** Their guard (`.claude/hooks/review-agent-guard.mjs`) now runs
-  every Bash command it allows inside macOS's Seatbelt sandbox (`/usr/bin/sandbox-exec`): writes only to the scratch
-  space and build output/caches (`dist`, `.turbo`, `node_modules/.cache|.vite|.vite-temp|.vitest`,
-  `*.tsbuildinfo`), no reads of credentials (`~/.ssh`, `~/.config/gcloud`, `~/.config/ow-cloud-check`, `.env`
-  files, the Retool exports and corpus), no keychain, Docker socket, DNS or network but localhost. Commands made
-  only of outside-reading tools (`gh`, `curl`, `git ls-remote`, `pnpm audit|outdated|view|why`, `docker` reads, text
-  filters) get the network, `gh`'s sign-in and Docker's socket, with the same write and secret limits. Claude Code's
-  own sandbox couldn't do it: it is session-wide. Tested 2026-12-07: git, biome, typecheck and the whole server
-  test suite (embedded Postgres) pass inside; reading `.env` and credentials, writing to source or home, remote
-  network, DNS, keychain and Docker are refused. Side effects: `git fetch` fails inside (it writes `.git`: fetch
-  before starting the agents), and the cloud guard's tests can't run there (they touch `~/.cache/ow-cloud-check`;
-  CI runs them). Without `sandbox-exec` the guard blocks all Bash (fail closed).
+- **The review agents can run `node -e`** (inline code) and the repo's tests by design, so their guard is not a hard
+  wall: anything they can be tricked into running can do what the user can. A first OS sandbox (macOS Seatbelt
+  around every allowed command) was built on 2026-12-07 and held back after review: its allow-by-default profile
+  left Unix sockets (Docker Desktop, the Chrome bridge), `open`, the clipboard and Apple Events reachable, its
+  "outside" mode let `pnpm` load the repo's `.pnpmfile.cjs` with the network, and home secrets were only listed one
+  by one. Next PR: a deny-by-default profile, reads limited to the repo, the scratch space and the toolchains, no
+  network at all (the main session runs `gh` and `pnpm audit`), writes only to the agent's own temp folder, and the
+  main session checking a reviewed worktree is unchanged before committing. Waiting on that PR.
+- **Guard holes closed on 2026-12-07** (found while reviewing that sandbox): docker global flags passing for the
+  command (`docker -l info run …`; only `--debug` and `--log-level` are allowed before it), container `inspect` and
+  `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
+  status --show-token` in every form, `curl -H @file`, and more credential paths (`~/*_key`, `~/.ow-*token`,
+  FileZilla, gh, kube, boto, shell history, session transcripts, OAuth client downloads, backups, the cloud check's
+  results, globs under hidden home folders).
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

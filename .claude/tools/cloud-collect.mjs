@@ -62,8 +62,12 @@ const AUDIT = `logName="projects/${PROJECT}/logs/cloudaudit.googleapis.com%2Fact
 const LIMIT = 500
 /** gcloud by its absolute path, so nothing earlier on PATH stands in for it. */
 const GCLOUD = `${homedir()}/google-cloud-sdk/bin/gcloud`
-/** The run stops starting gcloud calls 7 minutes after the sign-in (sign-in ≤ 2 + 7 < the agent's 10-minute timeout). */
-let DEADLINE = Date.now() + 9 * 60_000
+/**
+ * The run stops starting gcloud calls 6.5 minutes after the sign-in: sign-in ≤ 2, token ≤ 0.5, gcloud ≤ 6.5, the site
+ * check ≤ 0.5, inside the agent's 10-minute Bash timeout with a minute to spare.
+ */
+const GCLOUD_WINDOW_MS = 6.5 * 60_000
+let DEADLINE = Date.now() + 2.5 * 60_000 + GCLOUD_WINDOW_MS
 /** Where the data-access audit logs are read: a view on _Default the checker may read, holding no BigQuery logs. */
 const DATA_ACCESS = [
   '--bucket=_Default',
@@ -146,11 +150,14 @@ let tokenFile = null
 
 /** gcloud's environment: this user's, minus anything that changes its identity or output, and no prompts. */
 function gcloudEnv() {
+  // An allow-list, not the user's environment: no PYTHONPATH, VIRTUAL_ENV, proxies or CLOUDSDK_ settings of theirs.
   const env = {}
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!/^(CLOUDSDK_|GOOGLE_|BOTO_)/.test(k)) env[k] = v
-  }
+  for (const k of ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ'])
+    if (process.env[k] !== undefined) env[k] = process.env[k]
   env.CLOUDSDK_CORE_DISABLE_PROMPTS = '1'
+  env.CLOUDSDK_CORE_DISABLE_USAGE_REPORTING = 'true'
+  // Python isolated: no site packages, no PYTHON* variables (gcloud brings its own libraries).
+  env.CLOUDSDK_PYTHON_ARGS = '-S -I'
   // The check's own settings folder and only the checker's token: nothing of the user's gcloud sign-in is used.
   env.CLOUDSDK_CONFIG = GCLOUD_CONFIG
   env.CLOUDSDK_AUTH_ACCESS_TOKEN_FILE = tokenFile
@@ -323,7 +330,11 @@ function browserSignIn(client) {
   const state = randomBytes(24).toString('base64url')
   return new Promise((resolve, reject) => {
     const server = createServer()
+    let settled = false
+    let exchanging = false
     const done = (fn, value) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       server.close()
       fn(value)
@@ -344,6 +355,8 @@ function browserSignIn(client) {
         code_challenge_method: 'S256',
         state,
         access_type: 'online',
+        // The account chooser every time: a sign-in never goes through without the user seeing it.
+        prompt: 'select_account',
       })}`
       process.stdout.write('Sign in in the browser (Google, iam scope only) for this run.\n')
       execFile('/usr/bin/open', [url], () => {})
@@ -354,11 +367,15 @@ function browserSignIn(client) {
           res.end(text)
         }
         if (!q.has('code') && !q.has('error')) return reply(404, 'Not found')
+        if (settled || exchanging) return reply(409, 'This sign-in is already used: run the check again.')
         if (q.get('state') !== state) return reply(400, 'Wrong state: run the check again.')
         if (q.get('error')) {
           reply(400, 'Sign-in refused. You can close this tab.')
           return done(reject, new Error(`the sign-in was refused (${q.get('error')})`))
         }
+        // From here the exchange decides: the 2-minute timer can't reject while a token may still come back un-revoked.
+        exchanging = true
+        clearTimeout(timer)
         try {
           const token = await post(
             'https://oauth2.googleapis.com/token',
@@ -389,6 +406,7 @@ function browserSignIn(client) {
  * API for ow-cloud-checker's token and is revoked at once. Returns what the auth record shows (never a token).
  */
 async function checkerToken() {
+  let record = null
   let client
   try {
     assertPrivateDir(CHECK_HOME)
@@ -427,24 +445,24 @@ async function checkerToken() {
     assertPrivateDir(tokenDir)
     tokenFile = `${tokenDir}/token`
     writeFileSync(tokenFile, sa.accessToken, { mode: 0o600, flag: 'wx' })
-    DEADLINE = Date.now() + 7 * 60_000
-    return {
-      ok: true,
-      data: {
-        signIn: 'per run (iam scope only, revoked after)',
-        scopes,
-        as: CHECKER,
-        expires: sa.expireTime,
-      },
-    }
+    DEADLINE = Date.now() + GCLOUD_WINDOW_MS
+    record = { signIn: 'per run (iam scope only)', scopes, as: CHECKER, expires: sa.expireTime }
+    return { ok: true, data: record }
   } finally {
     // The user's token can do more than ask for the checker's (the iam scope opens the IAM API): gone at once.
-    await fetch('https://oauth2.googleapis.com/revoke', {
+    const revoked = await fetch('https://oauth2.googleapis.com/revoke', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token: user.access_token ?? '' }),
       signal: AbortSignal.timeout(10_000),
-    }).catch(() => {})
+    })
+      .then((r) => r.ok)
+      .catch(() => false)
+    if (record) record.userTokenRevoked = revoked
+    if (!revoked)
+      process.stderr.write(
+        "Warning: revoking this run's sign-in failed; it expires within the hour (Google Account → Security → Third-party connections removes it now).\n",
+      )
   }
 }
 
@@ -671,6 +689,15 @@ async function main() {
       : 'All checks succeeded.\n',
   )
 }
+
+// Stopped (the agent's timeout, Ctrl-C): remove this run's token and half-written results before exiting.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
+  process.on(signal, () => {
+    if (tmp) remove(tmp)
+    if (tokenDir) remove(tokenDir)
+    process.stderr.write(`cloud-collect stopped (${signal}): no results were written.\n`)
+    process.exit(1)
+  })
 
 main()
   .catch((e) => {
