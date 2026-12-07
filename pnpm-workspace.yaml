@@ -14,9 +14,11 @@ onlyBuiltDependencies:
 
 # Security fixes for pinned transitive packages (2026-11-18, `pnpm audit`): monaco-editor pins dompurify 3.4.15 even in
 # its latest release; drizzle-kit's deprecated @esbuild-kit loader pins esbuild 0.18 (dev-only: migrations). Drop each
-# when its parent moves on.
+# when its parent moves on. dompurify 3.5.1 since 2026-12-07 (GHSA-hrxw-jjj6-2g2j, fixed in 3.5.0). Monaco's editor
+# runs its own bundled copy (esm/vs/base/browser/dompurify, 3.4.15, without SAFE_FOR_TEMPLATES), so this clears the
+# installed package, not that copy; no app code imports dompurify.
 overrides:
-  dompurify@3.4.15: 3.4.18
+  dompurify@3.4.15: 3.5.1
   "@esbuild-kit/core-utils>esbuild": 0.25.12
   # re2 runs `node-gyp` only when its prebuilt binary can't be used (install-from-cache || node-gyp rebuild); pnpm
   # brings its own node-gyp for install scripts. Its own copy pulled tar 7, every version of which has high
