@@ -10,6 +10,10 @@ options:
   # machines are billed from the first minute. Budget: €5 a month in all.
   logging: CLOUD_LOGGING_ONLY
 timeout: 3600s
+# Builds run as ow-builder, not the default compute account (roles/editor on the project): it may only write the `ow`
+# registry, read the source bucket and write logs (docs/runbooks/cloud-security.md). A build account of its own needs
+# the logging option above (CLOUD_LOGGING_ONLY).
+serviceAccount: projects/optiply-workflows/serviceAccounts/ow-builder@optiply-workflows.iam.gserviceaccount.com
 steps:
   - id: app
     name: gcr.io/cloud-builders/docker

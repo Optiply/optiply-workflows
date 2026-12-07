@@ -105,12 +105,12 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   the 1 GB VM went deep into swap pulling five images at once, the app restarted, and the SSH session running
   `deploy.sh` dropped after it had already rewritten `.env` and `.previous-tag`.
 - **Old images:** the workflow doesn't remove them: keep two versions (see "Everyday").
-- **Sign-in without a key:** Workload Identity pool `github`, provider `github-actions` (condition: repository
-  `Optiply/optiply-workflows` and ref `refs/heads/main`), service account `gh-deployer` (workloadIdentityUser for that
+- **Sign-in without a key:** Workload Identity pool `github`, provider `github-actions` (condition, since
+  2026-12-07: the repository's numeric ID `1463075571`, ref `refs/heads/main` and the workflow `deploy.yml`), service account `gh-deployer` (workloadIdentityUser for that
   repository's principalSet only):
   `roles/cloudbuild.builds.editor` + `roles/serviceusage.serviceUsageConsumer` (project), `roles/storage.admin` on
-  `gs://optiply-workflows_cloudbuild`, `roles/iam.serviceAccountUser` on the default compute SA (builds run as it) and on
-  `ow-vm-prod`, `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
+  `gs://optiply-workflows_cloudbuild`, `roles/iam.serviceAccountUser` on `ow-builder` (builds run as it since 2026-12-07; it may
+  only write the `ow` registry, read the source bucket and write logs) and on `ow-vm-prod`, `roles/compute.osAdminLogin` + `roles/compute.viewer` on `ow-prod`, `roles/iap.tunnelResourceAccessor`
   on the project with the condition `destination.port == 22` (Google refuses that role on a single VM), and the custom
   role `owProjectReader` (only `compute.projects.get`) on the project: `gcloud compute ssh` reads the project's metadata
   before it connects. Without it the deploy stops at "Copy deploy/ to the VM" (2026-11-15).
