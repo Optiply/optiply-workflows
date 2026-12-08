@@ -58,7 +58,8 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
      fails or is stopped leaves nothing that could pass for current; its temporary folder is removed too. The whole
      run stops starting gcloud calls 6 minutes after the checker's token arrives (worst case about 9¼ minutes in all,
      inside the agent's 10-minute timeout). Stopped by a signal (the timeout, Ctrl-C), it stops gcloud, removes the
-     token and the half-written results and revokes your sign-in if it is still live; only a `kill -9` skips that,
+     token and the half-written results and revokes your sign-in if it is still live (5 s at most; no new gcloud calls
+     or token files after the signal); only a `kill -9` skips that,
      leaving the checker's token file (valid 15 minutes) until the next run removes it. A failed revoke fails the
      `auth` check (the agent reports it as High). The five log reads stop at 500 entries and say so
      (`truncated`); the other lists are complete. The agent
@@ -289,11 +290,25 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
   status --show-token` in every form, `curl -H @file`, and more credential paths (`~/.ow-*token`, FileZilla, gh,
   kube, boto, shell history, session transcripts, OAuth client downloads, backups, the cloud check's results).
-- **And on 2026-12-08** (second review round): `docker -v`/`--version` and `node`/`python -v` let any command or
-  script after them through (now only alone). The home folder became an **allow-list**: only the repo (and its main
-  checkout, for a worktree) can be read there, after `~`, `~user`, `..`, `//` and symlinks are resolved; before, a
-  search of a parent folder (`rg token ~/.config`, `rg x ~/Desktop`) or a glob (`cat ~/sftp*`) reached files the list
-  didn't name. Relative paths may not climb (`../x`), `cd`/`pushd` go only into the repo or the scratch space, and
-  `~/.zsh_sessions` and every `~/.*_history` are refused. The `*_key` and `.pem`/`.key` name rules were dropped
-  (the allow-list covers the home folder; they blocked searches for `api_key` and the repo's test certificates).
+- **And on 2026-12-08** (second and third review rounds): `docker -v`/`--version` and `node`/`python -v` let any
+  command or script after them through (now only alone). The home folder became an **allow-list**: only the repo, its
+  main checkout and their worktrees can be read there (plus the agent's own saved tool outputs in this session's
+  `~/.claude/projects/…/tool-results/`), and nothing at or above the home folder (`rg token /Users`, a glob like
+  `/Users/optipl?/x`). Paths are resolved first: `..`, `//` and symlinks the way the kernel does (`link/..` included),
+  letter case ignored (the Mac's disk ignores it: `cat .ENV`, `/users/optiply` were ways in), and only `~` and `~/`
+  accepted (`~+`, `~-`, `~user` refused). Relative paths may not climb (`../x`); `cd`/`pushd` go only into the repo
+  or the scratch space, and later relative paths are checked against the `cd` target too. grep/rg patterns are told
+  apart from files in every spelling (`-eX`, `--regexp=X`, `-f FILE`); `rg -g` globs that could match `.env` are
+  refused. Also refused: `~/.zsh_sessions` and every `~/.*_history`; variables that make git, less, node or the shell
+  run or read something else (`GIT_DIR=`, `GIT_PAGER`, `NODE_OPTIONS`, `PAGER`, …) and `export` of them; `git grep
+  -O`, `rg --pre`; `jq` `env`/`$ENV`/`import`/`-L`; `ps` with `e` (environments); `echo $UPPER_CASE` (except `HOME`,
+  `PWD`, `PATH` and the like); readers that write (`uniq IN OUT`, `xxd -r`, `base64 -o`, `tree -o`, `less -o`, `file
+  -C`); `pmset` other than `-g`. The `*_key` and `.pem`/`.key` name rules were dropped (they blocked searches for
+  `api_key` and the repo's test certificates).
+- **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
+  be read, and three review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
+  and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
+  itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
+  the agent runs, and spellings no round has found yet. Until that PR, treat the review agents as able to read what
+  you can.
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

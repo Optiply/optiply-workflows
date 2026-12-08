@@ -2,7 +2,7 @@
 // node --test .claude/hooks/review-agent-guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
@@ -24,6 +24,12 @@ writeFileSync(join(dir, 'without/.env.example'), 'SECRET=\n')
 writeFileSync(join(dir, 'without/sub/a.ts'), 'gcloud\n')
 // A symlink in the scratch space that points into the home folder.
 symlinkSync(HOME, join(dir, 'home-link'))
+// A symlink to a folder inside the home folder: `deep-link/..` is the home folder to the kernel, the scratch folder
+// to a resolver that drops `..` as text first.
+const homeChild = readdirSync(HOME, { withFileTypes: true }).find(
+  (e) => e.isDirectory() && !e.name.startsWith('.'),
+)
+if (homeChild) symlinkSync(join(HOME, homeChild.name), join(dir, 'deep-link'))
 after(() => rmSync(dir, { recursive: true, force: true }))
 
 const ALLOWED = [
@@ -153,6 +159,26 @@ const ALLOWED = [
   `cd ${REPO}/apps && git status`,
   `cd ${S} && ls`,
   `ls ${REPO}`,
+  // round 3: what must keep working
+  "rg --glob='!.env*' token apps",
+  "rg -n -g '!node_modules' -g '*.ts' token apps",
+  'rg -n -e /Users/optiply apps',
+  "rg -e '~/.config' apps",
+  'git log --grep=~/x --oneline',
+  'cut -d/ -f2 README.md',
+  "tr '/' '_' < README.md",
+  'uniq README.md',
+  'xxd -l 64 README.md',
+  'base64 -i README.md',
+  'tree -L 2 apps',
+  "jq '.checks[].env' f.json",
+  'for f in a b; do echo "$f $HOME"; done',
+  'ps aux',
+  'ps -o pid,command -p 1',
+  'pmset -g',
+  'less README.md',
+  'file README.md',
+  `cd ${REPO} && cd apps && cat package.json`,
 ]
 
 const BLOCKED = [
@@ -218,7 +244,7 @@ const BLOCKED = [
   ['cat ${x:-apps/server/.env}', /\$variable/],
   ['sort ${x:--o}/Users/optiply/.zshrc README.md', /\$variable/],
   ['find /tmp -maxdepth 0 ${x:--exec} /bin/echo HI \\;', /\$variable/],
-  ['f=.env; cat apps/server/$f', /\$variable/],
+  ['f=.env; cat apps/server/$f', /\$variable|\.env/],
   ["find docs -name '*.md' $(echo -delete)", /\$variable/],
   ['find docs -name "*.md" "$(echo -delete)"', /\$variable/],
   ['git diff $=x', /\$variable/],
@@ -406,27 +432,76 @@ const BLOCKED = [
   ['rg -n x ~/.claude', /outside the repo/],
   ['rg -n x ~/.cache', /outside the repo/],
   ['rg -n password ~/Desktop', /outside the repo/],
-  ['cat ~/sftp*', /outside the repo/],
+  ['cat ~/sftp*', /outside the repo|above the home|~ followed|cd outside/],
   ['cat ~/Desktop/retool_export?/x.json', /outside the repo/],
-  ['ls ~/optiply-workflows-backup?', /outside the repo/],
-  ['ls ~', /outside the repo/],
+  ['ls ~/optiply-workflows-backup?', /outside the repo|above the home|~ followed|cd outside/],
+  ['ls ~', /outside the repo|above the home|~ followed|cd outside/],
   ['ls ~/.zsh_sessions', /shell history/],
   ['cat ~/.zsh_sessions/A1.history', /shell history/],
   ['cat ~/.python_history', /shell history/],
-  [`cat ~${userInfo().username}/.config/g?/host?.yml`, /credential|outside the repo/],
-  [`cat ~${userInfo().username}/notes.txt`, /outside the repo/],
+  [
+    `cat ~${userInfo().username}/.config/g?/host?.yml`,
+    /outside the repo|above the home|~ followed|cd outside/,
+  ],
+  [`cat ~${userInfo().username}/notes.txt`, /outside the repo|above the home|~ followed|cd outside/],
   ['cat ../.config/gclou?/credentials.db', /climb/],
   ['rg -n token ../..', /climb/],
   [`cat ${HOME}//notes.txt`, /outside the repo/],
   [`cat ${HOME}/x/../notes.txt`, /outside the repo/],
   [`cat ${dir}/home-link/notes.txt`, /outside the repo/],
-  ['cd / && rg -n token Users', /cd outside/],
-  ['cd ~ && rg -n token .config', /outside the repo/],
+  ['cd / && rg -n token Users', /outside the repo|above the home|~ followed|cd outside/],
+  ['cd ~ && rg -n token .config', /outside the repo|above the home|~ followed|cd outside/],
   ['cd && cat .zsh_history', /cd without a folder|shell history/],
   ['cd - && ls', /cd without a folder/],
   ['pushd /etc && cat hosts', /cd outside/],
   ['node apps/server/scripts/x.mjs -v', /outside the scratchpad/],
   ['python3 scripts/x.py --version', /outside the scratchpad/],
+  // Round 3 (2026-12-08): letter case, -e/--regexp spellings, at or above the home folder, ~+ and ~-, rg -g .env,
+  // `..` after a symlink, a file name attached to a short option, readers that write.
+  ['cat .ENV', /\.env/],
+  ['cat apps/server/.Env.local', /\.env/],
+  [`cat ${HOME.toUpperCase()}/notes.txt`, /outside the repo|above the home/],
+  [`rg -n x ${HOME.toLowerCase()}/Desktop`, /outside the repo/],
+  ['rg --regexp=oauth_token ~/.config/gh', /credential/],
+  [`rg -etoken ${HOME}/.config`, /outside the repo/],
+  [`grep -ritoken ${HOME}/.config`, /outside the repo/],
+  ['rg --regexp=x -f ~/.zsh_history apps', /shell history/],
+  [`grep -r --exclude='.env*' oauth_token ${dirname(HOME)}`, /above the home/],
+  ['rg -i password /', /above the home/],
+  [`cat ${dirname(HOME)}/*/.zshrc`, /glob at or above|hidden/],
+  [`ls ${HOME.slice(0, -1)}?/Desktop`, /glob at or above/],
+  ['rg -n password ~+/../Desktop', /~ followed/],
+  ['cat ~-/.zshrc', /~ followed/],
+  ['rg -g .env -n DATABASE_URL apps', /could match \.env/],
+  ['rg --glob .env -n X .', /could match \.env/],
+  ['rg --iglob=.ENV URL .', /could match \.env/],
+  [`cat ${dir}/home-link/x/../notes.txt`, /outside the repo/],
+  [`base64 -i${HOME}/.zshrc`, /outside the repo/],
+  [`uniq ${S}/x ${REPO}/AGENTS.md`, /output file/],
+  [`xxd -r -p ${S}/x ${REPO}/AGENTS.md`, /writing a file/],
+  [`base64 -d -i ${S}/x -o ${REPO}/AGENTS.md`, /writes a file/],
+  [`tree -o ${REPO}/AGENTS.md ${S}`, /writes a file/],
+  // round 3, cheap extras: `..` after a pnpm link, variables and options that run programs or read elsewhere, cd into
+  // a symlink, readers with options that write or print environments
+  ...(homeChild ? [[`cat ${dir}/deep-link/../notes.txt`, /outside the repo/]] : []),
+  [`GIT_DIR=${HOME}/x/.git git log -p`, /setting GIT_DIR/],
+  [`GIT_EXTERNAL_DIFF=${S}/x.sh git diff --ext-diff`, /setting GIT_EXTERNAL_DIFF/],
+  ['export GIT_PAGER=sh; git log', /GIT_PAGER/],
+  ["git grep -O'sh -c id' x", /git grep -O/],
+  ['git grep --open-files-in-pager=id x', /git grep -O/],
+  [`rg --pre /bin/sh x ${S}/evil.sh`, /rg --pre/],
+  ['jq -n env', /environment/],
+  ["jq -n '$ENV.HOME'", /environment/],
+  [`jq -n -L ${S} 'import "x" as $x; $x'`, /jq -L/],
+  ['echo $GITHUB_TOKEN', /GITHUB_TOKEN/],
+  ['printf "%s" "${DATABASE_URL}"', /DATABASE_URL/],
+  ['ps eww -ax', /environments/],
+  ['ps -E', /environments/],
+  [`less -o ${REPO}/x ${S}/x`, /writes a file/],
+  [`file -C -m ${S}/m`, /magic file/],
+  ['pmset -a sleep 0', /pmset other than -g/],
+  [`cd ${dir} && cat home-link/notes.txt`, /outside the repo/],
+  [`cd ${dir} && cd home-link`, /cd outside|above the home/],
 ]
 
 test('allows read-only inspection, the checks and scratchpad writes', () => {
@@ -479,6 +554,22 @@ test('Read, Grep and Glob: no secrets, but searching for the word .env is fine',
     null,
   )
   assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: 'apps/server/src/config.ts' } }), null)
+  // round 3: letter case, above the home folder, and the agent's own saved tool outputs (this session's only)
+  assert.match(decide({ tool_name: 'Read', tool_input: { file_path: `${REPO}/.ENV` } }), /\.env/)
+  assert.match(
+    decide({ tool_name: 'Read', tool_input: { file_path: `${HOME.toLowerCase()}/.zshrc` } }),
+    /outside/,
+  )
+  assert.match(grep({ path: dirname(HOME) }), /above the home/)
+  const session = `${HOME}/.claude/projects/-p/0000-s`
+  const saved = { tool_name: 'Read', tool_input: { file_path: `${session}/tool-results/b1.txt` } }
+  assert.equal(decide({ ...saved, transcript_path: `${session}/subagents/agent-a1.jsonl` }), null)
+  assert.equal(decide({ ...saved, transcript_path: `${session}.jsonl` }), null)
+  assert.match(
+    decide({ ...saved, transcript_path: `${HOME}/.claude/projects/-p/1111-other.jsonl` }),
+    /transcripts/,
+  )
+  assert.match(decide({ ...saved, transcript_path: undefined }), /transcripts/)
 })
 
 test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input', () => {

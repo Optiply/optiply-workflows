@@ -153,6 +153,8 @@ let userToken = null
 let revoking = null
 /** gcloud processes still running (stopped when the run is). */
 const children = new Set()
+/** Set by the signal handler: no new gcloud calls or token files from then on. */
+let stopping = false
 
 /** gcloud's environment: this user's, minus anything that changes its identity or output, and no prompts. */
 function gcloudEnv() {
@@ -175,6 +177,7 @@ function gcloudEnv() {
 
 /** Runs gcloud with `args` and JSON output (no shell); resolves { ok, data, error }. */
 function gcloud(args) {
+  if (stopping) return Promise.resolve({ ok: false, error: 'not run: the collection was stopped' })
   const timeout = Math.min(90_000, DEADLINE - Date.now())
   if (timeout < 5_000)
     return Promise.resolve({
@@ -486,6 +489,8 @@ async function checkerToken() {
       `asking for ${CHECKER}'s token`,
     )
     if (typeof sa.accessToken !== 'string' || !sa.accessToken) throw new Error(`no token for ${CHECKER}`)
+    // Stopped while that request ran: no token file (the signal handler may already have run its cleanup).
+    if (stopping) throw new Error('stopped')
     mkdirSync(GCLOUD_CONFIG, { recursive: true, mode: 0o700 })
     assertPrivateDir(GCLOUD_CONFIG)
     tokenDir = mkdtempSync(`${CHECK_HOME}/run-`)
@@ -736,7 +741,6 @@ async function main() {
 // Stopped (the agent's timeout, Ctrl-C): stop gcloud, remove this run's token and half-written results, and revoke the
 // user's sign-in if it is still live (5 s at most), before exiting. A SIGKILL skips this: the checker's token file then
 // stays until the next run removes it (it expires 15 minutes after it was made).
-let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
   process.on(signal, () => {
     if (stopping) return
@@ -744,7 +748,9 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
     for (const child of children) child.kill('SIGTERM')
     if (tmp) remove(tmp)
     if (tokenDir) remove(tokenDir)
-    revokeUser(5_000).finally(() => {
+    // At most 5 s, even when the revoke already running (10 s timeout) is the one awaited.
+    Promise.race([revokeUser(5_000), new Promise((resolve) => setTimeout(resolve, 5_000))]).finally(() => {
+      if (tokenDir) remove(tokenDir) // written while the revoke ran
       process.stderr.write(`cloud-collect stopped (${signal}): no results were written.\n`)
       process.exit(1)
     })
