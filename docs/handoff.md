@@ -2009,6 +2009,57 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 72 (2026-12-07/08): cloud security fixes E, D, A, F and the log view; review guard rounds 2–4 (PRs #35, #36, #37)
+
+1. **E, D, A done in production** (runbook `docs/runbooks/cloud-security.md`, "Weak spots", each on the user's yes,
+   state saved first, health 200 after each): the Backup and DR API is off (E); the WIF provider's condition names
+   the repository id, `refs/heads/main` and the deploy workflow (D); builds run as **`ow-builder`** (A: PR #35,
+   `deploy/cloudbuild.yaml` `serviceAccount:`; production `7f5fb4a`), and the default compute account lost Editor,
+   its actAs grant and bucket access and is **disabled**.
+2. **PR #36** (Dependabot: DOMPurify 3.5.1 via a pnpm override, minimatch 11.0.10) merged as `7da89ea`, deployed by
+   the 18:00 run of 2026-12-07.
+3. **F, the checker's own sign-in** (PR #37). Each run opens the browser for a Google sign-in of the user's, `iam`
+   scope only, the account chooser every time, through the project's Desktop OAuth client `ow-cloud-check`
+   (`~/.config/ow-cloud-check/client.json`, 600; the download was deleted). That token asks the IAM Credentials API
+   for a 15-minute `ow-cloud-checker` token and is revoked at once. gcloud runs with its own settings folder, an
+   allow-listed environment, the pinned Python 3.13 and `PATH=/usr/bin:/bin`. **A stored sign-in was rejected:** the
+   `iam` scope also opens the IAM API with the user's rights (tested: listing service accounts answered 200). The
+   one made for the test was revoked and deleted. Tested live on 2026-12-07: 39 checks OK, revoked. **Not run live
+   since:** the stop and revoke changes of rounds 2–4.
+4. **The data-access log view, live in GCP since 2026-12-07:** `_Default/views/ow-data-access`, filter
+   `resource.type="audited_resource" OR "gcs_bucket" OR "service_account"`. A view filter may use only `LOG_ID`,
+   `resource.type` and `SOURCE`, one level deep. `ow-cloud-checker` gets `logging.viewAccessor` through an IAM
+   condition on that exact view name. The new checks: `data-access-secrets-storage-30d`, `data-access-tokens-14d`
+   and `ssh-people-14d`. The tokens check is cut at 500 for now (the 12-07 impersonations; it will settle).
+   **Turning on data-access logs for any other service needs a review of this view first.**
+5. **The review agents' OS sandbox was split out** after round 1 found it leaky (allow-by-default Seatbelt). It
+   will be rebuilt deny-by-default in its own PR (next).
+6. **The review guard, rounds 2–4** (`.claude/hooks/review-agent-guard.mjs`; the user chose what to fix each round):
+   - **Home folder:** an allow-list. Only the checkout, its main checkout and their worktrees can be read; nothing
+     at or above HOME. Paths are resolved with `realpathSync.native` (`link/..` as the kernel does), letter case is
+     ignored, and only `~` and `~/` are accepted.
+   - **grep/rg:** patterns and files are told apart per short group; rg `-g` globs and `--type-add` that could
+     reach `.env` are refused (tested: a type filter reaches a hidden `.env` too).
+   - **Variables:** risky ones are refused, set directly, via `env` or `export`, or as a loop variable. Among them
+     are `GIT_*`, `PAGER`, `NODE_OPTIONS`, `TMPDIR` (a `> $TMPDIR/x` write counted as scratch), `CDPATH`, `FPATH`
+     and `COMMAND_MODE`.
+   - **`cd`:** one folder only, into the repo or the scratch folder, and later relative paths are checked against
+     it.
+   - **Readers that write or run programs** are refused, and so are environment printers (jq `env`, `ps -E`,
+     `echo $UPPER`).
+   - **The agent's own saved outputs:** the Read tool only, one exact file (the folder also holds the main
+     session's outputs).
+   - **docker/node/python `-v`:** allowed only on its own.
+   - **What it is:** the header and the runbook say plainly that it is **a guard against mistakes, not a wall**.
+     `node -e` reads anything; the sandbox PR is the wall.
+7. **PR #37 merged as `d5ee40d`** (a merge commit). CI: one flaky connectors Postgres timeout (`postgres.test.ts`
+   "enforces the statement timeout…"), green on re-run; hook tests 13/13 on Linux. It changes only `.claude/`,
+   `docs/` and `AGENTS.md`, so the 18:00 deploy changes nothing live. The cloud script's sha256 is pinned at
+   `819093ee…`.
+8. **The shared checkout** `/Users/optiply/optiply-workflows` was switched from `feat/cloud-security-agent` to
+   `main` (`d5ee40d`), after checking that no other session was running and nothing was using the folder. The
+   temporary worktree `wt-f` was removed.
+
 ## 14. Session 71 (2026-12-05): corpus migration, Retool workflows rebuilt as drafts in production (no code)
 
 The user asked to migrate the **221 Active Retool workflows** exported to `~/Desktop/corpus` into the production app,
@@ -3398,6 +3449,22 @@ M35 (AI actions: AI resources for Anthropic and OpenAI-compatible providers, an 
 **Progress:** step 0 `11b334b` (with `122e32a` before it: the CLI's `login` no longer echoes the token, found when the user signed in on their stack). Step 1 `4b69a9b`: AI resources. **Plan change (step 1):** the AI resources are **M27's service connectors** (`SERVICE_TYPES` `anthropic`, `openai_compatible`; `AI_ACTIONS` in `services/actions.ts`), so the "AI block" is the **existing resource query block** on an AI resource and the app's AI query the existing resource query: no `type: 'ai'` block. The answer is the query's data (text, the extracted JSON, `{label|labels, reason}`), usage/model/cost/prompts its metadata. Code: `packages/connectors/src/ai/` (`core.ts` the actions and checks, `anthropic.ts` the SDK, `openai.ts` chat completions, `prices.ts`, `fake.ts`); `QueryContext.ai` (`AiRunContext`: `budget {spent, add}`, `tools` for the agent) and the `ai_*` error codes; `RunOptions.ai`. Found: SDK 1.x sends the key as `Authorization: Bearer` (not `x-api-key`); the SDK reads `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` from the environment unless given everything (we pass the key, base URL and `authToken: null`); undici's `fetch` doesn't take the SDK's `Headers` (plain headers passed); a private IP written in the base URL skips the guarded lookup (`checkBaseUrl`). Tests: `packages/connectors/test/ai.test.ts` (12), `apps/server/test/ai-resources.test.ts` (2). Steps 2–4 `2d3c660` (one commit: step 3's provider changes landed in `core.ts` before step 2 was committed): the run's budget (`RunAiBudget`, per execution, shared with function calls, from the checkpoints on resume), the run log line per AI call, `ow_ai_calls_total`/`ow_ai_tokens_total`/`ow_ai_cost_usd_total` (counted in the connectors: playground and apps too); the agent (`ai/agent.ts`; tools described and run by the engine's `aiToolHost` as child runs; tools are called workflows for permissions and the validator); apps already worked (no budget, no agent). Tests: connectors 396, engine 214, definition 195, app-runtime 41, server 631 + 1 skipped. Step 5 `974fe13`: the web (forms, the AI group, typed data in completions, the run view's AI section, the tools picker) and `m35-done-when.spec.ts` (2 passed); web unit 133; shots light and dark in session 39's scratchpad `m35-shots/` (`/private/tmp/claude-501/-Users-optiply-optiply-workflows/5a62e40c-a0f6-4e48-ae2d-a938c7c2f9b9/scratchpad/m35-shots/`). Step 6: the runbook `docs/runbooks/ai.md`, §2.38 "As built", §9ac. Step 7 `ac807b3`: the review (`code-review`, high): 10 found, 10 fixed (§2.38 "As built" lists them; the worst: redirects were followed past the private-network guard; OpenAI's API got `max_tokens` and `strict` schemas it refuses; a repeated tool-call id shared one child run). **Full e2e (before the fixes): 151 passed, 1 failed** in 33.5 min: `webhook-settings` (completions, the known flake from M32/M33; passes alone on the fixed build with `m35-done-when`, `editor`, `connectors`: 9 passed). Final suites on `ac807b3`: connectors 400, engine 214, definition 195, app-runtime 41, web 133, server 631 + 1 skipped; biome ci, typecheck, builds. **M35 is done** except the check by hand against Anthropic (§12 #44).
 
 ## 15. How to start the next session
+
+**Session 72 (2026-12-07/08):** cloud security fixes and the review guard (§14 "Session 72").
+- **Live in production:** E (Backup and DR API off), D (WIF condition), A (builds as `ow-builder`; default compute
+  account disabled), the `ow-data-access` log view and its grant. Production runs `7da89ea` (PR #36); PR #37
+  (`d5ee40d`, `.claude/` and docs only) deploys at the next 18:00 run with no live change.
+- **The checker signs in per run** in the browser (`iam` scope, revoked at once): the user must be at the Mac. A live
+  run would test the stop and revoke changes made since 2026-12-07.
+- **Next (the user's call):** the review agents' OS sandbox PR: deny-by-default, reads only the repo, scratch and
+  toolchains, no network (the main session runs `gh` and `pnpm audit`), writes only to the agent's temp folder, and
+  a check that a reviewed worktree is unchanged before committing. Then step 4, which needs the user's yes: Cloud
+  Build read for `owCloudChecker` (a widening plus a re-pin), pinning the deploy's actions to SHAs, and the legacy
+  `961583540192@cloudbuild` account.
+- **Still open from earlier sessions:** the corpus migration questions (session 71), BO notes NetSuite, Admin Panel
+  Settings, customer companies check B, and confirming refreshes after 2027-01-01.
+
+Ask what's next.
 
 **Session 71 (2026-12-05):** the corpus migration (§14 "Session 71"). No code; nothing deployed.
 - **26 drafts + 9 parked** in production, all unpublished with schedules off; status in the Claude Doc
