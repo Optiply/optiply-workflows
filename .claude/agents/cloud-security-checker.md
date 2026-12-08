@@ -27,10 +27,11 @@ each. You do not fix anything.
   paths, no arguments, nothing else on the line; give the Bash call a timeout of 600000 ms). The guard runs it only
   while the script is the reviewed one (its sha256 is pinned); if it says the script differs, stop and report that as
   **High**: someone or something changed the check itself. It runs a fixed set of read-only checks as the service account
-  **`ow-cloud-checker`** (custom role `owCloudChecker` + the `_Required` audit log view: no writes, no secret values,
-  no bucket objects, no application logs) and writes each result as a JSON file in `~/.cache/ow-cloud-check/`
-  (`/Users/optiply/.cache/ow-cloud-check/`), with `index.json` listing every check, whether it worked, and
-  `truncated: true` when one of the two audit-log reads hit its 500-entry limit (then say it is incomplete). Everything else you do is reading.
+  **`ow-cloud-checker`** (custom role `owCloudChecker` + two log views, `_Required` for admin activity and
+  `ow-data-access` on `_Default` for data access: no writes, no secret values, no bucket objects, no application logs)
+  and writes each result as a JSON file in `~/.cache/ow-cloud-check/` (`/Users/optiply/.cache/ow-cloud-check/`), with
+  `index.json` listing every check, whether it worked, and `truncated: true` when one of the five audit-log reads hit
+  its 500-entry limit (then say it is incomplete). Everything else you do is reading.
 - **You can read** (Read, Grep, Glob) only `/Users/optiply/.cache/ow-cloud-check/`, `docs/`, `deploy/`,
   `.claude/agents/` and `AGENTS.md`. Write paths out in full (no `~`). Give Grep and Glob a `path` in one of them. A guard (`.claude/hooks/cloud-agent-guard.mjs`) enforces
   all of this; if it blocks something you need, do not look for a way around it. Write in the report what you wanted
@@ -48,10 +49,18 @@ each. You do not fix anything.
 
 1. **Collect.** Run `/usr/local/bin/node /Users/optiply/optiply-workflows/.claude/tools/cloud-collect.mjs`. Read its summary.
    If it did not print `Collected N checks` (it failed, or was stopped), stop and report only that: the previous
-   results are removed when a run starts, so there is nothing current to read. If a check failed with a sign-in error
-   ("Reauthentication failed", "gcloud auth login"), stop and report only that: the user runs `gcloud auth login`,
-   then asks again. If it failed with "Failed to impersonate", "API … not enabled" or "does not have permission",
-   report it as a finding (the check could not run) and go on with the rest.
+   results are removed when a run starts, so there is nothing current to read. If its output has a line starting
+   `Warning: revoking this run's sign-in`, report that as **High** too: the user's sign-in (which can reach the IAM
+   API) is still valid for up to an hour; the user removes it in Google Account → Security → Third-party
+   connections. The script opens the user's browser for
+   a Google sign-in (iam scope only) and waits 2 minutes: run it with the Bash timeout at 600000 ms, and if it failed
+   on the sign-in ("no sign-in in the browser", "the sign-in was refused", "OAuth client … missing"), stop and report
+   only that: the user signs in when asked (or sets up the client, runbook "How to run it"), then asks again. If a
+   check failed with "API … not enabled" or "does not have permission", report it as a finding (the check could not
+   run) and go on with the rest. `auth.json` shows the sign-in's scopes: anything but `iam` (plus `openid`, email)
+   would have stopped the run. If the `auth` check failed or `auth.json` has `userTokenRevoked: false`, report it as
+   **High**: the user's sign-in (which can reach the IAM API) is still valid for up to an hour; the user removes it in
+   Google Account → Security → Third-party connections.
 2. **Baseline.** Read `docs/runbooks/cloud-security.md` in full. It is the source of truth for the expected state and
    the accepted findings with their review dates. Today's date (from `index.json`'s `collectedAt`) decides whether a
    review date has passed.
@@ -87,9 +96,10 @@ each. You do not fix anything.
      only its own routes (one to the internet gateway, one per subnet); any other route: **High**.
    - Log sinks (`log-sinks.json`): only `_Required` and `_Default`, with their standard filters, into this project's
      buckets. Any other sink (logs copied elsewhere) or a changed `_Default` filter that drops audit logs: **High**.
-     Log buckets (`log-buckets.json`) and views (`log-views-default.json`): retention and views as the baseline says.
-   - Enabled services (`services.json`): anything new and paid since the baseline. Backup and DR
-     (`backup-plans.json`, `backup-vaults.json`): no plans or vaults.
+     Log buckets (`log-buckets.json`) and views (`log-views-default.json`): retention and views as the baseline says
+     (the `ow-data-access` view's filter unchanged: a wider one could show the checker BigQuery queries).
+   - Enabled services (`services.json`): anything new and paid since the baseline; Backup and DR (`backupdr`)
+     enabled again.
    - **Audit log**: `audit-people-14d.json` (what people changed in 14 days) and `audit-sensitive-30d.json` (IAM,
      keys, firewall, secrets, metadata, APIs, roles, Workload Identity, VM create/delete, disk snapshots and images,
      routes, secrets and secret versions deleted, changed, destroyed or disabled, service accounts and keys deleted,
@@ -97,7 +107,13 @@ each. You do not fix anything.
      image, machine image or disk made by anyone is **High** unless the baseline expects it: it is a copy of
      production data. Routine
      deploys (actAs, Artifact Registry tag deletes, Cloud Build) are expected; say so briefly. Name people by the part
-     before `@` only. The data-access logs (who read a secret or a backup) are not collected: say so.
+     before `@` only.
+   - **Data access** (through the `ow-data-access` view; no values, only who and what):
+     `data-access-secrets-storage-30d.json` (who read a secret value or a bucket object: only the readers the baseline
+     expects; anyone else reading `ow-env` or a backup is **High**), `data-access-tokens-14d.json` (who asked for a
+     service account's token and for which account: the check's own runs for `ow-cloud-checker` are expected; a token
+     for another account, or by someone else, is **High**) and `ssh-people-14d.json` (people who signed in to the VM
+     over SSH: name them; deploys are service accounts and left out).
 5. **Cost.** From what you saw: is everything still the free-tier shape in the baseline (one e2-micro in a US region,
    30 GB pd-standard, the static IP, images kept to 3)? Flag anything that adds cost, with an estimate.
 

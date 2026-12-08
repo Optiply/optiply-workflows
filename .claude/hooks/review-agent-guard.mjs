@@ -8,7 +8,9 @@
 // commands below, used in a read-only way (`git diff` yes, `git push` no; `corepack pnpm test` yes, `pnpm db:migrate`
 // no). Anything not on the list is blocked, so a missed command fails closed. Writes are allowed only to the scratch
 // space (/tmp, /private/tmp, /private/var/folders, $TMPDIR). Secrets (.env files, keys, the Retool exports) can't be
-// read. Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
+// read, and in the home folder only this repo can be read at all (an allow-list: paths are resolved first, so a parent
+// folder, a glob, ~user, ../, // or a symlink can't reach the rest); `cd` only goes into the repo or the scratch space.
+// Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
 //
 // The shell is zsh. Shapes it reads differently from this tokenizer are refused rather than modelled (five review
 // rounds kept finding new ones): an argument whose value the shell decides ($x, ${x:-…}, $( ), backticks; only echo
@@ -16,13 +18,15 @@
 // nested backticks, unquoted heredocs with ${, $( ), backticks or a line ending in \, `<<` next to (( or $[, and sed
 // scripts with [ … ] or anything but p, d, q, = and s.
 //
-// A guard against mistakes and against instructions hidden in the code under review, not a sandbox: code an agent is
-// allowed to run (tests, `node --test`, a script in its scratchpad) is not inspected, and could do anything the user
-// can. Exit 2 blocks the call; stderr is the reason the agent sees.
+// A guard against mistakes, not a wall (and not a sandbox): it decides from a command's text what will be read or
+// written, and review rounds keep finding spellings that slip past it; code an agent is allowed to run (tests,
+// `node -e`, a script in its scratchpad) is not inspected and can do anything the user can. Treat the review agents as
+// able to read what the user can until the OS sandbox (docs/runbooks/cloud-security.md, "Weak spots") is in place.
+// Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -379,17 +383,201 @@ const SECRET_PATH = [
     /\.config\/gcloud|application_default_credentials|(^|\/)\.netrc$|(^|\/)\.npmrc$|(^|\/)\.docker\/config\.json$|(^|\/)\.claude\.json$|(^|\/)\.git-credentials$|(^|\/)hosts\.yml$/,
     'credential files',
   ],
-]
+  [
+    /\.config\/(gh|ow-cloud-check|filezilla)(\/|$)|(^|\/)\.(aws|gnupg|kube|gsutil)(\/|$)|(^|\/)\.boto$|(^|\/)\.claude\.json[^/]*$|(^|\/)\.ow-[^/]*token|client_secret[^/]*\.json$/,
+    'credential files',
+  ],
+  [
+    /(^|\/)\.[^/]*_history$|(^|\/)\.(zsh|bash)_sessions(\/|$)|\.claude\/projects(\/|$)/,
+    'shell history and session transcripts',
+  ],
+  [/optiply-workflows-backups|\.cache\/ow-cloud-check(\/|$)/, 'database backups and the cloud check results'],
+].map(([pattern, reason]) => [new RegExp(pattern.source, `${pattern.flags}i`), reason]) // any letter case (the Mac's disk)
 
-/** Why reading `arg` would expose a secret, or null. */
-function secret(arg) {
-  const path = arg.replace(/^~(?=\/|$)/, HOME)
-  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(path)) return reason
-  return null
+/**
+ * `p` with its symlinks resolved the way the kernel does (`link/..` goes up from the link's target): the longest part
+ * of it that exists, then the rest as written.
+ */
+function real(p) {
+  let head = p
+  let tail = ''
+  for (;;) {
+    try {
+      const r = realpathSync.native(head)
+      return tail ? posix.join(r, tail) : r
+    } catch {
+      if (head === '/' || !head.includes('/')) return posix.normalize(p)
+      tail = tail ? posix.join(posix.basename(head), tail) : posix.basename(head)
+      head = posix.dirname(head)
+    }
+  }
 }
+
+/** True when `p` is `root` or under it, ignoring letter case (the Mac's disk does: /users/x is /Users/x). */
+const inside = (p, root) => {
+  const a = p.toLowerCase()
+  const b = root.toLowerCase().replace(/\/$/, '')
+  return a === b || a.startsWith(`${b}/`)
+}
+
+/** The main checkout's path from a worktree's `.git` file (absolute or relative gitdir), or null. */
+function mainCheckout(dir) {
+  try {
+    const m = /^gitdir: (.+?)\s*$/.exec(readFileSync(`${dir}/.git`, 'utf8'))
+    const gitdir = m && posix.resolve(dir, m[1])
+    const main = gitdir && /^(.+)\/\.git\/worktrees\/[^/]+$/.exec(gitdir)
+    return main ? real(main[1]) : null
+  } catch {
+    return null
+  }
+}
+
+/** The checkout this guard belongs to, its main checkout, and every worktree of that main checkout. */
+const ROOTS = (() => {
+  const repo = real(posix.resolve(posix.dirname(fileURLToPath(import.meta.url)), '../..'))
+  const main = mainCheckout(repo) ?? repo
+  const roots = new Set([repo, main])
+  try {
+    for (const name of readdirSync(`${main}/.git/worktrees`)) {
+      const gitdir = readFileSync(`${main}/.git/worktrees/${name}/gitdir`, 'utf8').trim()
+      if (gitdir) roots.add(real(posix.dirname(posix.resolve(`${main}/.git/worktrees/${name}`, gitdir))))
+    }
+  } catch {}
+  return [...roots]
+})()
+const REAL_HOME = real(HOME)
 
 /** The directory relative paths resolve against: the session's cwd from the hook input. */
 let CWD = process.cwd()
+/** This session's folder under ~/.claude/projects (its saved tool outputs may be read), from the hook input. */
+let SESSION_DIR = null
+
+/** Folders a `cd` earlier in the same command may have moved to: relative words are checked against these too. */
+let CD_TARGETS = []
+
+/** `~`, `..`, `//` and symlinks resolved against `base`; null for a relative word that names nothing (not a path). */
+function absolute(arg, base = CWD) {
+  let p = arg.replace(/^~(?=\/|$)/, HOME)
+  if (!p.startsWith('/')) {
+    if (!/[/*?[~]|^\./.test(p) && !existsSync(`${base}/${p}`)) return null
+    p = `${base}/${p}`
+  }
+  return real(p)
+}
+
+/** Commands whose arguments are text, never files they read (only the named list applies to them). */
+const TEXT_ARGS = new Set(['echo', 'printf', 'tr', 'expr', 'seq', 'date', 'basename', 'dirname', 'test', '['])
+
+/**
+ * Why reading `arg` would expose a secret, or null. Named secrets first (anywhere, any letter case); then an
+ * ALLOW-list for the home folder: only this repo and its worktrees may be read there, and nothing at or above the home
+ * folder (`rg token /Users`, a glob like `/Users/optipl?/x`). Paths are resolved first (`../`, `//`, symlinks, letter
+ * case). A guard against mistakes, not a wall: see the header.
+ */
+function secret(arg, home = true) {
+  const named = arg.replace(/^~(?=\/|$)/, HOME)
+  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(named)) return reason
+  // zsh reads ~+ (the current folder), ~- (the last one), ~1 (the folder stack) and ~name (named folders, users).
+  if (/^~(?!\/|$)/.test(arg))
+    return '~ followed by something other than / (~+, ~-, ~user: give the absolute path)'
+  if (!home) return null
+  // A relative path that climbs (`../x`): the folder it climbs from may not be CWD after a `cd` in the same command.
+  if (!/^[~/]/.test(arg) && /^\.\.(\/|$)/.test(posix.normalize(arg)))
+    return 'relative paths that climb out of the current folder (give the absolute path)'
+  const bases = arg.startsWith('/') || arg.startsWith('~') ? [CWD] : [CWD, ...CD_TARGETS]
+  for (const base of bases) {
+    const why = homeCheck(absolute(arg, base))
+    if (why) return why
+  }
+  return null
+}
+
+/** The home allow-list for a resolved path (null: not a path, or allowed). */
+function homeCheck(path) {
+  if (path === null) return null
+  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(path)) return reason
+  if (inside(REAL_HOME, path))
+    return 'the home folder or a folder above the home folder (it holds credentials)'
+  const glob = path.search(/[*?[]/)
+  if (glob !== -1 && inside(REAL_HOME, path.slice(0, path.lastIndexOf('/', glob)) || '/'))
+    return 'a glob at or above the home folder (it could reach credentials)'
+  if (inside(path, REAL_HOME) && !ROOTS.some((root) => inside(path, root)))
+    return 'files in the home folder outside the repo (they can hold credentials)'
+  return null
+}
+
+/** The index of jq's program: the first plain word, past the values of --arg, --argjson, --slurpfile, --rawfile and
+ * --indent. */
+function jqProgram(rest) {
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i]
+    if (/^--(arg|argjson|slurpfile|rawfile)$/.test(t)) i += 2
+    else if (t === '--indent') i++
+    else if (!t.startsWith('-')) return i
+  }
+  return -1
+}
+
+/** Readers with an option that writes, runs a program or prints environments; null when used plainly. */
+function riskyReader(head, rest) {
+  switch (head) {
+    case 'less':
+    case 'more':
+      return rest.some((t) => /^(-[a-zA-Z]*[oO]|--log-file|--LOG-FILE)/.test(t))
+        ? `${head} -o (it writes a file)`
+        : null
+    case 'file':
+      return rest.some((t) => /^-[a-zA-Z]*C/.test(t)) ? 'file -C (it writes a magic file)' : null
+    case 'pmset':
+      return rest.length && rest[0] === '-g' && rest.every((t) => /^-g$|^[a-z]+$/.test(t))
+        ? null
+        : 'pmset other than -g (it changes settings)'
+    case 'ps': {
+      // macOS ps -E, and BSD-style `e` (no dash), print every process's environment; -e is -A (outside legacy mode,
+      // which needs COMMAND_MODE, a refused variable).
+      const values = /^-[oOpUuGgtMN]$/
+      return rest.some(
+        (t, i) =>
+          (/^-[a-zA-Z]*E/.test(t) || /^[a-zA-Z]*e[a-zA-Z]*$/.test(t)) && !values.test(rest[i - 1] ?? ''),
+      )
+        ? 'ps with e (it prints environments)'
+        : null
+    }
+    case 'jq': {
+      if (rest.some((t) => /^(-[a-zA-Z]*L|--library-path)/.test(t))) return 'jq -L (it loads modules)'
+      if (rest.some((t) => /^(-[a-zA-Z]*f|--from-file)/.test(t)))
+        return 'jq -f (a program in a file is not checked)'
+      // String literals out first: `test("env")` and `{env: .x}` are fine; `env`, `$ENV`, `import` as code are not.
+      const program = (rest[jqProgram(rest)] ?? '').replace(/"(\\.|[^"\\])*"/g, '""')
+      return /(^|[^.\w$])env\b(?!\s*:)|\$ENV|(^|[^.\w$])(import|include|input_filename)\b(?!\s*:)/.test(
+        program,
+      )
+        ? 'jq reading the environment or modules'
+        : null
+    }
+    default:
+      return null
+  }
+}
+
+/** Why `cd`/`pushd` to `args` is blocked: only into the repo or the scratch space, so relative paths stay there. */
+function checkCd(args) {
+  const words = args.filter((t) => !t.startsWith('-') || t === '-' || /^-\d+$/.test(t))
+  if (words.length > 1) return 'cd with two words (zsh replaces part of the current folder with the second)'
+  const target = words[0]
+  if (target !== undefined && /^[+-]\d+$/.test(target))
+    return 'cd to a folder-stack entry (cd to an absolute path)'
+  if (target === undefined || target === '-')
+    return 'cd without a folder or back to the last one (cd to an absolute path)'
+  const named = secret(target, false)
+  if (named) return named
+  const bases = target.startsWith('/') || target.startsWith('~') ? [CWD] : [CWD, ...CD_TARGETS]
+  const paths = bases.map((base) => absolute(target, base) ?? posix.join(base, target))
+  if (!paths.every((path) => ROOTS.some((root) => inside(path, root)) || isScratch(`${path}/`)))
+    return 'cd outside the repo and the scratchpad'
+  CD_TARGETS.push(...paths)
+  return null
+}
 
 /** True when `dir` (or a folder under it, outside node_modules/.git/dist) holds a .env file other than .env.example. */
 function holdsEnvFile(dir) {
@@ -414,7 +602,7 @@ function holdsEnvFile(dir) {
       if (e.isDirectory()) {
         if (!['node_modules', '.git', 'dist', '.turbo', 'coverage', 'target'].includes(e.name))
           queue.push(`${current}/${e.name}`)
-      } else if (/^\.env(\.(?!example$).+)?$/.test(e.name)) return true
+      } else if (/^\.env(\.(?!example$).+)?$/i.test(e.name)) return true
     }
   }
   return seen >= 20000 // too big to tell: treat as holding one
@@ -432,7 +620,6 @@ const READERS = new Set([
   'tail',
   'wc',
   'ls',
-  'tree',
   'file',
   'stat',
   'du',
@@ -450,7 +637,6 @@ const READERS = new Set([
   'dirname',
   'realpath',
   'readlink',
-  'uniq',
   'cut',
   'tr',
   'column',
@@ -463,7 +649,6 @@ const READERS = new Set([
   'fold',
   'expand',
   'od',
-  'xxd',
   'hexdump',
   'strings',
   'sha256sum',
@@ -487,7 +672,6 @@ const READERS = new Set([
   'join',
   'look',
   'iconv',
-  'base64',
   'less',
   'more',
   'lsof',
@@ -634,9 +818,44 @@ function checkCommand(tokens) {
     (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[at].text) || KEYWORDS.has(words[at].text))
   )
     at++
+  if (['echo', 'printf'].includes(words[at]?.text)) {
+    // Upper-case variables are where tokens live ($GITHUB_TOKEN); loop variables and these few are fine.
+    const SAFE = new Set([
+      'HOME',
+      'PWD',
+      'OLDPWD',
+      'USER',
+      'LOGNAME',
+      'TMPDIR',
+      'SHELL',
+      'LANG',
+      'PATH',
+      'TERM',
+    ])
+    for (const t of words.slice(at + 1).filter((w) => w.expands))
+      for (const [, name] of t.text.matchAll(/\$\{?[#!=^~+]*([A-Z_][A-Z0-9_]*)/g))
+        if (!SAFE.has(name)) return `printing $${name} (upper-case variables can hold secrets)`
+  }
   if (!['echo', 'printf'].includes(words[at]?.text) && words.slice(at + 1).some((t) => t.expands))
     return 'arguments holding a $variable, ${…}, $( ) or backticks (run the inner command on its own, then write the value out)'
   return checkWords(args)
+}
+
+/**
+ * Variables that make git, less, node, Python or the shell run another program or read other files, or that move
+ * what the guard trusts: TMPDIR (a `> $TMPDIR/x` write counts as the scratch space), CDPATH (where `cd x` goes),
+ * COMMAND_MODE (legacy `ps -e` prints environments).
+ */
+const RISKY_VARIABLE =
+  /^(GIT_\w*|PAGER|MANPAGER|LESS\w*|EDITOR|VISUAL|NODE_OPTIONS|NODE_PATH|RIPGREP_CONFIG_PATH|BASH_ENV|ENV|ZDOTDIR|HOME|PYTHON\w*|CLOUDSDK_\w*|LD_\w*|DYLD_\w*|TMPDIR|TMP|TEMP|CDPATH|cdpath|XDG_\w*|COMMAND_MODE|FPATH|fpath|PS\d|PROMPT_COMMAND)$/
+
+/** Why the assignment `word` (NAME=value) is blocked, or null. */
+function checkAssignment(word) {
+  const m = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=(.*)$/s.exec(word)
+  if (!m) return null
+  if (RISKY_VARIABLE.test(m[1]))
+    return `setting ${m[1]} (it changes what git, less, node or the shell run or read)`
+  return m[3] ? secret(m[3]) : null
 }
 
 /** Why the command `words` (no redirections) is blocked, or null. */
@@ -645,14 +864,21 @@ function checkWords(words) {
   while (
     at < words.length &&
     (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[at]) || KEYWORDS.has(words[at]))
-  )
+  ) {
+    const why = checkAssignment(words[at])
+    if (why) return why
     at++
+  }
   if (at >= words.length) return null
   const raw = words[at]
   const rest = words.slice(at + 1)
 
   // Loop headers and the like: `for x in a b`, `select`, `case`, functions.
-  if (raw === 'for' || raw === 'select' || raw === 'in') return null
+  if (raw === 'for' || raw === 'select') {
+    // The loop variable is set like an assignment (`for GIT_PAGER in id`).
+    return rest[0] && RISKY_VARIABLE.test(rest[0]) ? `a loop setting ${rest[0]}` : null
+  }
+  if (raw === 'in') return null
   if (raw === 'case' || raw === 'function' || raw.endsWith('()'))
     return 'case statements and function definitions'
 
@@ -678,6 +904,11 @@ function checkWords(words) {
   if (head === 'env') {
     let i = 0
     while (i < rest.length && (rest[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[i]))) {
+      // -S splits its string into more words, assignments included: not modelled.
+      if (/^(-S|--split-string)/.test(rest[i]) || /^-[a-zA-Z]*S/.test(rest[i]))
+        return 'env -S (it splits a string into a command)'
+      const why = checkAssignment(rest[i])
+      if (why) return why
       i += rest[i] === '-u' || rest[i] === '-C' || rest[i] === '-S' ? 2 : 1
     }
     if (i >= rest.length) return 'printing environment variables (they hold secrets)'
@@ -710,19 +941,104 @@ function checkWords(words) {
     return 'running a shell script or a shell reading commands from input'
   }
 
-  // Secrets in any path-like argument, except a search pattern (grep's first non-flag argument).
-  const patternFirst = ['grep', 'egrep', 'fgrep', 'rg', 'awk', 'sed', 'jq'].includes(head)
-  const firstPlain = rest.findIndex((t) => !t.startsWith('-'))
+  // Secrets in any path-like argument, except search patterns: grep/rg's -e/--regexp values (any spelling: -e X,
+  // -eX, -ie X, --regexp=X), or else their first plain word; awk/sed/jq's program. A -f/--file value is a file it reads.
+  const skip = new Set()
+  if (['grep', 'egrep', 'fgrep', 'rg'].includes(head)) {
+    const rg = head === 'rg'
+    // Short options that take a value (the rest of the group, or else the next word).
+    const takes = rg ? 'efgABCmtTjMdEr' : 'efABCmdD'
+    // Long options whose value is the next word: text (skipped) or a file it reads (checked).
+    const longText = rg
+      ? /^--(after-context|before-context|context|max-count|type|type-not|threads|max-depth|max-columns|replace|encoding|sort|sortr|type-add|color|colors|engine|max-filesize|path-separator|context-separator|field-match-separator|field-context-separator)$/
+      : /^--(after-context|before-context|context|max-count|directories|devices|label|color|colour|binary-files)$/
+    const longFile = /^--(file|ignore-file)$/
+    const checkGlob = (glob) =>
+      !glob.startsWith('!') && globMatchesEnv(glob) ? 'rg -g with a glob that could match .env files' : null
+    let explicit = false
+    let first = -1
+    for (let i = 0; i < rest.length; i++) {
+      const t = rest[i]
+      if (t === '--') {
+        if (first === -1 && !explicit) first = i + 1
+        break
+      }
+      if (t === '--regexp') {
+        explicit = true
+        skip.add(++i)
+      } else if (/^--regexp=/.test(t)) {
+        explicit = true
+        skip.add(i)
+      } else if (longFile.test(t)) {
+        if (t === '--file') explicit = true
+        i++ // the file is checked below like any word
+      } else if (/^--file=/.test(t)) explicit = true
+      else if (rg && /^--i?glob$/.test(t)) {
+        // An include glob overrides rg's skipping of hidden files (`rg -g .env x .`); an exclusion (!…) is fine.
+        const why = checkGlob(rest[++i] ?? '')
+        if (why) return why
+        skip.add(i)
+      } else if (rg && /^--i?glob=/.test(t)) {
+        const why = checkGlob(t.replace(/^--i?glob=/, ''))
+        if (why) return why
+        skip.add(i)
+      } else if (longText.test(t)) skip.add(++i)
+      else if (/^-[^-]/.test(t)) {
+        // A short group (-nig .env, -etoken, -A2): the first letter that takes a value takes the rest, or the next word.
+        const letters = t.slice(1)
+        const j = [...letters].findIndex((c) => takes.includes(c))
+        if (j === -1) continue
+        const letter = letters[j]
+        let value = letters.slice(j + 1).replace(/^=/, '')
+        let at = i
+        if (!value) {
+          at = ++i
+          value = rest[at] ?? ''
+        }
+        if (letter === 'e') {
+          explicit = true
+          skip.add(at)
+        } else if (letter === 'f')
+          explicit = true // a file: checked below (attached or not)
+        else if (letter === 'g') {
+          const why = checkGlob(value)
+          if (why) return why
+          skip.add(at)
+        } else if (at !== i || at === i) skip.add(at) // numbers, types, encodings: text
+      } else if (first === -1) first = i
+    }
+    if (!explicit && first !== -1) skip.add(first)
+  } else if (head === 'jq') skip.add(jqProgram(rest))
+  else if (['awk', 'sed'].includes(head) && !rest.includes('-e') && !rest.includes('-f'))
+    skip.add(rest.findIndex((t) => !t.startsWith('-')))
+  // Text values of options, not files: cut's delimiter, git's search strings.
+  const textValue = { cut: /^-[dfcb]$/, git: /^(-S|-G|-L|--grep|--author|--committer)$/ }[head]
+  if (textValue) for (let i = 0; i < rest.length - 1; i++) if (textValue.test(rest[i])) skip.add(i + 1)
+  const home = !TEXT_ARGS.has(head)
   for (let i = 0; i < rest.length; i++) {
-    if (patternFirst && i === firstPlain && !rest.includes('-e') && !rest.includes('-f')) continue
-    if (/^--exclude(-dir)?=/.test(rest[i])) continue // a file it leaves out is not read
-    const value = /^--?[\w-]+=(.+)$/.exec(rest[i])?.[1] ?? rest[i]
-    const s = secret(value)
+    const t = rest[i]
+    if (skip.has(i)) continue
+    if (/^--exclude(-dir)?=/.test(t)) continue // a file it leaves out is not read
+    if (head === 'git' && /^--(grep|author|committer)=/.test(t)) continue // patterns, not files
+    const value = /^--?[\w-]+=(.+)$/.exec(t)?.[1] ?? t
+    const s = secret(value, home)
     if (s) return s
+    // A file name attached to a short option (`base64 -i.env`, `grep -nf/x`): every suffix after the letters is
+    // checked like a word (except git's -S/-G/-L search strings).
+    if (/^-[a-zA-Z0-9]/.test(t) && !(head === 'git' && /^-[SGL]/.test(t)))
+      for (let k = 2; k < t.length; k++) {
+        const suffix = t.slice(k)
+        if (suffix === '/' || /^[a-zA-Z0-9]*$/.test(suffix)) continue
+        const a = secret(suffix, home)
+        if (a) return a
+      }
   }
   if (rest.some((t) => PRODUCTION.test(t)) && head !== 'grep' && head !== 'rg' && head !== 'git')
     return 'production'
 
+  if (head === 'cd' || head === 'pushd') return checkCd(rest)
+  const risky = riskyReader(head, rest)
+  if (risky) return risky
   if (READERS.has(head)) return null
 
   switch (head) {
@@ -731,9 +1047,13 @@ function checkWords(words) {
     case 'declare':
     case 'typeset':
     case 'alias':
-      return rest.length === 0 || rest.some((t) => t === '-p')
-        ? 'printing environment variables (they hold secrets)'
-        : null
+      if (rest.length === 0 || rest.some((t) => t === '-p'))
+        return 'printing environment variables (they hold secrets)'
+      for (const t of rest) {
+        const why = checkAssignment(t) ?? (RISKY_VARIABLE.test(t) ? `exporting ${t}` : null)
+        if (why) return why
+      }
+      return null
     case 'sort':
       for (let i = 0; i < rest.length; i++) {
         const out = rest[i] === '-o' ? rest[i + 1] : /^(-o|--output=)(.+)$/.exec(rest[i])?.[2]
@@ -757,7 +1077,26 @@ function checkWords(words) {
         ? "a recursive grep over a folder with a .env file (add --exclude='.env*', or use rg, which skips it)"
         : null
     }
+    case 'uniq': {
+      // uniq IN OUT writes OUT; -f N and -s N take a number.
+      const files = rest.filter((t, i) => !t.startsWith('-') && !/^-[fs]$/.test(rest[i - 1] ?? ''))
+      return files.length <= 1 ? null : 'uniq with an output file'
+    }
+    case 'xxd': {
+      // xxd IN OUT writes OUT; -r turns a dump back into bytes (to write a file).
+      const values = /^-(c|cols|g|groupsize|l|len|s|seek|o|offset|n|name)$/
+      const files = rest.filter((t, i) => !t.startsWith('-') && !values.test(rest[i - 1] ?? ''))
+      return rest.some((t) => /^-(r|revert)$/.test(t)) || files.length > 1 ? 'xxd writing a file' : null
+    }
+    case 'base64':
+    case 'tree':
+      return rest.some((t) => /^(-o|--output)(=|$)|^-[a-zA-Z]*o/.test(t))
+        ? `${head} -o (it writes a file)`
+        : null
     case 'rg':
+      if (rest.some((t) => /^--pre(=|$)/.test(t))) return 'rg --pre (it runs a program on every file)'
+      // A type's globs override rg's skipping of hidden files, like -g (`--type-add 'z:.env' -tz`).
+      if (rest.some((t) => /^--type-add(=|$)/.test(t))) return 'rg --type-add (a type can match .env files)'
       return rest.some((t) => /^(-u+|--hidden|--no-ignore.*|-\w*u\w*|--unrestricted)$/.test(t) || t === '-.')
         ? 'rg over hidden or ignored files (they include .env)'
         : null
@@ -873,6 +1212,8 @@ function checkGit(rest) {
   if (sub === undefined || sub === '--version') return null
   if (after.some((t) => /^--output(=|$)|^-o$/.test(t)) && sub !== 'grep')
     return 'git writing its output to a file'
+  if (sub === 'grep' && after.some((t) => /^(-[^-]*O|--open-files-in-pager)/.test(t)))
+    return 'git grep -O (it runs a program)'
   if (GIT_READS.has(sub)) return null
   switch (sub) {
     case 'branch': {
@@ -932,15 +1273,34 @@ function checkGh(rest) {
   if (group === 'api') {
     for (let i = 0; i < rest.length; i++) {
       const t = rest[i]
-      const method = t === '-X' || t === '--method' ? rest[i + 1] : /^(-X|--method=)(.+)$/.exec(t)?.[2]
-      if (method && method.toUpperCase() !== 'GET') return 'GitHub API writes'
-      if (/^(-f|-F|--field|--raw-field|--input)(=|$)/.test(t) || /^-[a-zA-Z]*[fF]$/.test(t)) {
-        return 'GitHub API writes (a request with fields is a POST)'
-      }
       if (/^graphql$/.test(t)) return 'the GitHub GraphQL API (it can write)'
+      if (t.startsWith('--')) {
+        const [name, inline] = t.split(/=(.*)/s)
+        if (/^--(field|raw-field|input)$/.test(name))
+          return 'GitHub API writes (a request with fields is a POST)'
+        if (name === '--method' && (inline ?? rest[i + 1] ?? '').toUpperCase() !== 'GET')
+          return 'GitHub API writes'
+        continue
+      }
+      if (!/^-[A-Za-z]/.test(t)) continue
+      // A short-flag group as pflag reads it (-iXDELETE, -ftitle=x): a flag that takes a value ends the group, and
+      // the rest of the word (after an optional =) or the next word is its value.
+      const letters = t.slice(1)
+      for (let j = 0; j < letters.length; j++) {
+        const c = letters[j]
+        if (c === 'f' || c === 'F') return 'GitHub API writes (a request with fields is a POST)'
+        if (c === 'X') {
+          const value = letters.slice(j + 1).replace(/^=/, '') || rest[i + 1] || ''
+          if (value.toUpperCase() !== 'GET') return 'GitHub API writes'
+          break
+        }
+        if ('Hpqt'.includes(c)) break // header, preview, jq, template: the rest is the value
+      }
     }
     return null
   }
+  if (group === 'auth' && rest.some((t) => /^--show-token(=|$)|^-[a-zA-Z]*t/.test(t)))
+    return 'gh auth status --show-token (it prints the GitHub token)'
   if (!(group in GH_READS))
     return `gh ${group ?? ''} (only reading PRs, issues, runs and the API is allowed)`.trim()
   const reads = GH_READS[group]
@@ -949,13 +1309,28 @@ function checkGh(rest) {
     : `gh ${group} ${action ?? ''} (a GitHub write)`.trim()
 }
 
-function checkDocker(rest) {
+function checkDocker(all) {
+  // Global flags come before the command; their values must not pass for it (`docker -l info run …`). Only these
+  // two are allowed: --host, --context and --config would point docker at another daemon or at plugins.
+  let at = 0
+  while (at < all.length && all[at].startsWith('-')) {
+    const t = all[at]
+    // Only alone: docker reads -v/--version as a flag and still runs a command after it (`docker -v compose down -v`).
+    if (t === '--version' || t === '-v')
+      return all.length === 1 ? null : `docker ${t} followed by more (docker runs the rest)`
+    if (/^(-D|--debug)$/.test(t)) at++
+    else if (/^(-l|--log-level)$/.test(t)) at += 2
+    else if (/^--log-level=/.test(t)) at++
+    else return `docker ${t} (only --debug and --log-level may come before the command)`
+  }
+  const rest = all.slice(at)
   const plain = rest.filter((t) => !t.startsWith('-'))
-  const reads = ['ps', 'images', 'info', 'version', 'logs', 'inspect', 'stats', 'top', 'port', 'history']
-  if (rest[0] === '--version' || reads.includes(plain[0])) return null
+  // Not inspect or logs: a container's inspect shows its environment (the stack's .env values), its logs may too.
+  const reads = ['ps', 'images', 'info', 'version', 'stats', 'top', 'port', 'history']
+  if (reads.includes(plain[0])) return null
   const groups = {
     image: ['ls', 'inspect', 'history'],
-    container: ['ls', 'inspect', 'logs', 'top', 'port'],
+    container: ['ls', 'top', 'port'],
     volume: ['ls', 'inspect'],
     network: ['ls', 'inspect'],
     system: ['df', 'info'],
@@ -1004,6 +1379,8 @@ function checkCurl(rest) {
       return 'HTTP write requests'
     if ((opt === '-w' || opt === '--write-out') && /^@|%output|%\{?output/i.test(value ?? ''))
       return 'curl --write-out reading a file (@) or writing one (%output)'
+    if (/^(-H|--header|-A|--user-agent|-e|--referer)$/.test(opt) && /^@/.test(value ?? ''))
+      return `curl ${opt} @file (it sends a file's contents)`
     if ((opt === '-o' || opt === '--output') && !isScratch(value ?? ''))
       return 'downloading files outside the scratchpad'
   }
@@ -1140,7 +1517,8 @@ function checkExec(args) {
 
 function checkRuntime(head, rest) {
   if (rest.length === 0) return `${head} reading code from its input`
-  if (rest.some((t) => /^(-v|--version|-V)$/.test(t))) return null
+  // Only alone: `node script.js -v` runs the script (the flag goes to it).
+  if (rest.length === 1 && /^(-v|--version|-V)$/.test(rest[0])) return null
   if (head === 'node' && rest[0] === '--test') return null
   // Code given inline or a script in the scratchpad: allowed (not inspected; see the header).
   const flag = rest.find((t) => t.startsWith('-'))
@@ -1152,7 +1530,18 @@ function checkRuntime(head, rest) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** Why a Bash command is blocked, or null. */
+let depth = 0
 export function check(command) {
+  if (depth === 0) CD_TARGETS = []
+  depth++
+  try {
+    return checkOne(command)
+  } finally {
+    depth--
+  }
+}
+
+function checkOne(command) {
   if (command.length > 16384) return 'commands over 16 KB'
   if (command.includes('\0')) return 'a NUL byte (the shell cuts words there)'
   // `(( a << 2 ))` and `$[ a << 2 ]` shift bits; the tokenizer would take `<<` for a heredoc. Quoted heredoc bodies are
@@ -1215,6 +1604,22 @@ function globMatchesEnv(glob) {
   return !re || ['.env', '.env.local', '.env.production', '.env.test', '.ENV'].some((name) => re.test(name))
 }
 
+/**
+ * True when `value` is one of this session's saved tool outputs (Claude Code stores large outputs there and tells the
+ * agent to Read them): an exact plain file, for the Read tool only. The folder also holds the main session's outputs,
+ * so no listing, search or glob.
+ */
+function savedOutput(value) {
+  if (!SESSION_DIR || !value.startsWith('/') || /[*?[]/.test(value)) return false
+  const path = absolute(value)
+  if (!path || posix.dirname(path).toLowerCase() !== `${SESSION_DIR}/tool-results`.toLowerCase()) return false
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
 /** Read, Grep and Glob: no secrets. */
 export function checkPath(tool, input) {
   const values =
@@ -1222,6 +1627,7 @@ export function checkPath(tool, input) {
   for (const value of values) {
     if (!value) continue
     if (tool === 'Read') {
+      if (savedOutput(value)) continue
       const s = secret(value)
       if (s) return s
       continue
@@ -1238,6 +1644,11 @@ export function checkPath(tool, input) {
 export function decide(event) {
   const input = event.tool_input ?? {}
   if (typeof event.cwd === 'string' && event.cwd.startsWith('/')) CWD = event.cwd
+  CD_TARGETS = []
+  // The session's folder: …/<project>/<session>.jsonl, or …/<project>/<session>/subagents/agent-….jsonl for an agent.
+  const transcript = typeof event.transcript_path === 'string' ? event.transcript_path : ''
+  const m = /^(\/.+\/\.claude\/projects\/[^/]+\/[^/]+?)(\.jsonl|\/subagents\/[^/]+\.jsonl)$/.exec(transcript)
+  SESSION_DIR = m && !m[1].includes('/../') ? real(m[1]) : null
   if (event.tool_name === 'Bash') return check(String(input.command ?? ''))
   if (['Read', 'Grep', 'Glob'].includes(event.tool_name)) return checkPath(event.tool_name, input)
   return null

@@ -34,8 +34,9 @@ its new hash in the guard in the same PR (a test fails until then). The project 
 information: the user wants a high level of security at all times. Never widen the account's role or the guard without
 the user's word.
 
-- **On demand:** run it when asked ("run the cloud security checker", "check the cloud alerts"). It needs a live
-  gcloud sign-in (`gcloud auth login`).
+- **On demand:** run it when asked ("run the cloud security checker", "check the cloud alerts"). It needs a
+  sign-in in the browser at each run (the user's, `iam` scope only, revoked after; not the user's gcloud), so the user
+  must be at the Mac.
 - **Fixes:** show the user the report and wait. Only after the user's yes, the main session runs each approved fix,
   one at a time: save the current state first (`describe … --format=yaml` to the scratchpad), make the change, check
   the site (health 200), then update the baseline page. Never a fix that takes the project over €5 a month.

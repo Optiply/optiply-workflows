@@ -31,14 +31,14 @@ export const NODE = '/usr/local/bin/node'
 export const SCRIPT = `${REPO}/.claude/tools/cloud-collect.mjs`
 export const COMMAND = `${NODE} ${SCRIPT}`
 /** sha256 of the reviewed collection script. Changing the script means pinning its new hash here, in the same PR. */
-export const SCRIPT_SHA256 = 'f388d2b96d3b071b44ee79478f21a2de08ea2f8194166f629aebee85b8b2c4fe'
+export const SCRIPT_SHA256 = '819093ee5cc735d7f7a54fbe9a1e43f85a923b6ce2661d712e8e37988a881daf'
 
 /** Repo folders the agent may read (real paths): docs, deploy files, its own agent file and AGENTS.md. */
 const REPO_READABLE = ['docs', 'deploy', '.claude/agents', 'AGENTS.md'].map((d) => `${REPO}/${d}`)
 
 /** Names that are never read in the repo folders: env files, keys and credentials. */
 const NEVER =
-  /(^|\/)\.env|(^|\/)\.ssh(\/|$)|credential|secret|token|\.pem$|\.key$|id_(rsa|ed25519|ecdsa)|\.config\/gcloud/i
+  /(^|\/)\.env|(^|\/)\.ssh(\/|$)|credential|secret|token|\.pem$|\.key$|id_(rsa|ed25519|ecdsa)|\.config\/(gcloud|ow-cloud-check)/i
 
 /** Files the collection script writes: lowercase names ending in .json. */
 const OUT_FILE = /^[a-z0-9-]+\.json$/
