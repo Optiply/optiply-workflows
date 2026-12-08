@@ -20,7 +20,8 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
   check fails, the agent reports it as High, and the token expires within the hour unless you remove it in Google
   Account → Security → Third-party connections). So **be at the Mac when you ask for a check**: it waits 2 minutes
   for the sign-in. A grant with any wider scope is refused. Stopped by a signal, the run stops gcloud, removes its
-  token file and half-written results, and revokes your token if it is still live. Why not a stored sign-in: the
+  token file and half-written results, and tries for 5 s to revoke your token if it is still live; if that fails or
+  runs out it prints a warning (the agent reports it as High) and the token expires within the hour. Why not a stored sign-in: the
   `iam` scope also opens the IAM
   API with your rights (tested 2026-12-07: listing service accounts answered 200), so a stolen copy could create keys
   for any service account. One stored sign-in was made and tested that day, then revoked and deleted.
@@ -58,8 +59,8 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
      fails or is stopped leaves nothing that could pass for current; its temporary folder is removed too. The whole
      run stops starting gcloud calls 6 minutes after the checker's token arrives (worst case about 9¼ minutes in all,
      inside the agent's 10-minute timeout). Stopped by a signal (the timeout, Ctrl-C), it stops gcloud, removes the
-     token and the half-written results and revokes your sign-in if it is still live (5 s at most; no new gcloud calls
-     or token files after the signal); only a `kill -9` skips that,
+     token and the half-written results and tries for 5 s to revoke your sign-in if it is still live (a warning if
+     that fails or runs out; no new gcloud calls or token files after the signal); only a `kill -9` skips that,
      leaving the checker's token file (valid 15 minutes) until the next run removes it. A failed revoke fails the
      `auth` check (the agent reports it as High). The five log reads stop at 500 entries and say so
      (`truncated`); the other lists are complete. The agent
@@ -305,8 +306,17 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   `PWD`, `PATH` and the like); readers that write (`uniq IN OUT`, `xxd -r`, `base64 -o`, `tree -o`, `less -o`, `file
   -C`); `pmset` other than `-g`. The `*_key` and `.pem`/`.key` name rules were dropped (they blocked searches for
   `api_key` and the repo's test certificates).
+- **Round 4 (2026-12-08):** setting `TMPDIR`/`TMP`/`TEMP` is refused (a `> $TMPDIR/x` write counted as the scratch
+  space, so it could overwrite the guard or plant a tool in `/opt/homebrew/bin`), as are `CDPATH`, `COMMAND_MODE`,
+  `FPATH`, `PS4` and `XDG_*`, `env NAME=…` and `env -S`, loop variables named like those, `cd` with two words (zsh's
+  `cd OLD NEW`) or a folder-stack entry, rg globs inside short groups (`-ng .env`, `-g=.env`) and `--type-add` (a
+  type's globs reach hidden files too), `git grep -nO…`, any file name attached to a short option (`base64 -i.env`),
+  jq `-f` and `env` past `--arg` values, and zsh's `$=NAME`. `cut` reads files again only inside the allow-list. The
+  agent's own saved outputs are readable with the Read tool only, one exact file (the folder also holds the main
+  session's outputs: no `cat`, Grep or listing). No longer refused: `git log -S'/Users/…'`, `rg -A 2 '~/…'`, jq
+  filters that mention `env` as a string or key, and `ps -ef` (`-e` is `-A` on macOS; `-E` prints environments).
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
-  be read, and three review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
+  be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
   itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
   the agent runs, and spellings no round has found yet. Until that PR, treat the review agents as able to read what

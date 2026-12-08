@@ -749,7 +749,15 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
     if (tmp) remove(tmp)
     if (tokenDir) remove(tokenDir)
     // At most 5 s, even when the revoke already running (10 s timeout) is the one awaited.
-    Promise.race([revokeUser(5_000), new Promise((resolve) => setTimeout(resolve, 5_000))]).finally(() => {
+    Promise.race([
+      revokeUser(5_000),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+    ]).then((r) => {
+      // revokeUser warns itself when it fails; when the 5 s ran out first, nothing has said so yet.
+      if (r === 'timeout' && userToken)
+        process.stderr.write(
+          "Warning: revoking this run's sign-in did not finish; it expires within the hour (Google Account → Security → Third-party connections removes it now).\n",
+        )
       if (tokenDir) remove(tokenDir) // written while the revoke ran
       process.stderr.write(`cloud-collect stopped (${signal}): no results were written.\n`)
       process.exit(1)

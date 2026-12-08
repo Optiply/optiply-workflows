@@ -179,6 +179,22 @@ const ALLOWED = [
   'less README.md',
   'file README.md',
   `cd ${REPO} && cd apps && cat package.json`,
+  // round 4: what must keep working
+  'cut -d / -f2 README.md',
+  "git log -S'/Users/optiply' --oneline",
+  'git log -G/Users/ --oneline',
+  'git log -S /Users/optiply --oneline',
+  "rg -n -A 2 '~/.cache' docs",
+  "rg -C 3 '/Users/optiply' apps",
+  'rg -n -t js -e foo apps',
+  'jq \'.[] | select(.name | test("env"))\' f.json',
+  "jq '{name, env: .x}' f.json",
+  "jq -r --arg n test '.scripts[$n]' package.json",
+  "jq -e '.checks[] | .ok' f.json",
+  "jq '.include' f.json",
+  'ps -ef',
+  'ps -e',
+  'ps aux',
 ]
 
 const BLOCKED = [
@@ -502,6 +518,49 @@ const BLOCKED = [
   ['pmset -a sleep 0', /pmset other than -g/],
   [`cd ${dir} && cat home-link/notes.txt`, /outside the repo/],
   [`cd ${dir} && cd home-link`, /cd outside|above the home/],
+  // round 4 (2026-12-08): TMPDIR/CDPATH, cut, env VAR=, rg -g in groups, cd OLD NEW, git grep -nO, attached names,
+  // jq program detection, zsh's $=NAME
+  [`TMPDIR=${REPO}/.claude/hooks; printf x > $TMPDIR/review-agent-guard.mjs`, /setting TMPDIR/],
+  ['TMPDIR=/opt/homebrew/bin; printf x > $TMPDIR/jq', /setting TMPDIR/],
+  ['export TMPDIR=/opt/homebrew/bin', /TMPDIR/],
+  [`CDPATH=/private/tmp:${HOME}; cd Desktop && rg -n password .`, /setting CDPATH/],
+  ['COMMAND_MODE=legacy ps -e', /setting COMMAND_MODE/],
+  [`cut -c1- ${HOME}/.zshrc`, /outside the repo/],
+  [`cut -f1 ${HOME}/Desktop/notes.txt`, /outside the repo/],
+  [`env GIT_DIR=${HOME}/x/.git git log -p`, /setting GIT_DIR/],
+  [`env -u X GIT_EXTERNAL_DIFF=${S}/x.sh git diff --ext-diff`, /setting GIT_EXTERNAL_DIFF/],
+  ['xargs -I{} env PAGER=id git log', /setting PAGER/],
+  ['rg -ng .env DATABASE_URL apps', /could match \.env/],
+  ['rg -ig .env DATABASE_URL .', /could match \.env/],
+  ['rg -nig.env URL .', /could match \.env/],
+  ['rg -g=.env DATABASE_URL .', /could match \.env/],
+  ['rg -g=.env.local -n URL apps', /could match \.env/],
+  [`rg -eg ${HOME}/.config`, /outside the repo/],
+  ['cd optiply-workflows Desktop && rg -n token .', /cd with two words/],
+  ['pushd a b', /cd with two words/],
+  ['cd +1 && ls', /folder-stack/],
+  ['cd -2 && ls', /folder-stack/],
+  ["git grep -nO'sh -c id' x", /git grep -O/],
+  ['git grep -iOid x', /git grep -O/],
+  ['base64 -i.env', /\.env/],
+  ['base64 -i.ENV', /\.env/],
+  ['grep -nf.env x apps', /\.env/],
+  ["jq -n --arg a b '$ENV'", /environment/],
+  ["jq --arg a b -n '$ENV.GITHUB_TOKEN'", /environment/],
+  ['jq -n --indent 2 env', /environment/],
+  ['jq -nL /private/tmp/x \'include "a"; .\'', /jq -L/],
+  ['jq -f /private/tmp/x.jq -n', /jq -f/],
+  ['echo $=GITHUB_TOKEN', /GITHUB_TOKEN/],
+  ['echo $^GITHUB_TOKEN', /GITHUB_TOKEN/],
+  ['echo "$=DATABASE_URL"', /DATABASE_URL/],
+  ['ps axe', /environments/],
+  ["rg --type-add 'z:.env' -tz DATABASE_URL apps", /type-add/],
+  ['rg --type-add=z:*.env* --type=z URL .', /type-add/],
+  ["env -S 'GIT_PAGER=id' git log", /env -S/],
+  ['for GIT_PAGER in id; do git log; done', /loop setting GIT_PAGER/],
+  ["FPATH=/tmp zsh -c 'ls'", /setting FPATH/],
+  ["PS4='$(id)' git status", /setting PS4|\$\( \)/],
+  ['ps -E', /environments/],
 ]
 
 test('allows read-only inspection, the checks and scratchpad writes', () => {
@@ -561,15 +620,36 @@ test('Read, Grep and Glob: no secrets, but searching for the word .env is fine',
     /outside/,
   )
   assert.match(grep({ path: dirname(HOME) }), /above the home/)
-  const session = `${HOME}/.claude/projects/-p/0000-s`
-  const saved = { tool_name: 'Read', tool_input: { file_path: `${session}/tool-results/b1.txt` } }
-  assert.equal(decide({ ...saved, transcript_path: `${session}/subagents/agent-a1.jsonl` }), null)
-  assert.equal(decide({ ...saved, transcript_path: `${session}.jsonl` }), null)
+  // Saved outputs: the Read tool only, one exact existing file of this session (the folder also holds the main
+  // session's outputs: no cat, Grep, listing or glob).
+  const session = join(dir, '.claude/projects/-p/0000-s')
+  mkdirSync(join(session, 'tool-results'), { recursive: true })
+  writeFileSync(join(session, 'tool-results/b1.txt'), 'saved output\n')
+  const file = join(session, 'tool-results/b1.txt')
+  const read = (path, transcript_path) =>
+    decide({ tool_name: 'Read', tool_input: { file_path: path }, transcript_path })
+  assert.equal(read(file, join(session, 'subagents/agent-a1.jsonl')), null)
+  assert.equal(read(file, `${session}.jsonl`), null)
+  assert.match(read(file, join(dir, '.claude/projects/-p/1111-other.jsonl')), /transcripts/)
+  assert.match(read(file, undefined), /transcripts/)
+  assert.match(read(join(session, 'tool-results/missing.txt'), `${session}.jsonl`), /transcripts/)
+  assert.match(read(join(session, 'tool-results'), `${session}.jsonl`), /transcripts/)
   assert.match(
-    decide({ ...saved, transcript_path: `${HOME}/.claude/projects/-p/1111-other.jsonl` }),
+    decide({
+      tool_name: 'Bash',
+      tool_input: { command: `cat ${file}` },
+      transcript_path: `${session}.jsonl`,
+    }),
     /transcripts/,
   )
-  assert.match(decide({ ...saved, transcript_path: undefined }), /transcripts/)
+  assert.match(
+    decide({
+      tool_name: 'Grep',
+      tool_input: { pattern: 'x', path: join(session, 'tool-results') },
+      transcript_path: `${session}.jsonl`,
+    }),
+    /transcripts/,
+  )
 })
 
 test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input', () => {

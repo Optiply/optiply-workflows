@@ -31,7 +31,7 @@ export const NODE = '/usr/local/bin/node'
 export const SCRIPT = `${REPO}/.claude/tools/cloud-collect.mjs`
 export const COMMAND = `${NODE} ${SCRIPT}`
 /** sha256 of the reviewed collection script. Changing the script means pinning its new hash here, in the same PR. */
-export const SCRIPT_SHA256 = 'e1852365039b75a83fde996236715cdac0d2fb2713a0009c126863b88326e6ba'
+export const SCRIPT_SHA256 = '819093ee5cc735d7f7a54fbe9a1e43f85a923b6ce2661d712e8e37988a881daf'
 
 /** Repo folders the agent may read (real paths): docs, deploy files, its own agent file and AGENTS.md. */
 const REPO_READABLE = ['docs', 'deploy', '.claude/agents', 'AGENTS.md'].map((d) => `${REPO}/${d}`)

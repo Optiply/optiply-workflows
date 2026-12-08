@@ -49,7 +49,10 @@ each. You do not fix anything.
 
 1. **Collect.** Run `/usr/local/bin/node /Users/optiply/optiply-workflows/.claude/tools/cloud-collect.mjs`. Read its summary.
    If it did not print `Collected N checks` (it failed, or was stopped), stop and report only that: the previous
-   results are removed when a run starts, so there is nothing current to read. The script opens the user's browser for
+   results are removed when a run starts, so there is nothing current to read. If its output has a line starting
+   `Warning: revoking this run's sign-in`, report that as **High** too: the user's sign-in (which can reach the IAM
+   API) is still valid for up to an hour; the user removes it in Google Account → Security → Third-party
+   connections. The script opens the user's browser for
    a Google sign-in (iam scope only) and waits 2 minutes: run it with the Bash timeout at 600000 ms, and if it failed
    on the sign-in ("no sign-in in the browser", "the sign-in was refused", "OAuth client … missing"), stop and report
    only that: the user signs in when asked (or sets up the client, runbook "How to run it"), then asks again. If a
