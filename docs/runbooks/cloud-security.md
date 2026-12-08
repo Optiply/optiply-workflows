@@ -16,9 +16,12 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
   script opens the browser for a Google sign-in of yours that asks only for the `iam` scope (the account chooser
   every time, so no sign-in goes through unseen; allow it the first time). It keeps that token in memory, asks for a
   15-minute `ow-cloud-checker` token (in this project only that account has a token creator, and Owner/Editor don't
-  include it), and revokes your token at once (`auth.json` records whether the revoke worked; if not, it expires
-  within the hour). So **be at the Mac when you ask for a check**: it waits 2 minutes for the sign-in. A grant with
-  any wider scope is refused. Stopped by a signal, the run removes its token file and half-written results. Why not a stored sign-in: the `iam` scope also opens the IAM
+  include it), and revokes your token at once (`auth.json` records whether the revoke worked; if not, the `auth`
+  check fails, the agent reports it as High, and the token expires within the hour unless you remove it in Google
+  Account → Security → Third-party connections). So **be at the Mac when you ask for a check**: it waits 2 minutes
+  for the sign-in. A grant with any wider scope is refused. Stopped by a signal, the run stops gcloud, removes its
+  token file and half-written results, and revokes your token if it is still live. Why not a stored sign-in: the
+  `iam` scope also opens the IAM
   API with your rights (tested 2026-12-07: listing service accounts answered 200), so a stolen copy could create keys
   for any service account. One stored sign-in was made and tested that day, then revoked and deleted.
   - Once, the project's Desktop OAuth client (free; done 2026-12-07): Cloud Console → Google Auth Platform → Clients →
@@ -43,14 +46,21 @@ Ask Claude Code: "run the cloud security checker" (or "check the cloud alerts").
      test fails until then). The script calls gcloud by its absolute path with only the system folders on PATH, in a
      settings folder of its own (`~/.config/ow-cloud-check/gcloud`), with only the checker's token (an access token
      file in a private folder, removed when the run ends), an allow-listed environment (no `PYTHONPATH`,
-     `VIRTUAL_ENV`, proxies or `CLOUDSDK_*` of yours; Python run with `-S -I`) and a pinned Python (root's
-     `/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13`; gcloud storage and artifacts need 3.10+), so
-     your gcloud settings, credentials and Python environment (`~/.config/gcloud`, `virtenv/`) play no part. The hook
+     `VIRTUAL_ENV`, proxies or `CLOUDSDK_*` of yours; Python run with `-S -I`) and a pinned Python
+     (`/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13`, the python.org install; gcloud storage and
+     artifacts need 3.10+), so your gcloud sign-in, your user settings (`~/.config/gcloud`) and your Python
+     environment (`virtenv/`, `PYTHONPATH`) play no part. Still trusted, as the gcloud program itself is (see "Weak
+     spots"): gcloud's installation settings (`~/google-cloud-sdk/properties`, yours: a proxy or endpoint set there
+     would apply) and the pinned Python (writable by the macOS admin group, which includes you). The hook
      itself runs on `/usr/local/bin/node` too. The script runs every check as `ow-cloud-checker` (gcloud without a shell, prompts off, stdin
      closed) and writes the results to `~/.cache/ow-cloud-check/` (mode 700, files 600; not under `/tmp`, where the
      review agents may write). A run removes the previous results first and swaps its own in at the end, so a run that
      fails or is stopped leaves nothing that could pass for current; its temporary folder is removed too. The whole
-     run stops starting gcloud calls 6½ minutes after the sign-in. The five log reads stop at 500 entries and say so
+     run stops starting gcloud calls 6 minutes after the checker's token arrives (worst case about 9¼ minutes in all,
+     inside the agent's 10-minute timeout). Stopped by a signal (the timeout, Ctrl-C), it stops gcloud, removes the
+     token and the half-written results and revokes your sign-in if it is still live; only a `kill -9` skips that,
+     leaving the checker's token file (valid 15 minutes) until the next run removes it. A failed revoke fails the
+     `auth` check (the agent reports it as High). The five log reads stop at 500 entries and say so
      (`truncated`); the other lists are complete. The agent
      reads those files and this page; its guard (`.claude/hooks/cloud-agent-guard.mjs`) allows exactly that command
      and reads only there, in `docs/`, `deploy/`, `.claude/agents/` and `AGENTS.md`, after resolving symlinks and
@@ -165,8 +175,11 @@ Anything not listed here is drift: report it.
   `_Default`, and `ow-data-access` (since 2026-12-07) with exactly the filter `resource.type="audited_resource" OR
   resource.type="gcs_bucket" OR resource.type="service_account"`: the audit logs of Secret Manager, OS Login, IAM
   Credentials and Storage, never BigQuery's (they hold people's query text) or the VM's (application logs). A view
-  filter may nest only one level, so it lists resource types rather than adding `LOG_ID(data_access)`. A wider
-  filter: **High**. No exclusions; the audit check lists bucket, view and exclusion changes.
+  filter may nest only one level and may use only `LOG_ID`, `resource.type` and `SOURCE`, so it lists resource
+  types rather than services. `audited_resource` is shared by many Google services: today only Secret Manager and
+  Storage have DATA_READ on (BigQuery logs under its own `bigquery_*` types), so nothing else reaches the view.
+  **Turning on data-access logs for any other service needs a review of this view first** (what that service's
+  entries would show the check). A wider filter: **High**. No exclusions; the audit check lists bucket, view and exclusion changes.
 - Log sinks: only Google's two, `_Required` (Admin Activity, System Event and Access Transparency audit logs) and
   `_Default` (everything else, including data access), each into the bucket of the same name in this project, with
   Google's standard filters. Another sink (logs copied out of the project) or a `_Default` filter that leaves out
@@ -257,8 +270,10 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
 - **The check's own sign-in (F), done 2026-12-07.** The check no longer uses your gcloud settings, credentials or
   Python environment, and stores no sign-in: you sign in (iam scope) for each run, that token is revoked as soon as
   the checker's 15-minute token exists; see "How to run it". Left: the gcloud program itself
-  (`~/google-cloud-sdk`) is still yours (writable by anything running as you), and the pinned Python is writable by
-  the macOS admin group; both run only with the checker's read-only token.
+  (`~/google-cloud-sdk`, with its installation settings file `properties`, which can set a proxy or API endpoints)
+  is still yours (writable by anything running as you), and the pinned Python is writable by the macOS admin group;
+  both run only with the checker's read-only 15-minute token, but whoever changed them could copy that token or fake
+  the results.
 - **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
   (see "Audit logs").
 - **The review agents can run `node -e`** (inline code) and the repo's tests by design, so their guard is not a hard
@@ -272,7 +287,13 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
 - **Guard holes closed on 2026-12-07** (found while reviewing that sandbox): docker global flags passing for the
   command (`docker -l info run …`; only `--debug` and `--log-level` are allowed before it), container `inspect` and
   `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
-  status --show-token` in every form, `curl -H @file`, and more credential paths (`~/*_key`, `~/.ow-*token`,
-  FileZilla, gh, kube, boto, shell history, session transcripts, OAuth client downloads, backups, the cloud check's
-  results, globs under hidden home folders).
+  status --show-token` in every form, `curl -H @file`, and more credential paths (`~/.ow-*token`, FileZilla, gh,
+  kube, boto, shell history, session transcripts, OAuth client downloads, backups, the cloud check's results).
+- **And on 2026-12-08** (second review round): `docker -v`/`--version` and `node`/`python -v` let any command or
+  script after them through (now only alone). The home folder became an **allow-list**: only the repo (and its main
+  checkout, for a worktree) can be read there, after `~`, `~user`, `..`, `//` and symlinks are resolved; before, a
+  search of a parent folder (`rg token ~/.config`, `rg x ~/Desktop`) or a glob (`cat ~/sftp*`) reached files the list
+  didn't name. Relative paths may not climb (`../x`), `cd`/`pushd` go only into the repo or the scratch space, and
+  `~/.zsh_sessions` and every `~/.*_history` are refused. The `*_key` and `.pem`/`.key` name rules were dropped
+  (the allow-list covers the home folder; they blocked searches for `api_key` and the repo's test certificates).
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

@@ -63,11 +63,12 @@ const LIMIT = 500
 /** gcloud by its absolute path, so nothing earlier on PATH stands in for it. */
 const GCLOUD = `${homedir()}/google-cloud-sdk/bin/gcloud`
 /**
- * The run stops starting gcloud calls 6.5 minutes after the sign-in: sign-in ≤ 2, token ≤ 0.5, gcloud ≤ 6.5, the site
- * check ≤ 0.5, inside the agent's 10-minute Bash timeout with a minute to spare.
+ * The run stops starting gcloud calls 6 minutes after the checker's token: worst case sign-in 2, code exchange 0.33 and
+ * the checker's token 0.33 (20 s each), gcloud 6 (the 10 s revoke falls inside it), the site check 0.5 (two 15 s
+ * fetches): about 9.2 minutes, inside the agent's 10-minute Bash timeout with about 50 s to spare.
  */
-const GCLOUD_WINDOW_MS = 6.5 * 60_000
-let DEADLINE = Date.now() + 2.5 * 60_000 + GCLOUD_WINDOW_MS
+const GCLOUD_WINDOW_MS = 6 * 60_000
+let DEADLINE = Date.now() + 2.7 * 60_000 + GCLOUD_WINDOW_MS
 /** Where the data-access audit logs are read: a view on _Default the checker may read, holding no BigQuery logs. */
 const DATA_ACCESS = [
   '--bucket=_Default',
@@ -147,6 +148,11 @@ const LIMITED = new Set([
 /** This run's token file (in a private folder of its own, removed when the run ends). */
 let tokenDir = null
 let tokenFile = null
+/** The user's iam token while it is live (revoked in checkerToken's finally, or by the signal handler). */
+let userToken = null
+let revoking = null
+/** gcloud processes still running (stopped when the run is). */
+const children = new Set()
 
 /** gcloud's environment: this user's, minus anything that changes its identity or output, and no prompts. */
 function gcloudEnv() {
@@ -171,7 +177,10 @@ function gcloudEnv() {
 function gcloud(args) {
   const timeout = Math.min(90_000, DEADLINE - Date.now())
   if (timeout < 5_000)
-    return Promise.resolve({ ok: false, error: 'not run: the collection hit its 7-minute limit' })
+    return Promise.resolve({
+      ok: false,
+      error: 'not run: the collection hit its limit (6 minutes after the sign-in)',
+    })
   return new Promise((resolve) => {
     const child = execFile(
       GCLOUD,
@@ -198,6 +207,8 @@ function gcloud(args) {
         }
       },
     )
+    children.add(child)
+    child.on('exit', () => children.delete(child))
     child.stdin?.end()
   })
 }
@@ -343,7 +354,10 @@ function browserSignIn(client) {
       () => done(reject, new Error('no sign-in in the browser within 2 minutes: run the check again')),
       SIGN_IN_MS,
     )
-    server.on('error', (e) => done(reject, e))
+    // Once the exchange runs, it decides: a late server error must not settle first and orphan the token.
+    server.on('error', (e) => {
+      if (!exchanging) done(reject, e)
+    })
     server.listen(0, '127.0.0.1', () => {
       const redirect = `http://127.0.0.1:${server.address().port}/`
       const url = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
@@ -390,6 +404,8 @@ function browserSignIn(client) {
             { 'content-type': 'application/x-www-form-urlencoded' },
             'the sign-in code exchange',
           )
+          // Held at module level at once, so a stop (signal) from here on still revokes it.
+          if (typeof token.access_token === 'string') userToken = token.access_token
           reply(200, 'Signed in for this cloud security check. You can close this tab.')
           done(resolve, token)
         } catch (e) {
@@ -399,6 +415,31 @@ function browserSignIn(client) {
       })
     })
   })
+}
+
+/**
+ * Revokes the user's iam token (once; later calls share the answer). Resolves true when revoked or there is none.
+ */
+function revokeUser(ms = 10_000) {
+  if (!userToken) return revoking ?? Promise.resolve(true)
+  const token = userToken
+  revoking ??= fetch('https://oauth2.googleapis.com/revoke', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }),
+    signal: AbortSignal.timeout(ms),
+  })
+    .then((r) => r.ok)
+    .catch(() => false)
+    .then((ok) => {
+      if (ok) userToken = null
+      else
+        process.stderr.write(
+          "Warning: revoking this run's sign-in failed; it expires within the hour (Google Account → Security → Third-party connections removes it now).\n",
+        )
+      return ok
+    })
+  return revoking
 }
 
 /**
@@ -423,7 +464,14 @@ async function checkerToken() {
   for (const entry of readdirSync(CHECK_HOME, { withFileTypes: true }))
     if (entry.isDirectory() && entry.name.startsWith('run-')) remove(`${CHECK_HOME}/${entry.name}`)
 
-  const user = await browserSignIn(client)
+  let user
+  try {
+    user = await browserSignIn(client)
+  } catch (e) {
+    await revokeUser()
+    throw e
+  }
+  let result = null
   try {
     const scopes = String(user.scope ?? '')
       .split(/\s+/)
@@ -447,22 +495,17 @@ async function checkerToken() {
     writeFileSync(tokenFile, sa.accessToken, { mode: 0o600, flag: 'wx' })
     DEADLINE = Date.now() + GCLOUD_WINDOW_MS
     record = { signIn: 'per run (iam scope only)', scopes, as: CHECKER, expires: sa.expireTime }
-    return { ok: true, data: record }
+    result = { ok: true, data: record }
+    return result
   } finally {
     // The user's token can do more than ask for the checker's (the iam scope opens the IAM API): gone at once.
-    const revoked = await fetch('https://oauth2.googleapis.com/revoke', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ token: user.access_token ?? '' }),
-      signal: AbortSignal.timeout(10_000),
-    })
-      .then((r) => r.ok)
-      .catch(() => false)
+    const revoked = await revokeUser()
     if (record) record.userTokenRevoked = revoked
-    if (!revoked)
-      process.stderr.write(
-        "Warning: revoking this run's sign-in failed; it expires within the hour (Google Account → Security → Third-party connections removes it now).\n",
-      )
+    // A failed revoke is a failed check (the summary lists it), not only a warning.
+    if (result && !revoked) {
+      result.ok = false
+      result.error = "revoking the user's sign-in failed: it stays valid for up to an hour"
+    }
   }
 }
 
@@ -690,13 +733,21 @@ async function main() {
   )
 }
 
-// Stopped (the agent's timeout, Ctrl-C): remove this run's token and half-written results before exiting.
+// Stopped (the agent's timeout, Ctrl-C): stop gcloud, remove this run's token and half-written results, and revoke the
+// user's sign-in if it is still live (5 s at most), before exiting. A SIGKILL skips this: the checker's token file then
+// stays until the next run removes it (it expires 15 minutes after it was made).
+let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
   process.on(signal, () => {
+    if (stopping) return
+    stopping = true
+    for (const child of children) child.kill('SIGTERM')
     if (tmp) remove(tmp)
     if (tokenDir) remove(tokenDir)
-    process.stderr.write(`cloud-collect stopped (${signal}): no results were written.\n`)
-    process.exit(1)
+    revokeUser(5_000).finally(() => {
+      process.stderr.write(`cloud-collect stopped (${signal}): no results were written.\n`)
+      process.exit(1)
+    })
   })
 
 main()

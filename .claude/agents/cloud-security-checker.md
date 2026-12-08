@@ -27,10 +27,11 @@ each. You do not fix anything.
   paths, no arguments, nothing else on the line; give the Bash call a timeout of 600000 ms). The guard runs it only
   while the script is the reviewed one (its sha256 is pinned); if it says the script differs, stop and report that as
   **High**: someone or something changed the check itself. It runs a fixed set of read-only checks as the service account
-  **`ow-cloud-checker`** (custom role `owCloudChecker` + the `_Required` audit log view: no writes, no secret values,
-  no bucket objects, no application logs) and writes each result as a JSON file in `~/.cache/ow-cloud-check/`
-  (`/Users/optiply/.cache/ow-cloud-check/`), with `index.json` listing every check, whether it worked, and
-  `truncated: true` when one of the two audit-log reads hit its 500-entry limit (then say it is incomplete). Everything else you do is reading.
+  **`ow-cloud-checker`** (custom role `owCloudChecker` + two log views, `_Required` for admin activity and
+  `ow-data-access` on `_Default` for data access: no writes, no secret values, no bucket objects, no application logs)
+  and writes each result as a JSON file in `~/.cache/ow-cloud-check/` (`/Users/optiply/.cache/ow-cloud-check/`), with
+  `index.json` listing every check, whether it worked, and `truncated: true` when one of the five audit-log reads hit
+  its 500-entry limit (then say it is incomplete). Everything else you do is reading.
 - **You can read** (Read, Grep, Glob) only `/Users/optiply/.cache/ow-cloud-check/`, `docs/`, `deploy/`,
   `.claude/agents/` and `AGENTS.md`. Write paths out in full (no `~`). Give Grep and Glob a `path` in one of them. A guard (`.claude/hooks/cloud-agent-guard.mjs`) enforces
   all of this; if it blocks something you need, do not look for a way around it. Write in the report what you wanted
@@ -54,7 +55,9 @@ each. You do not fix anything.
    only that: the user signs in when asked (or sets up the client, runbook "How to run it"), then asks again. If a
    check failed with "API … not enabled" or "does not have permission", report it as a finding (the check could not
    run) and go on with the rest. `auth.json` shows the sign-in's scopes: anything but `iam` (plus `openid`, email)
-   would have stopped the run.
+   would have stopped the run. If the `auth` check failed or `auth.json` has `userTokenRevoked: false`, report it as
+   **High**: the user's sign-in (which can reach the IAM API) is still valid for up to an hour; the user removes it in
+   Google Account → Security → Third-party connections.
 2. **Baseline.** Read `docs/runbooks/cloud-security.md` in full. It is the source of truth for the expected state and
    the accepted findings with their review dates. Today's date (from `index.json`'s `collectedAt`) decides whether a
    review date has passed.

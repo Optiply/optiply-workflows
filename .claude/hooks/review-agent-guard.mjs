@@ -8,7 +8,9 @@
 // commands below, used in a read-only way (`git diff` yes, `git push` no; `corepack pnpm test` yes, `pnpm db:migrate`
 // no). Anything not on the list is blocked, so a missed command fails closed. Writes are allowed only to the scratch
 // space (/tmp, /private/tmp, /private/var/folders, $TMPDIR). Secrets (.env files, keys, the Retool exports) can't be
-// read. Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
+// read, and in the home folder only this repo can be read at all (an allow-list: paths are resolved first, so a parent
+// folder, a glob, ~user, ../, // or a symlink can't reach the rest); `cd` only goes into the repo or the scratch space.
+// Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
 //
 // The shell is zsh. Shapes it reads differently from this tokenizer are refused rather than modelled (five review
 // rounds kept finding new ones): an argument whose value the shell decides ($x, ${x:-…}, $( ), backticks; only echo
@@ -22,7 +24,7 @@
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -380,24 +382,90 @@ const SECRET_PATH = [
     'credential files',
   ],
   [
-    /\.config\/(gh|ow-cloud-check|filezilla)(\/|$)|(^|\/)\.(aws|gnupg|kube|gsutil)(\/|$)|(^|\/)\.boto$|(^|\/)\.claude\.json[^/]*$|(^|\/)\.ow-[^/]*token|client_secret[^/]*\.json$|(^|\/)[^/]*_key$|\.(pem|key|p12|pfx)$/,
+    /\.config\/(gh|ow-cloud-check|filezilla)(\/|$)|(^|\/)\.(aws|gnupg|kube|gsutil)(\/|$)|(^|\/)\.boto$|(^|\/)\.claude\.json[^/]*$|(^|\/)\.ow-[^/]*token|client_secret[^/]*\.json$/,
     'credential files',
   ],
-  [/(^|\/)\.(zsh|bash)_history$|\.claude\/projects(\/|$)/, 'shell history and session transcripts'],
+  [
+    /(^|\/)\.[^/]*_history$|(^|\/)\.(zsh|bash)_sessions(\/|$)|\.claude\/projects(\/|$)/,
+    'shell history and session transcripts',
+  ],
   [/optiply-workflows-backups|\.cache\/ow-cloud-check(\/|$)/, 'database backups and the cloud check results'],
 ]
 
-/** Why reading `arg` would expose a secret, or null. */
-function secret(arg) {
-  const path = arg.replace(/^~(?=\/|$)/, HOME)
-  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(path)) return reason
-  // A glob under a hidden folder of the home (~/.config/gh/h?sts.yml) could name any of the files above.
-  if (path.startsWith(`${HOME}/.`) && /[*?[]/.test(path)) return 'globs under hidden folders of the home'
-  return null
+/** `p` with its symlinks resolved: the longest part of it that exists, then the rest as written. */
+function real(p) {
+  let head = p
+  let tail = ''
+  for (;;) {
+    try {
+      const r = realpathSync(head)
+      return tail ? posix.join(r, tail) : r
+    } catch {
+      if (head === '/' || !head.includes('/')) return p
+      tail = tail ? posix.join(posix.basename(head), tail) : posix.basename(head)
+      head = posix.dirname(head)
+    }
+  }
 }
+
+const inside = (p, root) => p === root || p.startsWith(`${root}/`)
+
+/** The checkout this guard belongs to, and the main checkout when that one is a worktree. */
+const ROOTS = (() => {
+  const repo = real(posix.resolve(posix.dirname(fileURLToPath(import.meta.url)), '../..'))
+  const roots = [repo]
+  try {
+    const m = /^gitdir: (\/.+)\/\.git\/worktrees\/[^/]+\s*$/.exec(readFileSync(`${repo}/.git`, 'utf8'))
+    if (m) roots.push(real(m[1]))
+  } catch {}
+  return roots
+})()
+const REAL_HOME = real(HOME)
 
 /** The directory relative paths resolve against: the session's cwd from the hook input. */
 let CWD = process.cwd()
+
+/** `~`, `~user`, `..`, `//` and symlinks resolved; null for a relative word that names nothing (not a path). */
+function absolute(arg) {
+  let p = arg
+    .replace(/^~(?=\/|$)/, HOME)
+    .replace(/^~([\w.-]+)(?=\/|$)/, (_, user) => posix.join(posix.dirname(HOME), user))
+  if (!p.startsWith('/')) {
+    if (!/[/*?[~]|^\./.test(p) && !existsSync(posix.join(CWD, p))) return null
+    p = posix.join(CWD, p)
+  }
+  return real(posix.normalize(p))
+}
+
+/**
+ * Why reading `arg` would expose a secret, or null. Named secrets first (anywhere); then an ALLOW-list for the home
+ * folder: only this repo (and its main checkout) may be read there. Searching a parent folder (`rg token ~/.config`),
+ * a glob (`cat ~/sftp*`) or another spelling of a path (`~user/`, `../`, `//`, a symlink) can't reach the rest.
+ */
+function secret(arg) {
+  const named = arg.replace(/^~(?=\/|$)/, HOME)
+  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(named)) return reason
+  // A relative path that climbs (`../x`): the folder it climbs from may not be CWD after a `cd` in the same command.
+  if (!/^[~/]/.test(arg) && /^\.\.(\/|$)/.test(posix.normalize(arg)))
+    return 'relative paths that climb out of the current folder (give the absolute path)'
+  const path = absolute(arg)
+  if (path === null) return null
+  for (const [pattern, reason] of SECRET_PATH) if (pattern.test(path)) return reason
+  if (inside(path, REAL_HOME) && !ROOTS.some((root) => inside(path, root)))
+    return 'files in the home folder outside the repo (they can hold credentials)'
+  return null
+}
+
+/** Why `cd`/`pushd` to `args` is blocked: only into the repo or the scratch space, so relative paths stay there. */
+function checkCd(args) {
+  const target = args.find((t) => !t.startsWith('-') || t === '-')
+  if (target === undefined || target === '-')
+    return 'cd without a folder or back to the last one (cd to an absolute path)'
+  const path = absolute(target) ?? posix.join(CWD, target)
+  return ROOTS.some((root) => inside(path, root)) || isScratch(`${path}/`)
+    ? null
+    : 'cd outside the repo and the scratchpad'
+}
 
 /** True when `dir` (or a folder under it, outside node_modules/.git/dist) holds a .env file other than .env.example. */
 function holdsEnvFile(dir) {
@@ -731,6 +799,7 @@ function checkWords(words) {
   if (rest.some((t) => PRODUCTION.test(t)) && head !== 'grep' && head !== 'rg' && head !== 'git')
     return 'production'
 
+  if (head === 'cd' || head === 'pushd') return checkCd(rest)
   if (READERS.has(head)) return null
 
   switch (head) {
@@ -982,7 +1051,9 @@ function checkDocker(all) {
   let at = 0
   while (at < all.length && all[at].startsWith('-')) {
     const t = all[at]
-    if (t === '--version' || t === '-v') return null
+    // Only alone: docker reads -v/--version as a flag and still runs a command after it (`docker -v compose down -v`).
+    if (t === '--version' || t === '-v')
+      return all.length === 1 ? null : `docker ${t} followed by more (docker runs the rest)`
     if (/^(-D|--debug)$/.test(t)) at++
     else if (/^(-l|--log-level)$/.test(t)) at += 2
     else if (/^--log-level=/.test(t)) at++
@@ -1182,7 +1253,8 @@ function checkExec(args) {
 
 function checkRuntime(head, rest) {
   if (rest.length === 0) return `${head} reading code from its input`
-  if (rest.some((t) => /^(-v|--version|-V)$/.test(t))) return null
+  // Only alone: `node script.js -v` runs the script (the flag goes to it).
+  if (rest.length === 1 && /^(-v|--version|-V)$/.test(rest[0])) return null
   if (head === 'node' && rest[0] === '--test') return null
   // Code given inline or a script in the scratchpad: allowed (not inspected; see the header).
   const flag = rest.find((t) => t.startsWith('-'))

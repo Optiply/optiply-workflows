@@ -2,14 +2,17 @@
 // node --test .claude/hooks/review-agent-guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir, userInfo } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { check, decide, isScratch } from './review-agent-guard.mjs'
 
 const S = '/private/tmp/claude-501/x/scratchpad'
+const HOME = homedir()
+/** This checkout (the home allow-list lets the agents read it, wherever it is). */
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const SHIM = `PATH="${S}/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0`
 
 // A folder with a .env (like the repo root) and one without, for the recursive-grep rule.
@@ -19,6 +22,8 @@ mkdirSync(join(dir, 'without/sub'), { recursive: true })
 writeFileSync(join(dir, 'with/.env'), 'SECRET=x\n')
 writeFileSync(join(dir, 'without/.env.example'), 'SECRET=\n')
 writeFileSync(join(dir, 'without/sub/a.ts'), 'gcloud\n')
+// A symlink in the scratch space that points into the home folder.
+symlinkSync(HOME, join(dir, 'home-link'))
 after(() => rmSync(dir, { recursive: true, force: true }))
 
 const ALLOWED = [
@@ -69,7 +74,7 @@ const ALLOWED = [
   'git stash list',
   'git grep -n "git push" -- deploy/',
   'git merge-base origin/main HEAD',
-  'cd /Users/optiply/optiply-workflows && git diff origin/main...HEAD -- AGENTS.md',
+  `cd ${REPO} && git diff origin/main...HEAD -- AGENTS.md`,
   // reading and searching
   `grep -rn "gcloud" ${dir}/without`,
   `grep -rn --exclude='.env*' DATABASE_URL ${dir}/with`,
@@ -133,6 +138,21 @@ const ALLOWED = [
   'gh auth status',
   'curl -s -H "Accept: application/json" https://example.com',
   'ls .claude/hooks/*.test.mjs',
+  // round 2 (2026-12-08): the key-name rules were too wide; docker -v alone; cd into the repo or the scratch space
+  'git grep -n idempotency_key',
+  'git log -S private_key --oneline -5',
+  'rg -n -e api_key -e foo apps',
+  "grep -rn --exclude='.env*' -e secret_key apps",
+  'echo checking the signing_key',
+  'cat packages/connectors/test/fixtures/tls/api.internal.key',
+  "rg -n -g '*.pem' BEGIN packages",
+  'docker -v',
+  'docker --version',
+  'node -v',
+  'python3 --version',
+  `cd ${REPO}/apps && git status`,
+  `cd ${S} && ls`,
+  `ls ${REPO}`,
 ]
 
 const BLOCKED = [
@@ -366,7 +386,7 @@ const BLOCKED = [
   ['gh auth status -t=true', /show-token/],
   ['curl -s -H @/Users/x/notes.txt https://example.com', /@file/],
   ['curl -s --header @- https://example.com', /@file/],
-  ['cat ~/sftp_customer_key', /credential files/],
+  ['cat ~/sftp_customer_key', /outside the repo/],
   ['cat ~/.ow-m20-token', /credential files/],
   ['cat ~/.config/filezilla/sitemanager.xml', /credential files/],
   ['cat ~/.config/gh/h?sts.yml', /credential files|globs under hidden/],
@@ -375,6 +395,38 @@ const BLOCKED = [
   ['ls ~/.kube', /credential files/],
   ['cat ~/Downloads/client_secret_1.apps.googleusercontent.com.json', /credential files/],
   ['ls ~/optiply-workflows-backups', /backups/],
+  // Closed 2026-12-08 (round 2): docker -v/--version before a command, and the home folder is an allow-list (only
+  // this repo): a parent folder, a glob, ~user, ../, // or a symlink can't reach what the list above doesn't name.
+  ['docker -v compose down -v', /followed by more/],
+  ['docker --version exec ow-server-1 env', /followed by more/],
+  ['docker -D -v run --rm alpine sh', /followed by more/],
+  ['docker -l debug -v container inspect ow-server-1', /followed by more/],
+  ['rg -n refresh_token ~/.config', /outside the repo/],
+  ["grep -rn --exclude='.env*' refresh_token ~/.config", /outside the repo/],
+  ['rg -n x ~/.claude', /outside the repo/],
+  ['rg -n x ~/.cache', /outside the repo/],
+  ['rg -n password ~/Desktop', /outside the repo/],
+  ['cat ~/sftp*', /outside the repo/],
+  ['cat ~/Desktop/retool_export?/x.json', /outside the repo/],
+  ['ls ~/optiply-workflows-backup?', /outside the repo/],
+  ['ls ~', /outside the repo/],
+  ['ls ~/.zsh_sessions', /shell history/],
+  ['cat ~/.zsh_sessions/A1.history', /shell history/],
+  ['cat ~/.python_history', /shell history/],
+  [`cat ~${userInfo().username}/.config/g?/host?.yml`, /credential|outside the repo/],
+  [`cat ~${userInfo().username}/notes.txt`, /outside the repo/],
+  ['cat ../.config/gclou?/credentials.db', /climb/],
+  ['rg -n token ../..', /climb/],
+  [`cat ${HOME}//notes.txt`, /outside the repo/],
+  [`cat ${HOME}/x/../notes.txt`, /outside the repo/],
+  [`cat ${dir}/home-link/notes.txt`, /outside the repo/],
+  ['cd / && rg -n token Users', /cd outside/],
+  ['cd ~ && rg -n token .config', /outside the repo/],
+  ['cd && cat .zsh_history', /cd without a folder|shell history/],
+  ['cd - && ls', /cd without a folder/],
+  ['pushd /etc && cat hosts', /cd outside/],
+  ['node apps/server/scripts/x.mjs -v', /outside the scratchpad/],
+  ['python3 scripts/x.py --version', /outside the scratchpad/],
 ]
 
 test('allows read-only inspection, the checks and scratchpad writes', () => {
