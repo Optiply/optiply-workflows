@@ -396,13 +396,16 @@ export function killLeftovers() {
   return pids
 }
 
-/** Deletes a run folder: the review user's parts as that user (in the sandbox), then the rest. */
+/**
+ * Deletes a run folder: what is in the review user's folders as that user (in the sandbox; the folders themselves sit
+ * in ours, which it may not delete from), then the rest.
+ */
 export function removeRun(run) {
   const l = layout(run)
+  // Only what the review user owns (a folder of ours, say from an older layout, goes with the rest below).
   const theirs = [l.wt, l.home, l.fetch].filter((p) => {
     try {
-      lstatSync(p)
-      return true
+      return lstatSync(p).uid !== userInfo().uid
     } catch {
       return false
     }
@@ -412,7 +415,7 @@ export function removeRun(run) {
       inSandbox(
         profile({ run, mode: 'own' }),
         { PATH: '/usr/bin:/bin' },
-        `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null; /bin/rm -rf ${theirs.map(quote).join(' ')}`,
+        `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null; /usr/bin/find ${theirs.map(quote).join(' ')} -mindepth 1 -delete`,
         `deleting ${run}'s files as ${REVIEW_USER}`,
       )
     } catch (error) {
@@ -435,6 +438,8 @@ export function remove(root = REVIEW_ROOT, { kill = true } = {}) {
     for (const name of readdirSync(root)) if (/^run-/.test(name)) removeRun(`${root}/${name}`)
     rmSync(root, { recursive: true, force: true })
   }
+  // Older layouts made the copy a worktree of the main checkout: forget any whose folder is gone.
+  spawnSync('git', ['worktree', 'prune'], { cwd: REPO })
   return killed
 }
 
