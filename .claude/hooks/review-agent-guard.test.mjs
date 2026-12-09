@@ -7,6 +7,7 @@ import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { REVIEW_ROOT } from '../tools/review-sandbox.mjs'
 import { check, decide, isScratch } from './review-agent-guard.mjs'
 
 const S = '/private/tmp/claude-501/x/scratchpad'
@@ -665,7 +666,7 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
     return (
       r.status === 0 &&
       out.hookSpecificOutput.updatedInput.command.startsWith('/usr/bin/sandbox-exec -p ') &&
-      out.hookSpecificOutput.permissionDecision === undefined
+      out.hookSpecificOutput.permissionDecision === 'allow'
     )
   }
   assert.ok(passes(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } }))))
@@ -694,12 +695,40 @@ test('commands that need the network are refused with that reason', () => {
     'timeout 5 curl https://example.com',
     'git log -1 && gh run list',
     'docker images',
+    'corepack pnpm --filter @ow/server audit',
+    'pnpm -C apps/server audit',
+    'git -C apps fetch',
+    'git remote update',
+    'git submodule update --init',
   ])
     assert.match(
       net(command) ?? '',
-      /network|docker|not on the review agents' list|changes the repository/,
+      /network|docker|not on the review agents' list|changes the repository|changes remotes/,
       command,
     )
-  for (const command of ['git log -1', 'grep -rn curl --exclude=.env* apps/server/src', 'corepack pnpm test'])
+  for (const command of [
+    'git log -1',
+    'grep -rn curl --exclude=.env* apps/server/src',
+    'corepack pnpm test',
+    'corepack pnpm --filter @ow/server test',
+    'command -v gh',
+    'git remote -v',
+  ])
     assert.equal(net(command), null, command)
+})
+
+test('Read, Grep and Glob may not open the review folder (sandboxed code writes there)', () => {
+  const root = REVIEW_ROOT
+  for (const event of [
+    { tool_name: 'Read', tool_input: { file_path: `${root}/run-0123456789abcdef/wt/README.md` } },
+    {
+      tool_name: 'Read',
+      tool_input: { file_path: `${root.replace('/private', '')}/run-0123456789abcdef/home/x` },
+    },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: `${root}/run-0123456789abcdef/wt` } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: root } },
+    { tool_name: 'Glob', tool_input: { pattern: `${root}/**/*.ts` } },
+  ])
+    assert.match(decide(event) ?? '', /review folder/, JSON.stringify(event.tool_input))
+  assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } }), null)
 })

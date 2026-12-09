@@ -21,10 +21,14 @@
 // A guard against mistakes, not a wall: it decides from a command's text what will be read or written, and review
 // rounds keep finding spellings that slip past it; code an agent is allowed to run (tests, `node -e`) is not inspected.
 // The wall is the OS sandbox (.claude/tools/review-sandbox.mjs): every Bash command this guard allows comes back
-// rewritten (updatedInput, no permission decision) to run there, deny-by-default: it reads only the review copy of the
-// commit under review, the main checkout's .git and the toolchains, writes only the review folder, and has no network
-// but localhost. Commands that need the network (gh, curl, pnpm audit, git fetch, docker) are refused here with that
-// reason: the main session runs them. No sandbox (not macOS) or no prepared review copy: Bash is blocked.
+// rewritten to run there, deny-by-default: it reads only the review copy of the commit under review, the main
+// checkout's .git and the toolchains, writes only the copy's build output and its own home, and has no network but
+// localhost. The rewrite comes with permissionDecision "allow": auto mode won't approve input a hook changed after its
+// review, and the agents can't run anything else; the guard and the sandbox are the check. Commands that need the
+// network (gh, curl, pnpm audit, git fetch, docker) are refused here with that reason: the main session runs them. No
+// sandbox (not macOS) or no prepared review copy: Bash is blocked. Read, Grep and Glob run outside the sandbox (Claude
+// Code runs them), so they may not open anything in the review folder, where sandboxed code writes (a link swapped in
+// after this check would be followed): the agents read the copy through Bash.
 // Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
@@ -33,7 +37,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { sandboxed } from '../tools/review-sandbox.mjs'
+import { REVIEW_ROOT, sandboxed } from '../tools/review-sandbox.mjs'
 
 // ---------------------------------------------------------------------------------------------------------------------
 // A small shell tokenizer: words with quotes removed, redirections, and the operators between commands.
@@ -1657,13 +1661,31 @@ export function decide(event) {
     const command = String(input.command ?? '')
     return check(command) ?? needsNetwork(command)
   }
-  if (['Read', 'Grep', 'Glob'].includes(event.tool_name)) return checkPath(event.tool_name, input)
+  if (['Read', 'Grep', 'Glob'].includes(event.tool_name))
+    return reviewFolder(event.tool_name, input) ?? checkPath(event.tool_name, input)
+  return null
+}
+
+/** Read, Grep and Glob may not open the review folder (sandboxed code writes there; links would be followed). */
+function reviewFolder(tool, input) {
+  const values =
+    tool === 'Read' ? [input.file_path] : [input.path, tool === 'Glob' ? input.pattern : input.glob]
+  for (const value of values) {
+    if (typeof value !== 'string' || !value) continue
+    const p = absolute(value)
+    if (p && (inside(p, REVIEW_ROOT) || inside(p, REVIEW_ROOT.replace(/^\/private/, ''))))
+      return `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, rg, git show)`
+  }
   return null
 }
 
 /** Programs and subcommands that need the network or Docker's socket, which the sandbox doesn't have. */
 const NETWORK_PROGRAMS = new Set(['gh', 'curl', 'wget', 'docker', 'ssh', 'scp', 'nc', 'telnet'])
-const NETWORK_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'remote', 'clone', 'submodule'])
+const NETWORK_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
+const NETWORK_GIT_SUB = {
+  remote: ['update', 'show', 'prune'],
+  submodule: ['update', 'sync', 'add', 'foreach'],
+}
 const NETWORK_PNPM = new Set([
   'audit',
   'outdated',
@@ -1673,8 +1695,25 @@ const NETWORK_PNPM = new Set([
   'dlx',
   'add',
   'install',
+  'i',
   'update',
+  'up',
 ])
+/** Options that take the next word as their value (so it isn't the subcommand). */
+const VALUE_OPTIONS = {
+  git: new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']),
+  pnpm: new Set(['--filter', '-F', '-C', '--dir', '--workspace', '--prefix', '--reporter', '--loglevel']),
+}
+
+/** The words after `at` that aren't options or option values. */
+function plainWords(words, at, valueOptions) {
+  const out = []
+  for (let i = at; i < words.length; i++) {
+    if (valueOptions.has(words[i])) i++
+    else if (!words[i].startsWith('-')) out.push(words[i])
+  }
+  return out
+}
 
 /** Why `command` can't work in the sandbox (it needs the network), or null. */
 export function needsNetwork(command) {
@@ -1688,16 +1727,23 @@ export function needsNetwork(command) {
       i < words.length &&
       (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[i]) ||
         KEYWORDS.has(words[i]) ||
-        ['env', 'command', 'builtin', 'xargs', 'corepack'].includes(words[i]) ||
+        ['env', 'builtin', 'xargs', 'corepack'].includes(words[i]) ||
+        (words[i] === 'command' && !/^-[vV]$/.test(words[i + 1] ?? '')) ||
         words[i] in WRAPPERS ||
         (i > 0 && /^(-|\d)/.test(words[i])))
     )
       i++
+    if (words[i] === 'command') continue // command -v x: a lookup
     const head = posix.basename(words[i] ?? '')
-    const sub = words.slice(i + 1).find((w) => !w.startsWith('-'))
     if (NETWORK_PROGRAMS.has(head)) return reason(head)
-    if (head === 'git' && NETWORK_GIT.has(sub)) return reason(`git ${sub}`)
-    if ((head === 'pnpm' || head === 'npm') && NETWORK_PNPM.has(sub)) return reason(`${head} ${sub}`)
+    if (head === 'git') {
+      const [sub, action] = plainWords(words, i + 1, VALUE_OPTIONS.git)
+      if (NETWORK_GIT.has(sub) || NETWORK_GIT_SUB[sub]?.includes(action)) return reason(`git ${sub}`)
+    }
+    if (head === 'pnpm' || head === 'npm') {
+      const [sub] = plainWords(words, i + 1, VALUE_OPTIONS.pnpm)
+      if (NETWORK_PNPM.has(sub)) return reason(`${head} ${sub}`)
+    }
   }
   return null
 }
@@ -1727,6 +1773,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         output = {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
+            // Auto mode gives no verdict on input a hook rewrote after its review; the guard and sandbox decide.
+            permissionDecision: 'allow',
+            permissionDecisionReason: 'review-agent guard: an allowed command, run in the OS sandbox',
             updatedInput: { ...input, command: out.command },
           },
         }

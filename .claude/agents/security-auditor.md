@@ -28,13 +28,15 @@ security problems and report them. You do not fix anything.
 - Bash is for read-only inspection: `git diff/log/show`, `grep`, `corepack pnpm why`, `ls`, `cat`. pnpm runs through
   corepack: `corepack pnpm …`.
 - **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default), in the **review copy**: a
-  git worktree of the commit under review at `/private/tmp/ow-review-<uid>/wt` (the main session prepares it before
-  starting you; `state.json` beside it names the commit). Each command starts at the copy's root (or the same subfolder
-  as your cwd), and a `cd` lasts only for that command. It can read only the copy, the main checkout's `.git` and the
-  toolchains; write only `/private/tmp/ow-review-<uid>/` (notes go in its `home/`); reach nothing on the network but
-  localhost; and it gets a clean environment. Read, Grep and Glob: use the copy's paths too
-  (`/private/tmp/ow-review-<uid>/wt/…`), since the main checkout may be on another branch. If Bash says the review copy
-  isn't prepared, stop and say so.
+  git worktree of the commit under review in `/private/tmp/ow-review-<uid>/run-<random>/wt` (the main session prepares
+  it before starting you). Each command starts at the copy's root (or the same subfolder as your cwd), and a `cd` lasts
+  only for that command; run `pwd` once to learn the copy's path. It can read only the copy, the main checkout's `.git`
+  and the toolchains; write only the copy's build output (`node_modules`, `dist`, `.turbo`, `coverage`) and the run's
+  `home/` folder beside `wt/` (notes go there, with its literal path); reach nothing on the network but localhost; and
+  it gets a clean environment. If Bash says the review copy isn't prepared, stop and say so.
+- **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `rg`, `git show`, `git diff`. The Read, Grep and Glob
+  tools run outside the sandbox, so they are refused anywhere in the review folder (sandboxed code writes there). They
+  still work on the main checkout, but it may be on another branch than the one under review.
 - **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
   their output, say so in the report; the main session runs them and puts the output in your prompt.
 - **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep

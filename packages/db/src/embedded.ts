@@ -9,15 +9,24 @@ export interface EmbeddedInstance {
 /**
  * Boots a local Postgres from the `embedded-postgres` npm binaries — used for dev and tests so contributors
  * don't need Docker. Production always uses a real Postgres via DATABASE_URL.
+ *
+ * `password` is the superuser's: never a fixed one. Anything on this Mac that can reach 127.0.0.1 (the review agents'
+ * OS sandbox can) and knows it can run programs as the user (`COPY … TO PROGRAM`). Base64url only: it goes into a URL.
  */
 export async function startEmbeddedPostgres(opts: {
   dataDir: string
   port: number
   database: string
   persistent: boolean
+  password: string
 }): Promise<EmbeddedInstance> {
   const user = 'ow'
-  const password = 'ow'
+  const { password } = opts
+  const exists = existsSync(`${opts.dataDir}/PG_VERSION`)
+  // A new database never gets a weak password; an existing one is opened with the password it has (dev-db changes the
+  // old fixed one once).
+  if (!/^[A-Za-z0-9_-]{16,}$/.test(password) && !(opts.persistent && exists))
+    throw new Error('the embedded Postgres password must be base64url, 16 characters or more')
   const pg = new EmbeddedPostgres({
     databaseDir: opts.dataDir,
     user,
@@ -25,11 +34,12 @@ export async function startEmbeddedPostgres(opts: {
     port: opts.port,
     persistent: opts.persistent,
     onLog: () => {},
-    // 127.0.0.1 only and no Unix socket: no name lookup for "localhost" and nothing written to /tmp, so the tests also
-    // run in the review agents' OS sandbox (no DNS, writes only to its own folder). The URL below is 127.0.0.1 anyway.
+    // 127.0.0.1 only and no Unix socket (it went to /tmp), so the tests also run in the review agents' OS sandbox
+    // (writes only to its own folder). The URL below is 127.0.0.1; embedded-postgres's own createDatabase connects to
+    // "localhost", which Node resolves from /etc/hosts and tries ::1 then 127.0.0.1. Connect with `psql -h 127.0.0.1`.
     postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories='],
   })
-  if (!existsSync(`${opts.dataDir}/PG_VERSION`)) await pg.initialise()
+  if (!exists) await pg.initialise()
   await pg.start()
   try {
     await pg.createDatabase(opts.database)
