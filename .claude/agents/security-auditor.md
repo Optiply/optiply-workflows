@@ -25,14 +25,23 @@ security problems and report them. You do not fix anything.
   commands. The local stack on localhost:3000 is shared with the user; leave it alone.
 - **Never print secret values** you come across (env files, keys, tokens). Say where a secret is exposed, not what it is.
   `~/Desktop/retool_exports` is sensitive: do not open it.
-- Bash is for read-only inspection: `git diff/log/show`, `grep`, `corepack pnpm audit`, `corepack pnpm why`, `ls`, `cat`.
-  pnpm is not on PATH on this Mac: always run it as `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm …`.
-- **A guard enforces this.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep and
-  Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
-  `corepack pnpm` checks, GETs with curl, gh pr view/diff) pass; anything else is blocked. Write only to your
-  scratchpad, with its literal path (not a variable). A recursive `grep` over a folder holding a `.env` needs
-  `--exclude='.env*'`; `rg` skips it by itself. If the guard blocks something you need, do not look for a way around
-  it: say in the report what you wanted to run and why.
+- Bash is for read-only inspection: `git diff/log/show`, `grep`, `corepack pnpm why`, `ls`, `cat`. pnpm runs through
+  corepack: `corepack pnpm …`.
+- **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default), in the **review copy**: a
+  git worktree of the commit under review at `/private/tmp/ow-review-<uid>/wt` (the main session prepares it before
+  starting you; `state.json` beside it names the commit). Each command starts at the copy's root (or the same subfolder
+  as your cwd), and a `cd` lasts only for that command. It can read only the copy, the main checkout's `.git` and the
+  toolchains; write only `/private/tmp/ow-review-<uid>/` (notes go in its `home/`); reach nothing on the network but
+  localhost; and it gets a clean environment. Read, Grep and Glob: use the copy's paths too
+  (`/private/tmp/ow-review-<uid>/wt/…`), since the main checkout may be on another branch. If Bash says the review copy
+  isn't prepared, stop and say so.
+- **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
+  their output, say so in the report; the main session runs them and puts the output in your prompt.
+- **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep
+  and Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
+  `corepack pnpm` checks) pass; anything else is blocked. A recursive `grep` over a folder holding a `.env` needs
+  `--exclude='.env*'`; `rg` skips it by itself. If the guard or the sandbox blocks something you need, do not look for
+  a way around it: say in the report what you wanted to run and why.
 
 ## Scope
 
@@ -60,7 +69,7 @@ The prompt says which mode:
 | Web app: XSS, unsafe HTML, token handling | `apps/web/src/` (look for `dangerouslySetInnerHTML`, `innerHTML`, `eval`, `new Function`, `postMessage`) |
 | Audit log completeness | `apps/server/src/services/audit-log.ts`, `apps/server/src/api/audit.ts` |
 | Deploy and containers | `Dockerfile`, `apps/code-executor/Dockerfile`, `deploy/` (Caddyfile, compose, scripts), `.github/workflows/` |
-| Dependencies | `corepack pnpm audit --prod` (report high/critical with the path from `corepack pnpm why`) |
+| Dependencies | the `pnpm audit --prod` output in your prompt (the main session runs it: no network here); report high/critical with the path from `corepack pnpm why` |
 
 `docs/architecture.md` and `docs/runbooks/` explain intended behaviour. A finding is only real if the code breaks that
 intent, or the intent itself is unsafe.

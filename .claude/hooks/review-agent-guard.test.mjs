@@ -658,10 +658,48 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
   const blocked = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' } }))
   assert.equal(blocked.status, 2)
   assert.match(blocked.stderr, /review-agent guard: git push/)
-  assert.equal(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } })).status, 0)
+  // Allowed: rewritten to run in the OS sandbox, or blocked because the sandbox (macOS) or the review copy is missing.
+  const passes = (r) => {
+    if (r.status === 2) return /sandbox|review copy|prepare/.test(r.stderr)
+    const out = JSON.parse(r.stdout)
+    return (
+      r.status === 0 &&
+      out.hookSpecificOutput.updatedInput.command.startsWith('/usr/bin/sandbox-exec -p ') &&
+      out.hookSpecificOutput.permissionDecision === undefined
+    )
+  }
+  assert.ok(passes(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } }))))
+  // Read, Grep and Glob aren't rewritten: exit 0, nothing printed.
+  const read = run(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } }))
+  assert.equal(read.status, 0)
+  assert.equal(read.stdout, '')
   assert.equal(run('not json').status, 2)
   // The cwd from the hook input is where relative paths resolve.
   const grep = { tool_name: 'Bash', tool_input: { command: 'grep -rn SECRET .' } }
-  assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'with') })).status, 2)
-  assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') })).status, 0)
+  const withEnv = run(JSON.stringify({ ...grep, cwd: join(dir, 'with') }))
+  assert.equal(withEnv.status, 2)
+  assert.match(withEnv.stderr, /\.env/)
+  assert.ok(passes(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') }))))
+})
+
+test('commands that need the network are refused with that reason', () => {
+  const net = (command) => decide({ tool_name: 'Bash', tool_input: { command } })
+  for (const command of [
+    'gh pr view 37',
+    'curl -s https://example.com',
+    'COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm audit --prod',
+    'corepack pnpm outdated',
+    'git fetch origin',
+    'git ls-remote origin',
+    'timeout 5 curl https://example.com',
+    'git log -1 && gh run list',
+    'docker images',
+  ])
+    assert.match(
+      net(command) ?? '',
+      /network|docker|not on the review agents' list|changes the repository/,
+      command,
+    )
+  for (const command of ['git log -1', 'grep -rn curl --exclude=.env* apps/server/src', 'corepack pnpm test'])
+    assert.equal(net(command), null, command)
 })

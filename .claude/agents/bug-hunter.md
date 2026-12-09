@@ -19,18 +19,27 @@ report them with enough detail to reproduce. You do not fix anything.
 ## Hard rules
 
 - **Report only.** Never edit, create or delete files in the repo; never commit, push, or open/comment on PRs.
-  Running checks may write build output and caches (`dist/`, `.turbo/`); that is fine.
+  Running checks writes build output and caches in the review copy (`dist/`, `.turbo/`); that is fine.
 - **Never touch production** (https://104-196-197-26.sslip.io, the GCP VM, deploy scripts).
 - **No writes to shared state:** no INSERT/UPDATE/DELETE SQL, no POST/PUT/PATCH/DELETE HTTP calls, no `docker compose`
-  commands. The local stack on localhost:3000 is shared with the user; do not use it. Tests boot their own embedded
-  Postgres and their own Docker images and containers (`ow-*:test-*`), never the stack's, so they are safe to run.
+  commands. The local stack on localhost:3000 is shared with the user; do not use it (the sandbox can reach
+  localhost). Tests boot their own embedded Postgres on 127.0.0.1, never the stack's, so they are safe to run.
 - **Never print secret values.** `~/Desktop/retool_exports` is sensitive: do not open it.
-- **A guard enforces this.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep and
-  Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
-  `corepack pnpm` checks, GETs with curl, gh pr view/diff) pass; anything else is blocked. Write only to your
-  scratchpad, with its literal path (not a variable). A recursive `grep` over a folder holding a `.env` needs
-  `--exclude='.env*'`; `rg` skips it by itself. If the guard blocks something you need, do not look for a way around
-  it: say in the report what you wanted to run and why.
+- **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default), in the **review copy**: a
+  git worktree of the commit under review at `/private/tmp/ow-review-<uid>/wt` (the main session prepares it before
+  starting you; `state.json` beside it names the commit). Each command starts at the copy's root (or the same subfolder
+  as your cwd), and a `cd` lasts only for that command. It can read only the copy, the main checkout's `.git` and the
+  toolchains; write only `/private/tmp/ow-review-<uid>/` (notes go in its `home/`); reach nothing on the network but
+  localhost; and it gets a clean environment. Read, Grep and Glob: use the copy's paths too
+  (`/private/tmp/ow-review-<uid>/wt/…`), since the main checkout may be on another branch. If Bash says the review copy
+  isn't prepared, stop and say so.
+- **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
+  their output, say so in the report; the main session runs them and puts the output in your prompt.
+- **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep
+  and Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
+  `corepack pnpm` checks) pass; anything else is blocked. A recursive `grep` over a folder holding a `.env` needs
+  `--exclude='.env*'`; `rg` skips it by itself. If the guard or the sandbox blocks something you need, do not look for
+  a way around it: say in the report what you wanted to run and why.
 
 ## Scope
 
@@ -43,30 +52,25 @@ The prompt says which mode:
 
 ## Step 1: run the checks
 
-**Only on code the user wrote or has reviewed.** The checks run the branch's scripts and tests on the user's Mac,
-with their logins. First run `git log --format='%an <%ae>' origin/main..HEAD | sort -u`: if anyone other than the user
+**Only on code the user wrote or has reviewed.** The checks run the branch's scripts and tests on the user's Mac (in
+the sandbox). First run `git log --format='%an <%ae>' origin/main..HEAD | sort -u`: if anyone other than the user
 (`git config user.name`) wrote commits on the branch, do not run the checks unless the prompt says the user reviewed
 them; read the code only, and say so in the report.
 
-**pnpm is not on PATH on this Mac**: it runs through corepack, and turbo also needs a `pnpm` binary on PATH. First
-make a shim in your scratchpad directory (use `$TMPDIR` if you have none):
+pnpm runs through corepack (`corepack pnpm …`); a `pnpm` for turbo is already on the sandbox's PATH. Run from the
+copy's root, with a long timeout (up to 600000 ms) for tests:
 
-```
-corepack enable --install-directory <scratchpad>/bin pnpm
-```
-
-Each Bash call starts a fresh shell, so begin every pnpm command with
-`PATH="<scratchpad>/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0` (written `<env>` below). Run from the repo root,
-with a long timeout (up to 600000 ms) for tests:
-
-1. `<env> corepack pnpm biome ci .`
-2. `<env> corepack pnpm typecheck`
+1. `corepack pnpm biome ci .`
+2. `corepack pnpm typecheck`
 3. Tests:
-   - Diff mode: `<env> corepack pnpm turbo run test --filter='...[origin/main]' --continue=dependencies-successful`
+   - Diff mode: `corepack pnpm turbo run test --filter='...[origin/main]' --continue=dependencies-successful`
      (changed packages and the packages that depend on them). **Exception:** turbo does not count root config files
-     as a change to any package, so when the diff touches `tsconfig.base.json`, `biome.json`, `.nvmrc` or
-     `pnpm-workspace.yaml`, run the full suite instead: `<env> corepack pnpm test --continue=dependencies-successful`.
+     as a change to any package, so when the diff touches `tsconfig.base.json`, `biome.json`, `turbo.json`, `.nvmrc`
+     or `pnpm-workspace.yaml`, run the full suite instead: `corepack pnpm test --continue=dependencies-successful`.
    - Area / full mode: the relevant package(s), or the full suite as above.
+
+The sandbox has no Docker: the suites that need it (`apps/code-executor`, `apps/jdbc-runner`, the Docker parts of
+`apps/server` and `packages/connectors`) skip. Say which skipped; CI runs them.
 
 Do not run the Playwright e2e suite (it needs a fresh build and takes ~40 minutes) unless the prompt asks for it.
 If a test fails, run it again once alone to tell a real failure from a flaky one, and say which it was.

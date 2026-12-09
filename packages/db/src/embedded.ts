@@ -25,6 +25,9 @@ export async function startEmbeddedPostgres(opts: {
     port: opts.port,
     persistent: opts.persistent,
     onLog: () => {},
+    // 127.0.0.1 only and no Unix socket: no name lookup for "localhost" and nothing written to /tmp, so the tests also
+    // run in the review agents' OS sandbox (no DNS, writes only to its own folder). The URL below is 127.0.0.1 anyway.
+    postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories='],
   })
   if (!existsSync(`${opts.dataDir}/PG_VERSION`)) await pg.initialise()
   await pg.start()

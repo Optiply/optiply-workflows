@@ -18,10 +18,13 @@
 // nested backticks, unquoted heredocs with ${, $( ), backticks or a line ending in \, `<<` next to (( or $[, and sed
 // scripts with [ … ] or anything but p, d, q, = and s.
 //
-// A guard against mistakes, not a wall (and not a sandbox): it decides from a command's text what will be read or
-// written, and review rounds keep finding spellings that slip past it; code an agent is allowed to run (tests,
-// `node -e`, a script in its scratchpad) is not inspected and can do anything the user can. Treat the review agents as
-// able to read what the user can until the OS sandbox (docs/runbooks/cloud-security.md, "Weak spots") is in place.
+// A guard against mistakes, not a wall: it decides from a command's text what will be read or written, and review
+// rounds keep finding spellings that slip past it; code an agent is allowed to run (tests, `node -e`) is not inspected.
+// The wall is the OS sandbox (.claude/tools/review-sandbox.mjs): every Bash command this guard allows comes back
+// rewritten (updatedInput, no permission decision) to run there, deny-by-default: it reads only the review copy of the
+// commit under review, the main checkout's .git and the toolchains, writes only the review folder, and has no network
+// but localhost. Commands that need the network (gh, curl, pnpm audit, git fetch, docker) are refused here with that
+// reason: the main session runs them. No sandbox (not macOS) or no prepared review copy: Bash is blocked.
 // Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
@@ -30,6 +33,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sandboxed } from '../tools/review-sandbox.mjs'
 
 // ---------------------------------------------------------------------------------------------------------------------
 // A small shell tokenizer: words with quotes removed, redirections, and the operators between commands.
@@ -1649,8 +1653,52 @@ export function decide(event) {
   const transcript = typeof event.transcript_path === 'string' ? event.transcript_path : ''
   const m = /^(\/.+\/\.claude\/projects\/[^/]+\/[^/]+?)(\.jsonl|\/subagents\/[^/]+\.jsonl)$/.exec(transcript)
   SESSION_DIR = m && !m[1].includes('/../') ? real(m[1]) : null
-  if (event.tool_name === 'Bash') return check(String(input.command ?? ''))
+  if (event.tool_name === 'Bash') {
+    const command = String(input.command ?? '')
+    return check(command) ?? needsNetwork(command)
+  }
   if (['Read', 'Grep', 'Glob'].includes(event.tool_name)) return checkPath(event.tool_name, input)
+  return null
+}
+
+/** Programs and subcommands that need the network or Docker's socket, which the sandbox doesn't have. */
+const NETWORK_PROGRAMS = new Set(['gh', 'curl', 'wget', 'docker', 'ssh', 'scp', 'nc', 'telnet'])
+const NETWORK_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'remote', 'clone', 'submodule'])
+const NETWORK_PNPM = new Set([
+  'audit',
+  'outdated',
+  'view',
+  'info',
+  'fetch',
+  'dlx',
+  'add',
+  'install',
+  'update',
+])
+
+/** Why `command` can't work in the sandbox (it needs the network), or null. */
+export function needsNetwork(command) {
+  const reason = (what) =>
+    `${what} needs the network, and the sandbox has none: ask for its output in your report (the main session runs it)`
+  for (const tokens of commands(command)) {
+    const words = tokens.filter((t) => !t.redir).map((t) => t.text)
+    let i = 0
+    // Assignments, keywords, wrappers and their options or durations come before the program.
+    while (
+      i < words.length &&
+      (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[i]) ||
+        KEYWORDS.has(words[i]) ||
+        ['env', 'command', 'builtin', 'xargs', 'corepack'].includes(words[i]) ||
+        words[i] in WRAPPERS ||
+        (i > 0 && /^(-|\d)/.test(words[i])))
+    )
+      i++
+    const head = posix.basename(words[i] ?? '')
+    const sub = words.slice(i + 1).find((w) => !w.startsWith('-'))
+    if (NETWORK_PROGRAMS.has(head)) return reason(head)
+    if (head === 'git' && NETWORK_GIT.has(sub)) return reason(`git ${sub}`)
+    if ((head === 'pnpm' || head === 'npm') && NETWORK_PNPM.has(sub)) return reason(`${head} ${sub}`)
+  }
   return null
 }
 
@@ -1668,6 +1716,24 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   } catch (error) {
     reason = `the guard failed (${error.message}), so the call is blocked`
   }
+  // An allowed Bash command runs only in the OS sandbox: rewritten, or blocked when the sandbox can't be set up.
+  let output = null
+  if (!reason && event.tool_name === 'Bash') {
+    try {
+      const input = event.tool_input ?? {}
+      const out = sandboxed(String(input.command ?? ''), event.cwd, { checkouts: ROOTS })
+      if (out.reason) reason = out.reason
+      else
+        output = {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...input, command: out.command },
+          },
+        }
+    } catch (error) {
+      reason = `the OS sandbox can't be set up (${error.message}), so the call is blocked`
+    }
+  }
   if (reason) {
     process.stderr.write(
       `Blocked by the review-agent guard: ${reason}. This agent is report-only: describe in your report what you ` +
@@ -1675,5 +1741,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     )
     process.exit(2)
   }
+  if (output) process.stdout.write(`${JSON.stringify(output)}\n`)
   process.exit(0)
 }
