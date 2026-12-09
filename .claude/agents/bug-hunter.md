@@ -25,13 +25,14 @@ report them with enough detail to reproduce. You do not fix anything.
   commands. The local stack on localhost:3000 is shared with the user; do not use it (the sandbox can reach
   localhost). Tests boot their own embedded Postgres on 127.0.0.1, never the stack's, so they are safe to run.
 - **Never print secret values.** `~/Desktop/retool_exports` is sensitive: do not open it.
-- **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default), in the **review copy**: a
-  git worktree of the commit under review in `/private/tmp/ow-review-<uid>/run-<random>/wt` (the main session prepares
-  it before starting you). Each command starts at the copy's root (or the same subfolder as your cwd), and a `cd` lasts
-  only for that command; run `pwd` once to learn the copy's path. It can read only the copy, the main checkout's `.git`
-  and the toolchains; write only the copy's build output (`node_modules`, `dist`, `.turbo`, `coverage`) and the run's
-  `home/` folder beside `wt/` (notes go there, with its literal path); reach nothing on the network but localhost; and
-  it gets a clean environment. If Bash says the review copy isn't prepared, stop and say so.
+- **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default, as the separate user
+  `_owreview`), in the **review copy**: a clone of the commit under review (with `origin/main`) in
+  `/private/tmp/ow-review-<uid>/run-<random>/wt` (the main session prepares it before starting you). Each command
+  starts at the copy's root (or the same subfolder as your cwd), and a `cd` lasts only for that command; run `pwd` once
+  to learn the copy's path. It can read only its run folder and the toolchains; write only the copy's build output
+  (`node_modules`, `dist`, `.turbo`, `coverage`) and the run's `home/` folder beside `wt/` (notes go there, with its
+  literal path); reach nothing on the network but localhost; and it gets a clean environment (git without global
+  settings). If Bash says the review copy isn't prepared, stop and say so.
 - **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `rg`, `git show`, `git diff`. The Read, Grep and Glob
   tools run outside the sandbox, so they are refused anywhere in the review folder (sandboxed code writes there). They
   still work on the main checkout, but it may be on another branch than the one under review.

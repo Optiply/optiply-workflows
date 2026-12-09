@@ -44,7 +44,11 @@ export async function startEmbeddedPostgres(opts: {
   try {
     await pg.createDatabase(opts.database)
   } catch (err) {
-    if (!String(err).includes('already exists')) throw err
+    if (!String(err).includes('already exists')) {
+      // A wrong password, say: don't leave a server running that nobody holds.
+      await pg.stop().catch(() => {})
+      throw err
+    }
   }
   return {
     url: `postgres://${user}:${password}@127.0.0.1:${opts.port}/${opts.database}`,

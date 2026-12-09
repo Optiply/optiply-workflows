@@ -279,41 +279,49 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
 - **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
   (see "Audit logs").
 - **The review agents run in an OS sandbox (2026-12-09)**, the wall their guard can't be (it decides from a command's
-  text, and `node -e` or a test can do anything). Every Bash command the guard allows runs in macOS Seatbelt,
-  deny-by-default (`.claude/tools/review-sandbox.mjs`), approved by the guard itself (auto mode won't approve a command
-  a hook rewrote). It reads only a **review copy** of the commit under review (a worktree in
-  `/private/tmp/ow-review-<uid>/run-<random>`, a new random folder each `prepare`, private and checked), the main
-  checkout's `.git` and the toolchains; writes only the copy's build output and the run's `home/` (the sources stay as
-  committed); gets a clean environment (no session tokens); and has no DNS, no Internet, no Unix sockets (Docker
-  Desktop, ssh-agent, the Chrome bridge, Claude Code's messaging), no Apple Events, clipboard, keychain,
-  LaunchServices (`open`) or launchd, no hard links or reads through links to files outside, and no file watching
-  outside. The copy's `node_modules` is cloned (copy-on-write), so writes can't reach the shared pnpm store; its install
-  runs in the sandbox too (the branch's `.pnpmfile.cjs` and install scripts boxed in); `--fetch` uses origin/main's
-  pnpm in a sandbox of its own (HTTPS out, writes only to the store). Processes left by a run are killed at the next
-  `prepare`/`remove` (by a mark in their environment or a cwd in the folder; best effort) and can't reach the next run's
-  folder anyway. Read, Grep and Glob (run by Claude Code, outside the sandbox) are refused in the review folder, so a
-  link swapped in there can't be followed; the agents read the copy through Bash. The main session prepares the copy,
-  runs what needs the network (`gh`, `pnpm audit`), and before a PR checks the branch is still the prepared commit and
-  the checkout clean (`verify`). Tested with 28 escape attempts (read-only probes); with the profile switched to
-  allow-by-default the test lists the leaks. Round 1 (2026-12-07, allow-by-default) was held back; round 2's review
-  (2026-12-09) found the holes fixed here.
+  text, and `node -e` or a test can do anything). Every Bash command the guard allows runs, approved by the guard
+  itself (auto mode won't approve a command a hook rewrote), with two layers (`.claude/tools/review-sandbox.mjs`):
+  1. **As a separate macOS user, `_owreview`** (made once with `sudo .claude/tools/review-user-setup.sh`: a hidden
+     service user with its own group, not in `staff`, no password or shell; one sudoers rule lets the user start the
+     sandbox and `kill` as it, and gives it nothing). The kernel keeps it out of your home folder, your processes'
+     arguments and environments (`KERN_PROCARGS2`, which Seatbelt doesn't gate), signals to them, and your Postgres
+     shared memory, whatever Seatbelt allows.
+  2. **In macOS Seatbelt, deny-by-default.** It reads only its run folder (`/private/tmp/ow-review-<uid>/run-<random>`,
+     a new random folder each `prepare`, the user's, private, checked; `_owreview` may only pass through and add its
+     folders) and the system and toolchains; writes only the copy's build output and the run's `home/` (the sources and
+     `.git` stay as committed); gets a clean environment (no session tokens; git without global or system settings, so
+     a file planted in the home can't change what `git diff` shows); and has no DNS, no Internet, no Unix sockets
+     (Docker Desktop, ssh-agent, the Chrome bridge, Claude Code's messaging), no Apple Events, clipboard, keychain,
+     LaunchServices (`open`) or launchd, no hard links or reads through links to files outside, and no file watching
+     outside.
+
+  The **review copy** belongs to `_owreview`: it clones it in the sandbox from a git bundle of the commit and
+  origin/main (it never opens the main checkout or its `.git`), with pnpm copied into the run from your corepack
+  cache, and installs its dependencies there, offline, from its own pnpm store in `/private/var/ow-review` (the
+  branch's `.pnpmfile.cjs` and install scripts run as `_owreview`, boxed in). `--fetch` fills that store with
+  origin/main's pnpm in a sandbox of its own (HTTPS out, writes only to the store, no `.pnpmfile`, no scripts, no
+  self-managed pnpm version), and is refused when the commit has an `.npmrc`, `configDependencies`, or tarball or git
+  dependencies. Every `prepare` and `remove` first stops all of `_owreview`'s processes (`kill -9 -1` as that user),
+  so nothing a run left behind survives. Read, Grep and Glob (run by Claude Code as you, outside the sandbox) are
+  refused in the review folder and on any folder that holds it (they recurse), so a link swapped in there can't be
+  followed; the agents read the copy through Bash. The main session prepares the copy, runs what needs the network
+  (`gh`, `pnpm audit`), and before a PR checks the branch is still the prepared commit and the checkout clean
+  (`verify`). Tested with 31 escape attempts as `_owreview` (read-only probes, among them reading another process's
+  environment with a `KERN_PROCARGS2` probe that works outside, signalling your processes, and `sudo`). Round 1
+  (2026-12-07, allow-by-default) was held back; reviews round 2 and 3 (2026-12-09) found the holes fixed here.
   **Left open:**
   - **localhost.** The tests need it (Postgres, HTTP servers on 127.0.0.1), and Seatbelt can't narrow it: a port deny
     after a wildcard localhost allow is ignored, and listing the 16k ephemeral ports doesn't compile. Whatever listens
     on 127.0.0.1 is reachable: the stack on port 3000 (sign-in needed; webhook URLs carry their own secret), the IDE
-    bridge (token in a file the sandbox can't read), DBeaver, and **any tunnel** (an IAP tunnel to the VM's SSH, the
+    bridge (token in a file `_owreview` can't read), DBeaver, and **any tunnel** (an IAP tunnel to the VM's SSH, the
     production database on `localhost:5433` from deploy.md): close tunnels while the agents run. The embedded
     Postgres no longer has a fixed password (`ow`/`ow` was a superuser anyone on localhost could use to run programs
-    as you): tests get a random one per database, `pnpm dev:db` keeps its own in `.data/pg-password`.
-  - **Other processes' arguments and environments.** Seatbelt doesn't gate them (`KERN_PROCARGS2`; tested: neither
-    `sysctl-read` rules nor `process-info` denies stop it), so sandboxed code can read the environment of your other
-    processes (2026-12-09: `CLAUDE_CODE_MESSAGING_TOKEN`, the Slack app's credentials, `SSH_AUTH_SOCK`). With no
-    network, no Unix sockets and no writes outside, the way out is a localhost service that accepts one of them.
-    The fix is running the agents' commands as a separate macOS user (another user's processes can't be read):
-    not done, it needs an admin account change.
-  - `file-read-metadata` is allowed everywhere (names, sizes and dates by exact path; no contents or folder listings).
+    as you): tests get a random one per database, `pnpm dev:db` keeps its own in `.data/pg-password` (mode 600).
+  - `file-read-metadata` is allowed everywhere (names, sizes and dates by exact path, where `_owreview` may pass; no
+    contents or folder listings).
   - The guard and sandbox the agents run under are the checked-out ones: while reviewing a branch that doesn't change
     them, keep the main checkout on `main` (`prepare` warns when they differ from origin/main).
+  - The two agents share the run's `home/`: one could leave files there that change the other's tools (not git's).
 - **Guard holes closed on 2026-12-07** (found while reviewing that sandbox): docker global flags passing for the
   command (`docker -l info run …`; only `--debug` and `--log-level` are allowed before it), container `inspect` and
   `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
@@ -348,5 +356,5 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
   itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
   the agent runs, and spellings no round has found yet. Since 2026-12-09 that sandbox holds them for Bash; the
-  Read, Grep and Glob tools still rely on the guard alone (and are refused in the review folder).
+  Read, Grep and Glob tools still rely on the guard alone (and are refused in the review folder and its parents).
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

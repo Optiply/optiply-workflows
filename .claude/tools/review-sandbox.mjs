@@ -1,34 +1,38 @@
 #!/usr/bin/env node
-// The review agents' OS sandbox (macOS Seatbelt), deny-by-default. See docs/runbooks/cloud-security.md, "Weak spots".
+// The review agents' OS sandbox: a separate macOS user and Seatbelt, deny-by-default. See docs/runbooks/cloud-security.md,
+// "Weak spots".
 //
 // The review guard (.claude/hooks/review-agent-guard.mjs) decides from a command's text whether it reads or writes;
 // it is a guard against mistakes, not a wall. This is the wall: every Bash command the guard lets through runs here,
-// in a sandbox that denies everything not listed below:
+// with two layers:
 //
-// - reads: this run's review copy (a git worktree of the commit under review), the main checkout's .git (the copy's
-//   objects and refs; not the checkout's files), the system and the toolchains (node, corepack's pnpm, git);
-// - writes: only this run's home/ and the copy's build output and caches (node_modules, dist, .turbo, coverage,
-//   *.tsbuildinfo): the copy's sources stay as the commit has them;
-// - network: none, except localhost (the tests start Postgres and HTTP servers on 127.0.0.1; Seatbelt can't allow only
-//   the ports they open, so local services are reachable: see the runbook). No DNS, no Unix sockets (Docker, ssh-agent,
-//   Claude Code's messaging), no Apple Events, clipboard, keychain, LaunchServices or launchd;
-// - a clean environment (env -i): the session's variables (tokens included) don't reach the commands. (Seatbelt can't
-//   stop a process reading the arguments and environments of the user's other processes: see the runbook.)
+// 1. As the user _owreview (made once by review-user-setup.sh; `sudo -n -u _owreview`, allowed by one sudoers rule):
+//    not the user's account, not in staff. The kernel keeps it out of the user's home folder, the user's processes
+//    (their arguments and environment, signals) and their shared memory, whatever Seatbelt allows.
+// 2. In a Seatbelt profile that denies everything not listed below:
+//    - reads: this run's folder (the review copy, its home, the pnpm and git the main session staged there), the system
+//      and node;
+//    - writes: only this run's home/ and the copy's build output and caches (node_modules, dist, .turbo, coverage,
+//      *.tsbuildinfo): the copy's sources and .git stay as the commit has them;
+//    - network: none, except localhost (the tests start Postgres and HTTP servers on 127.0.0.1; Seatbelt can't allow
+//      only the ports they open, so local services are reachable: see the runbook). No DNS, no Unix sockets, no Apple
+//      Events, clipboard, keychain, LaunchServices or launchd;
+//    - a clean environment (env -i), git without global or system settings.
 //
-// Each `prepare` makes a new run folder with a random name: a process left running by an earlier run (nothing stops a
-// sandboxed command from leaving one) has rights only on its own, older folder. Leftovers are also killed at each
-// prepare and remove (best effort: by the OW_REVIEW_RUN mark in their environment, or a cwd in the review folder).
+// The copy belongs to _owreview: it clones it, in the sandbox, from a git bundle of the commit and origin/main (it
+// never reads the main checkout or its .git), and installs its dependencies there, offline, from its own pnpm store
+// (in its home; `--fetch` fills it from the registry with origin/main's pnpm, in a sandbox of its own: HTTPS out,
+// writes only to the store). So the branch's .pnpmfile.cjs and install scripts run as _owreview, boxed in.
 //
-// The copy has its own node_modules, cloned (APFS copy-on-write), not hard-linked: a write there can't reach the pnpm
-// store the user's checkouts share. Its dependencies are installed inside the sandbox too (the store is read, only its
-// projects/ list is written), so the branch's .pnpmfile.cjs and install scripts run boxed in. `--fetch` downloads
-// missing packages with origin/main's pnpm in a sandbox of its own (HTTPS out, writes only to the store).
+// Each `prepare` makes a new run folder with a random name, after stopping every _owreview process: a process left
+// running by an earlier run (nothing stops a sandboxed command from leaving one) is gone, and its profile allowed only
+// its own, older folder anyway.
 //
 // The main session (not the agents) runs, before starting the agents and before opening the PR:
 //   node .claude/tools/review-sandbox.mjs prepare [REF] [--fetch]   a copy of REF (default HEAD) for the agents
 //   node .claude/tools/review-sandbox.mjs verify [REF]              REF is the prepared commit; the checkout is clean
-//   node .claude/tools/review-sandbox.mjs remove                    stop leftovers, delete the copy
-// It never runs git inside the copy and never runs the copy's code outside the sandbox.
+//   node .claude/tools/review-sandbox.mjs remove                    stop _owreview's processes, delete the copy
+// It never runs git in the copy and never runs the copy's code itself.
 //
 // Test: node --test .claude/hooks/review-sandbox.test.mjs
 
@@ -39,34 +43,55 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir, tmpdir, userInfo } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+const SUDO = '/usr/bin/sudo'
+
+/** The user the sandboxed commands run as, its home and its pnpm store (made by review-user-setup.sh). */
+export const REVIEW_USER = '_owreview'
+export const REVIEW_HOME = '/private/var/ow-review'
+export const STORE = `${REVIEW_HOME}/pnpm-store`
+const SETUP = 'sudo .claude/tools/review-user-setup.sh'
 
 /** The review folder: outside the home folder, the user's own and private (checked), cleared at each reboot. */
 export const REVIEW_ROOT = `/private/tmp/ow-review-${userInfo().uid}`
 
-/** The environment variable that marks the sandbox's processes (to find leftovers). */
+/** The environment variable that marks the sandbox's processes. */
 export const MARK = 'OW_REVIEW_RUN'
+
+/** True in a sandboxed command (the tests that need the sandbox skip there: it can't nest). */
+export const inReviewSandbox = () => Boolean(process.env[MARK]) || userInfo().username === REVIEW_USER
 
 const HOME = homedir()
 /** The checkout this file belongs to (the main session's). */
 const REPO = posix.resolve(posix.dirname(fileURLToPath(import.meta.url)), '../..')
+/** node, for the pnpm shim: a system install every user can run. */
+const NODE = process.execPath
 
-/** A run's parts. */
+/** A run's parts: wt, home and fetch are _owreview's; bin, corepack and src.bundle the main session's. */
 export function layout(run) {
-  return { run, wt: `${run}/wt`, home: `${run}/home`, tmp: `${run}/home/tmp`, bin: `${run}/bin` }
+  return {
+    run,
+    wt: `${run}/wt`,
+    home: `${run}/home`,
+    tmp: `${run}/home/tmp`,
+    fetch: `${run}/fetch`,
+    bin: `${run}/bin`,
+    corepack: `${run}/corepack`,
+    bundle: `${run}/src.bundle`,
+  }
 }
 
-/** Why `dir` can't be trusted (missing, not a plain folder, not ours, open to others), or null. */
+/** Why `dir` can't be trusted (missing, not a plain folder, not ours, open to others by its mode), or null. */
 export function folderProblem(dir) {
   let st
   try {
@@ -82,8 +107,8 @@ export function folderProblem(dir) {
 }
 
 /**
- * The prepared copy ({ sha, ref, git, run, installed, preparedAt }) when the review folder, its state and its run
- * folder can be trusted and the install finished; else { problem }.
+ * The prepared copy ({ sha, ref, run, installed, preparedAt }) when the review folder, its state and its run folder
+ * can be trusted and the install finished; else { problem }.
  */
 export function readState(root = REVIEW_ROOT) {
   const problem = folderProblem(root)
@@ -97,7 +122,7 @@ export function readState(root = REVIEW_ROOT) {
   } catch {
     return { problem: `the review copy in ${root} has no state: prepare it again` }
   }
-  if (typeof state?.sha !== 'string' || typeof state.git !== 'string' || typeof state.run !== 'string')
+  if (typeof state?.sha !== 'string' || typeof state.run !== 'string')
     return { problem: `the review copy's state in ${root} is incomplete: prepare it again` }
   if (state.installed !== true)
     return { problem: "the review copy's install didn't finish: prepare it again" }
@@ -131,12 +156,14 @@ const SYSTEM_READS = [
 ]
 
 /**
- * The Seatbelt profile for a run. `mode`: 'agent' (the agents' commands), 'install' (+ reading the pnpm store and
- * writing its projects/ list), 'fetch' (the store, a temp home, the copy's node_modules, the registry over HTTPS).
+ * The Seatbelt profile. `mode`:
+ * - 'agent': the agents' commands (reads the run; writes its home and the copy's build output; localhost);
+ * - 'install': + reading the pnpm store and writing its projects/ list;
+ * - 'fetch': the run, the store and the copy's node_modules, the registry over HTTPS; nothing on localhost;
+ * - 'own': the run's own folders, whole (the clone, and their removal); no network;
+ * - 'check': the system only (is the sandbox there).
  */
-export function profile({ run, git, home = HOME, mode = 'agent', store = null, fetchHome = null }) {
-  const l = layout(run)
-  const corepack = `${home}/.cache/node/corepack`
+export function profile({ run = null, mode = 'agent', store = STORE }) {
   const lines = [
     '(version 1)',
     '(deny default)',
@@ -153,32 +180,41 @@ export function profile({ run, git, home = HOME, mode = 'agent', store = null, f
     '(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper"))',
     '(allow file-read*',
     ...SYSTEM_READS.map((s) => `  ${s}`),
-    `  (subpath ${sb(corepack)})`,
   ]
+  if (mode === 'check') return [...lines, ')'].join('\n')
+  if (!run) throw new Error('a profile needs its run folder')
+  const l = layout(run)
   if (mode === 'fetch') {
-    if (!store || !fetchHome) throw new Error('fetch needs the store and a home')
     lines.push(
-      `  (subpath ${sb(l.wt)}) (subpath ${sb(store)}) (subpath ${sb(fetchHome)}))`,
+      `  (subpath ${sb(run)}) (subpath ${sb(store)}))`,
       // pnpm fetch fills the copy's node_modules too (cloned from the store, like the install).
-      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(fetchHome)}) (subpath ${sb(`${l.wt}/node_modules`)}))`,
+      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(l.fetch)}) (subpath ${sb(`${l.wt}/node_modules`)}))`,
       // The registry: DNS and HTTPS. Nothing on localhost.
       '(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
       '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:443"))',
     )
     return lines.join('\n')
   }
+  if (mode === 'own') {
+    lines.push(
+      `  (subpath ${sb(run)}))`,
+      `(allow file-write* (subpath ${sb(l.wt)}) (subpath ${sb(l.home)}) (subpath ${sb(l.fetch)}))`,
+    )
+    return lines.join('\n')
+  }
+  if (mode !== 'agent' && mode !== 'install') throw new Error(`no sandbox mode ${mode}`)
+  const install = mode === 'install'
   lines.push(
-    `  (subpath ${sb(git)})`,
     `  (subpath ${sb(run)})`,
-    ...(mode === 'install' && store ? [`  (subpath ${sb(store)})`] : []),
+    ...(install ? [`  (subpath ${sb(store)})`] : []),
     ')',
     `(allow file-write* (subpath ${sb(l.home)})`,
     `  (regex #"^${rx(l.wt)}/(.*/)?${BUILD_DIRS}(/|$)")`,
     `  (regex #"^${rx(l.wt)}/.*\\.tsbuildinfo$")`,
-    ...(mode === 'install' && store ? [`  (subpath ${sb(`${store}/v10/projects`)})`] : []),
+    ...(install ? [`  (subpath ${sb(`${store}/v10/projects`)})`] : []),
     ')',
-    // Later rules win for files: the shim the main session wrote stays as it wrote it.
-    `(deny file-write* (subpath ${sb(l.bin)}))`,
+    // The copy's git data stays as the clone left it (a build-output name inside .git doesn't open it).
+    `(deny file-write* (subpath ${sb(`${l.wt}/.git`)}))`,
     // Postgres in the tests: its System V segment and its POSIX dynamic shared memory (named /PostgreSQL.<n>).
     '(allow ipc-sysv-shm ipc-sysv-sem)',
     '(allow ipc-posix-shm (ipc-posix-name-regex #"^/PostgreSQL\\."))',
@@ -190,27 +226,43 @@ export function profile({ run, git, home = HOME, mode = 'agent', store = null, f
   return lines.join('\n')
 }
 
+/**
+ * git without settings from outside the copy: no system or global config (the home is writable: a planted
+ * .gitconfig or attributes file could change what `git diff` shows), no global attributes or ignore files.
+ */
+const GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ATTR_NOSYSTEM: '1',
+  GIT_CONFIG_COUNT: '2',
+  GIT_CONFIG_KEY_0: 'core.attributesFile',
+  GIT_CONFIG_VALUE_0: '/dev/null',
+  GIT_CONFIG_KEY_1: 'core.excludesFile',
+  GIT_CONFIG_VALUE_1: '/dev/null',
+  GIT_OPTIONAL_LOCKS: '0',
+  GIT_TERMINAL_PROMPT: '0',
+}
+
 /** The environment commands get in the sandbox (and nothing else: env -i). */
-export function environment({ run, home = HOME }) {
+export function environment({ run }) {
   const l = layout(run)
   return {
     [MARK]: posix.basename(run),
     HOME: l.home,
     TMPDIR: `${l.tmp}/`,
-    USER: userInfo().username,
-    LOGNAME: userInfo().username,
+    USER: REVIEW_USER,
+    LOGNAME: REVIEW_USER,
     SHELL: '/bin/zsh',
     LANG: 'en_US.UTF-8',
     TERM: 'dumb',
     NO_COLOR: '1',
     // git is the Command Line Tools' own (the /usr/bin/git shim writes an xcrun cache outside the sandbox).
     PATH: `${l.bin}:/Library/Developer/CommandLineTools/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
-    COREPACK_HOME: `${home}/.cache/node/corepack`,
+    COREPACK_HOME: l.corepack,
     COREPACK_ENABLE_NETWORK: '0',
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    // A worktree shares the main checkout's turbo cache by default: outside the sandbox. The copy keeps its own.
+    ...GIT_ENV,
+    // A copy's turbo cache is its own.
     TURBO_CACHE_DIR: `${l.wt}/.turbo/cache`,
     TURBO_TELEMETRY_DISABLED: '1',
     DO_NOT_TRACK: '1',
@@ -235,22 +287,23 @@ export function startDir(cwd, { run, checkouts = [REPO] }) {
   return wt
 }
 
-/** The command as it runs: in the sandbox, with a clean environment, by zsh without its startup files. */
-export function wrap(command, { cwd, run, git, home = HOME, checkouts = [REPO] }) {
-  const env = Object.entries(environment({ run, home })).map(([k, v]) => quote(`${k}=${v}`))
+/** The words that run `args` as the review user (sudo's one rule; never a password prompt). */
+const asReviewUser = (args) => [SUDO, '-n', '-u', REVIEW_USER, ...args]
+
+/** The words that run zsh `script` in Seatbelt profile `prof`, as the review user, with only `env`. */
+function sandboxWords(prof, env, script) {
+  const vars = Object.entries(env).map(([k, v]) => `${k}=${v}`)
+  return asReviewUser([SANDBOX_EXEC, '-p', prof, '/usr/bin/env', '-i', ...vars, '/bin/zsh', '-fc', script])
+}
+
+/** The command as it runs: as the review user, in the sandbox, with a clean environment, by zsh without startup files. */
+export function wrap(command, { cwd, run, checkouts = [REPO] }) {
   const dir = startDir(cwd, { run, checkouts })
   const { wt } = layout(run)
-  return [
-    SANDBOX_EXEC,
-    '-p',
-    quote(profile({ run, git, home })),
-    '/usr/bin/env',
-    '-i',
-    ...env,
-    '/bin/zsh',
-    '-fc',
-    quote(`{ cd ${quote(dir)} 2>/dev/null || cd ${quote(wt)} } || exit 1\n${command}`),
-  ].join(' ')
+  const script = `{ cd ${quote(dir)} 2>/dev/null || cd ${quote(wt)} } || exit 1\n${command}`
+  return sandboxWords(profile({ run }), environment({ run }), script)
+    .map((w, i) => (i === 0 ? w : quote(w)))
+    .join(' ')
 }
 
 /** The rewritten Bash command for an allowed one, or a reason it can't run (no sandbox, no prepared copy). */
@@ -263,7 +316,7 @@ export function sandboxed(command, cwd, { root = REVIEW_ROOT, checkouts = [REPO]
       reason: `${state.problem}: the main session runs \`node .claude/tools/review-sandbox.mjs prepare\``,
     }
   try {
-    return { command: wrap(command, { cwd, run: state.run, git: state.git, checkouts }) }
+    return { command: wrap(command, { cwd, run: state.run, checkouts }) }
   } catch (error) {
     return { reason: `the sandbox can't be set up (${error.message})` }
   }
@@ -283,57 +336,105 @@ function run(cmd, args, opts = {}) {
 
 const git = (args, cwd = REPO) => run('git', args, { cwd })
 
-/** This process and its parents (never killed). */
-function ancestors() {
-  const own = new Set([process.pid])
-  let pid = process.ppid
-  for (let i = 0; i < 64 && pid > 1; i++) {
-    own.add(pid)
-    const r = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' })
-    pid = Number(r.stdout.trim())
+/** Runs zsh `script` as the review user in the sandbox `prof`, with only `env`; throws with the output's end. */
+export function inSandbox(prof, env, script, what) {
+  const [cmd, ...args] = sandboxWords(prof, env, script)
+  // From /, which the review user can open (sudo keeps the caller's folder).
+  const r = spawnSync(cmd, args, { encoding: 'utf8', cwd: '/' })
+  if (r.status !== 0) {
+    const out = `${r.stdout}${r.stderr}`.trim().split('\n').slice(-12).join('\n')
+    throw new Error(`${what} failed:\n${out}`)
   }
-  return own
+  return r.stdout
+}
+
+/** Why the review user can't be used (missing, or sudo's rule), or null. */
+export function reviewUserProblem() {
+  if (spawnSync('/usr/bin/id', ['-u', REVIEW_USER]).status !== 0)
+    return `the review user ${REVIEW_USER} doesn't exist: run \`${SETUP}\` once`
+  const [cmd, ...args] = asReviewUser([SANDBOX_EXEC, '-p', profile({ mode: 'check' }), '/usr/bin/true'])
+  const r = spawnSync(cmd, args, { encoding: 'utf8', cwd: '/' })
+  if (r.status !== 0)
+    return `sudo can't start the sandbox as ${REVIEW_USER} (${(r.stderr ?? '').trim()}): run \`${SETUP}\` once`
+  return null
+}
+
+/** Grants the review user `perms` on `dir` (an ACL entry; the folder's mode stays private). */
+function grant(dir, perms) {
+  run('/bin/chmod', ['+a', `user:${REVIEW_USER} allow ${perms}`, dir])
 }
 
 /**
- * Kills processes left by earlier runs (best effort): those whose environment carries the mark, and those whose cwd
- * is in the review folder. Returns their pids.
+ * A new run folder in `root` (made private if missing): ours, mode 700; the review user may only pass through the
+ * root, and list and add folders in the run (its own wt, home, fetch). Returns its path.
  */
-export function killLeftovers(root = REVIEW_ROOT) {
-  const pids = new Set()
-  const ps = spawnSync('/bin/ps', ['-E', '-ww', '-ax', '-o', 'pid=,command='], { encoding: 'utf8' })
-  for (const line of (ps.stdout ?? '').split('\n')) {
-    const m = /^\s*(\d+)\s(.*)$/.exec(line)
-    if (m?.[2].includes(` ${MARK}=run-`)) pids.add(Number(m[1]))
+export function makeRun(root) {
+  if (!existsSync(root)) {
+    mkdirSync(root, { mode: 0o700 })
+    chmodSync(root, 0o700)
   }
-  const lsof = spawnSync('/usr/sbin/lsof', ['-n', '-d', 'cwd', '-F', 'pn'], { encoding: 'utf8' })
-  let pid = null
-  for (const line of (lsof.stdout ?? '').split('\n')) {
-    if (line.startsWith('p')) pid = Number(line.slice(1))
-    else if (line.startsWith('n') && (line.slice(1) === root || line.startsWith(`n${root}/`))) pids.add(pid)
-  }
-  const own = ancestors()
-  const killed = []
-  for (const p of pids) {
-    if (!p || own.has(p)) continue
-    try {
-      process.kill(p, 'SIGKILL')
-      killed.push(p)
-    } catch {}
-  }
-  return killed
+  const run = `${root}/run-${randomBytes(8).toString('hex')}`
+  mkdirSync(run, { mode: 0o700 })
+  for (const dir of [root, run]) if (folderProblem(dir)) throw new Error(folderProblem(dir))
+  grant(root, 'search')
+  return run
 }
 
-/** Stops leftovers, deletes the review folder (links inside are removed, not followed) and the worktree's entry. */
-export function remove(root = REVIEW_ROOT) {
-  const killed = killLeftovers(root)
+/** Lets the review user into a run made by makeRun, once the main session's own files are in it. */
+export const openRun = (run) => grant(run, 'list,search,add_subdirectory')
+
+/** Stops every process of the review user (leftovers of earlier runs). Returns their pids. */
+export function killLeftovers() {
+  if (spawnSync('/usr/bin/id', ['-u', REVIEW_USER]).status !== 0) return []
+  const ps = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' })
+  const pids = (ps.stdout ?? '').split('\n').map(Number).filter(Boolean)
+  if (pids.length) {
+    // kill -1 as that user: every process of its own, whatever its environment or folder.
+    const [cmd, ...args] = asReviewUser(['/bin/kill', '-9', '-1'])
+    spawnSync(cmd, args, { cwd: '/' })
+  }
+  return pids
+}
+
+/** Deletes a run folder: the review user's parts as that user (in the sandbox), then the rest. */
+export function removeRun(run) {
+  const l = layout(run)
+  const theirs = [l.wt, l.home, l.fetch].filter((p) => {
+    try {
+      lstatSync(p)
+      return true
+    } catch {
+      return false
+    }
+  })
+  if (theirs.length)
+    try {
+      inSandbox(
+        profile({ run, mode: 'own' }),
+        { PATH: '/usr/bin:/bin' },
+        `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null; /bin/rm -rf ${theirs.map(quote).join(' ')}`,
+        `deleting ${run}'s files as ${REVIEW_USER}`,
+      )
+    } catch (error) {
+      throw new Error(`${error.message}\n(${reviewUserProblem() ?? `remove ${run} by hand`})`)
+    }
+  rmSync(run, { recursive: true, force: true })
+}
+
+/** Stops the review user's processes and deletes the review folder (its state first: the guard then blocks Bash). */
+export function remove(root = REVIEW_ROOT, { kill = true } = {}) {
+  let killed = []
   if (existsSync(root)) {
     const st = lstatSync(root)
     if (st.isSymbolicLink() || st.uid !== userInfo().uid)
       throw new Error(`${root} isn't ours: remove it by hand`)
+    rmSync(`${root}/state.json`, { force: true })
+  }
+  if (kill) killed = killLeftovers()
+  if (existsSync(root)) {
+    for (const name of readdirSync(root)) if (/^run-/.test(name)) removeRun(`${root}/${name}`)
     rmSync(root, { recursive: true, force: true })
   }
-  git(['worktree', 'prune'])
   return killed
 }
 
@@ -345,34 +446,28 @@ function pnpmVersion(packageJson, where) {
   return m[1]
 }
 
-/** pnpm `version` from corepack's cache (downloaded if missing: a download only, run by nobody here). */
-function corepackPnpm(version, home) {
+/** Copies pnpm `version` from the user's corepack cache (downloaded there if missing) into `corepack`; its pnpm.cjs. */
+function stagePnpm(version, corepack) {
   const corepackHome = `${HOME}/.cache/node/corepack`
-  const cjs = `${corepackHome}/v1/pnpm/${version}/bin/pnpm.cjs`
-  if (!existsSync(cjs)) {
-    run('corepack', ['install', '-g', `pnpm@${version}`], {
-      cwd: home,
+  const dir = `${corepackHome}/v1/pnpm/${version}`
+  if (!existsSync(`${dir}/bin/pnpm.cjs`)) {
+    // A download into the cache only (--cache-only: the user's default pnpm stays as it is), run by nobody here.
+    run('corepack', ['install', '-g', '--cache-only', `pnpm@${version}`], {
+      cwd: '/',
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin',
-        HOME: home,
+        HOME,
         COREPACK_HOME: corepackHome,
         COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
       },
     })
   }
-  return cjs
-}
-
-/** Runs `script` with zsh in the sandbox `prof`, with `env`; throws with the output's end when it fails. */
-function inSandbox(prof, env, script, what) {
-  const vars = Object.entries(env).map(([k, v]) => `${k}=${v}`)
-  const r = spawnSync(SANDBOX_EXEC, ['-p', prof, '/usr/bin/env', '-i', ...vars, '/bin/zsh', '-fc', script], {
-    encoding: 'utf8',
-  })
-  if (r.status !== 0) {
-    const out = `${r.stdout}${r.stderr}`.trim().split('\n').slice(-12).join('\n')
-    throw new Error(`${what} failed:\n${out}`)
+  const target = `${corepack}/v1/pnpm/${version}`
+  if (!existsSync(target)) {
+    mkdirSync(posix.dirname(target), { recursive: true })
+    run('/bin/cp', ['-c', '-R', dir, target]) // an APFS clone: no extra space
   }
+  return `${target}/bin/pnpm.cjs`
 }
 
 /** The review files that differ between this checkout and origin/main (the agents run under this checkout's). */
@@ -385,59 +480,89 @@ function reviewFilesChanged() {
   return r.status === 0 ? r.stdout.trim().split('\n').filter(Boolean) : files
 }
 
+/** Why the commit's settings could make `pnpm fetch` (which has the network) run its code or go elsewhere, or null. */
+function fetchProblem(sha) {
+  const show = (path) => spawnSync('git', ['show', `${sha}:${path}`], { cwd: REPO, encoding: 'utf8' })
+  if (show('.npmrc').status === 0) return 'the commit has an .npmrc (it can redirect the registry)'
+  if (/^configDependencies\s*:/m.test(show('pnpm-workspace.yaml').stdout ?? ''))
+    return 'pnpm-workspace.yaml has configDependencies (installed and run before the fetch)'
+  if (/resolution:\s*\{[^}\n]*\b(tarball|repo|type:\s*git)\b/.test(show('pnpm-lock.yaml').stdout ?? ''))
+    return 'pnpm-lock.yaml has a tarball or git dependency'
+  return null
+}
+
 function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   if (!existsSync(SANDBOX_EXEC)) throw new Error(`${SANDBOX_EXEC} is missing (macOS only)`)
   const sha = git(['rev-parse', '--verify', `${ref}^{commit}`])
-  const gitDir = realpathSync(posix.resolve(REPO, git(['rev-parse', '--git-common-dir'])))
-  const mainPnpm = pnpmVersion(git(['show', 'origin/main:package.json']), 'origin/main')
-  remove(root)
-  mkdirSync(root, { mode: 0o700 })
-  chmodSync(root, 0o700)
-  const run = `${root}/run-${randomBytes(8).toString('hex')}`
-  mkdirSync(run, { mode: 0o700 })
-  for (const dir of [root, run]) if (folderProblem(dir)) throw new Error(folderProblem(dir))
-  const l = layout(run)
-  mkdirSync(l.tmp, { recursive: true })
-  mkdirSync(l.bin)
-  git(['worktree', 'add', '--detach', '--quiet', l.wt, sha])
-
-  // corepack and the fetch get a home of their own, outside the review folder.
-  const prepHome = realpathSync(mkdtempSync(`${tmpdir()}/ow-review-prep-`))
-  try {
-    const pnpmCjs = corepackPnpm(pnpmVersion(readFileSync(`${l.wt}/package.json`, 'utf8'), ref), prepHome)
-    writeFileSync(`${l.bin}/pnpm`, `#!/bin/sh\nexec ${process.execPath} ${pnpmCjs} "$@"\n`, { mode: 0o755 })
-
-    const store = `${HOME}/Library/pnpm/store`
-    if (fetch) {
-      // Missing packages from the registry: origin/main's pnpm (not the branch's), no .pnpmfile, no scripts, no
-      // ~/.npmrc, and in a sandbox of its own: HTTPS out, writes only to the store and its home.
-      if (existsSync(`${l.wt}/.npmrc`))
-        throw new Error('the copy has an .npmrc: --fetch refused (it can redirect the registry)')
-      const mainCjs = corepackPnpm(mainPnpm, prepHome)
-      inSandbox(
-        profile({ run, git: gitDir, mode: 'fetch', store, fetchHome: prepHome }),
-        { HOME: prepHome, TMPDIR: `${prepHome}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
-        `cd ${quote(l.wt)} && ${process.execPath} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ` +
-          `--config.package-import-method=clone --config.store-dir=${quote(store)}`,
-        'the fetch (in its sandbox)',
-      )
-    }
-
-    // The install, in the sandbox: the store readable, its projects/ list writable.
-    inSandbox(
-      profile({ run, git: gitDir, mode: 'install', store }),
-      environment({ run }),
-      `cd ${quote(l.wt)} && pnpm install --offline --frozen-lockfile --config.package-import-method=clone ` +
-        `--config.store-dir=${quote(store)}`,
-      'the install in the sandbox (missing packages? prepare again with --fetch)',
-    )
-  } finally {
-    rmSync(prepHome, { recursive: true, force: true })
+  const originMain = git(['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'])
+  // From git, not the copy's files (a link there could point anywhere).
+  const branchPnpm = pnpmVersion(git(['show', `${sha}:package.json`]), ref)
+  const mainPnpm = pnpmVersion(git(['show', `${originMain}:package.json`]), 'origin/main')
+  if (fetch) {
+    const problem = fetchProblem(sha)
+    if (problem) throw new Error(`--fetch refused: ${problem}`)
   }
+  const userProblem = reviewUserProblem()
+  if (userProblem) throw new Error(userProblem)
+  remove(root)
+  const runDir = makeRun(root)
+  const l = layout(runDir)
+
+  // The main session's part: pnpm (from its corepack cache), the shim, and a bundle of the commit and origin/main.
+  const pnpmCjs = stagePnpm(branchPnpm, l.corepack)
+  const mainCjs = fetch ? stagePnpm(mainPnpm, l.corepack) : null
+  mkdirSync(l.bin, { mode: 0o755 })
+  writeFileSync(`${l.bin}/pnpm`, `#!/bin/sh\nexec ${NODE} ${pnpmCjs} "$@"\n`, { mode: 0o755 })
+  const tmpRef = 'refs/ow-review/head'
+  git(['update-ref', tmpRef, sha])
+  try {
+    git(['bundle', 'create', '--quiet', l.bundle, 'refs/remotes/origin/main', tmpRef])
+  } finally {
+    git(['update-ref', '-d', tmpRef])
+  }
+  chmodSync(l.bundle, 0o644)
+  openRun(runDir)
+
+  // The review user's part, each step in its own sandbox: the clone (from the bundle only), the fetch, the install.
+  const env = environment({ run: runDir })
+  inSandbox(
+    profile({ run: runDir, mode: 'own' }),
+    env,
+    [
+      `mkdir -p ${quote(l.tmp)}${fetch ? ` ${quote(l.fetch)}` : ''}`,
+      `git -c init.defaultBranch=main init -q ${quote(l.wt)}`,
+      `cd ${quote(l.wt)}`,
+      `git fetch -q ${quote(l.bundle)} '+refs/remotes/origin/main:refs/remotes/origin/main' '+${tmpRef}:${tmpRef}'`,
+      `git checkout -q --detach ${sha}`,
+      `git update-ref -d ${tmpRef}`,
+      `[ "$(git rev-parse refs/remotes/origin/main)" = ${originMain} ]`,
+    ].join(' && '),
+    'the clone (in the sandbox)',
+  )
+  const pnpmFlags =
+    `--config.package-import-method=clone --config.store-dir=${quote(STORE)} ` +
+    '--config.manage-package-manager-versions=false'
+  if (fetch) {
+    // Missing packages from the registry: origin/main's pnpm (not the branch's), no .pnpmfile, no scripts, a fresh
+    // home, and a sandbox of its own: HTTPS out, writes only to the store, its home and the copy's node_modules.
+    inSandbox(
+      profile({ run: runDir, mode: 'fetch' }),
+      { HOME: l.fetch, TMPDIR: `${l.fetch}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
+      `cd ${quote(l.wt)} && ${NODE} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ${pnpmFlags}`,
+      'the fetch (in its sandbox)',
+    )
+  }
+  // The install, in the sandbox: offline, the store readable, its projects/ list writable.
+  inSandbox(
+    profile({ run: runDir, mode: 'install' }),
+    env,
+    `cd ${quote(l.wt)} && pnpm install --offline --frozen-lockfile ${pnpmFlags}`,
+    'the install in the sandbox (missing packages? prepare again with --fetch)',
+  )
   // Only now is the copy usable: the guard refuses Bash until the state says the install finished.
   writeFileSync(
     `${root}/state.json`,
-    `${JSON.stringify({ sha, ref, git: gitDir, run, installed: true, preparedAt: new Date().toISOString() }, null, 2)}\n`,
+    `${JSON.stringify({ sha, ref, run: runDir, installed: true, preparedAt: new Date().toISOString() }, null, 2)}\n`,
     { mode: 0o600 },
   )
   return { sha, wt: l.wt, changed: reviewFilesChanged() }
@@ -481,7 +606,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
     } else if (cmd === 'remove') {
       const killed = remove()
       console.log(
-        `Review copy removed${killed.length ? `; stopped leftover processes ${killed.join(', ')}` : ''}.`,
+        `Review copy removed${killed.length ? `; stopped ${REVIEW_USER}'s processes ${killed.join(', ')}` : ''}.`,
       )
     } else {
       console.error('usage: review-sandbox.mjs prepare [REF] [--fetch] | verify [REF] | remove')

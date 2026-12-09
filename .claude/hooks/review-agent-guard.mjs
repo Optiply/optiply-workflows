@@ -21,19 +21,20 @@
 // A guard against mistakes, not a wall: it decides from a command's text what will be read or written, and review
 // rounds keep finding spellings that slip past it; code an agent is allowed to run (tests, `node -e`) is not inspected.
 // The wall is the OS sandbox (.claude/tools/review-sandbox.mjs): every Bash command this guard allows comes back
-// rewritten to run there, deny-by-default: it reads only the review copy of the commit under review, the main
-// checkout's .git and the toolchains, writes only the copy's build output and its own home, and has no network but
-// localhost. The rewrite comes with permissionDecision "allow": auto mode won't approve input a hook changed after its
+// rewritten to run there, as the separate user _owreview and deny-by-default: it reads only its run folder (the review
+// copy of the commit under review) and the toolchains, writes only the copy's build output and its own home, and has
+// no network but localhost. The rewrite comes with permissionDecision "allow": auto mode won't approve input a hook changed after its
 // review, and the agents can't run anything else; the guard and the sandbox are the check. Commands that need the
 // network (gh, curl, pnpm audit, git fetch, docker) are refused here with that reason: the main session runs them. No
 // sandbox (not macOS) or no prepared review copy: Bash is blocked. Read, Grep and Glob run outside the sandbox (Claude
-// Code runs them), so they may not open anything in the review folder, where sandboxed code writes (a link swapped in
-// after this check would be followed): the agents read the copy through Bash.
+// Code runs them, as the user), so they may not open anything in the review folder, where sandboxed code writes (a
+// link swapped in after this check would be followed), nor search a folder that holds it: the agents read the copy
+// through Bash.
 // Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1666,15 +1667,34 @@ export function decide(event) {
   return null
 }
 
-/** Read, Grep and Glob may not open the review folder (sandboxed code writes there; links would be followed). */
+/** The review folder, both spellings (/tmp is /private/tmp). */
+const REVIEW_ROOTS = [REVIEW_ROOT, REVIEW_ROOT.replace(/^\/private/, '')]
+
+/**
+ * Read, Grep and Glob may not open the review folder (sandboxed code writes there; links would be followed), and Grep
+ * and Glob may not search a folder that holds it (they recurse). A glob counts from its fixed start (before the first
+ * wildcard), resolved against the path it searches.
+ */
 function reviewFolder(tool, input) {
-  const values =
-    tool === 'Read' ? [input.file_path] : [input.path, tool === 'Glob' ? input.pattern : input.glob]
-  for (const value of values) {
-    if (typeof value !== 'string' || !value) continue
-    const p = absolute(value)
-    if (p && (inside(p, REVIEW_ROOT) || inside(p, REVIEW_ROOT.replace(/^\/private/, ''))))
-      return `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, rg, git show)`
+  const reason = `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, rg, git show)`
+  const reaches = (p, recursive) =>
+    p &&
+    REVIEW_ROOTS.some((root) => inside(p, root) || (recursive && inside(root, p.replace(/\/+$/, '') || '/')))
+  if (tool === 'Read') return reaches(absolute(String(input.file_path ?? '')), false) ? reason : null
+  const base = typeof input.path === 'string' && input.path ? absolute(input.path) : CWD
+  if (reaches(base ?? posix.resolve(CWD, String(input.path)), true)) return reason
+  const pattern = tool === 'Glob' ? input.pattern : input.glob
+  if (typeof pattern === 'string' && pattern) {
+    // The fixed start of the glob: the folders before the first wildcard (or brace).
+    const fixed = pattern.split('/').slice(
+      0,
+      pattern.split('/').findIndex((part) => /[*?[{]/.test(part)),
+    )
+    const start = fixed.length ? fixed.join('/') || '/' : '.'
+    const p =
+      absolute(start.startsWith('/') ? start : posix.join(base ?? CWD, start)) ??
+      posix.resolve(base ?? CWD, start)
+    if (reaches(p, true)) return reason
   }
   return null
 }
@@ -1790,6 +1810,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     )
     process.exit(2)
   }
-  if (output) process.stdout.write(`${JSON.stringify(output)}\n`)
+  // Synchronously: process.exit doesn't wait for a piped stdout to drain.
+  if (output) writeSync(1, `${JSON.stringify(output)}\n`)
   process.exit(0)
 }

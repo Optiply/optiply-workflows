@@ -1,9 +1,10 @@
 // node --test .claude/hooks/review-sandbox.test.mjs
-// The review agents' OS sandbox (.claude/tools/review-sandbox.mjs). The escape checks run real commands in Seatbelt,
-// so they run on macOS only (CI is Linux: there the guard blocks Bash, which the guard's own tests check), and not
-// inside the sandbox itself (a review agent running these tests: Seatbelt can't nest).
+// The review agents' OS sandbox (.claude/tools/review-sandbox.mjs). The checks that run real commands need macOS and
+// the review user (review-user-setup.sh); without them they skip (CI is Linux: there the guard blocks Bash, which the
+// guard's own tests check). They also skip inside the sandbox itself (a review agent running these: it can't nest).
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -15,55 +16,50 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { after, test } from 'node:test'
+import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   environment,
   folderProblem,
+  inReviewSandbox,
+  inSandbox,
+  killLeftovers,
   layout,
   MARK,
+  makeRun,
+  openRun,
   profile,
   quote,
   REVIEW_ROOT,
+  REVIEW_USER,
   readState,
+  remove,
+  reviewUserProblem,
   SANDBOX_EXEC,
+  STORE,
   startDir,
   wrap,
 } from '../tools/review-sandbox.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
-const GIT = join(REPO, '.git')
-const mac = existsSync(SANDBOX_EXEC) && !process.env[MARK]
+const SUDO_PREFIX = `/usr/bin/sudo '-n' '-u' '${REVIEW_USER}' '${SANDBOX_EXEC}' '-p' '`
 
-// A review folder like the one `prepare` makes: private, with a run holding a copy, a home and a shim folder.
+// The pure parts: a review folder like the one `prepare` makes (state and folder checks need nothing else).
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'ow-review-test-')))
 const root = join(base, 'root')
 const run = join(root, 'run-0123456789abcdef')
-mkdirSync(join(run, 'wt/packages/db/src'), { recursive: true })
-mkdirSync(join(run, 'wt/node_modules/.cache'), { recursive: true })
+mkdirSync(run, { recursive: true })
 chmodSync(root, 0o700)
 chmodSync(run, 0o700)
-mkdirSync(join(run, 'home/tmp'), { recursive: true })
-mkdirSync(join(run, 'bin'))
-writeFileSync(join(run, 'wt/README.md'), 'the copy\n')
-writeFileSync(join(run, 'wt/packages/db/src/a.ts'), 'export {}\n')
-writeFileSync(join(run, 'wt/.git'), `gitdir: ${GIT}/worktrees/wt\n`)
-writeFileSync(join(run, 'bin/pnpm'), '#!/bin/sh\n')
 const state = (extra = {}) =>
-  writeFileSync(
-    join(root, 'state.json'),
-    JSON.stringify({ sha: 'x', git: GIT, run, installed: true, ...extra }),
-  )
+  writeFileSync(join(root, 'state.json'), JSON.stringify({ sha: 'x', run, installed: true, ...extra }))
 state()
-// Outside the review folder: a file, and an older run's folder (a leftover process from it has rights there only).
-writeFileSync(join(base, 'outside.txt'), 'secret\n')
-mkdirSync(join(root, 'run-ffffffffffffffff'), { mode: 0o700 })
 after(() => rmSync(base, { recursive: true, force: true }))
 
 test('the profile denies by default and allows only the listed places', () => {
-  const p = profile({ run, git: GIT })
+  const p = profile({ run })
   assert.match(p, /^\(version 1\)\n\(deny default\)/)
   // No file-read* or file-write* without a filter, no outbound network but localhost.
   assert.doesNotMatch(p, /\(allow file-(read|write)\*\)/)
@@ -71,39 +67,56 @@ test('the profile denies by default and allows only the listed places', () => {
     assert.match(line, /localhost:\*/, line)
   assert.ok(p.includes(`(subpath "${run}")`))
   assert.ok(!p.includes(`(subpath "${root}")`), 'not the whole review folder: older runs stay out of reach')
-  assert.ok(p.includes(`(deny file-write* (subpath "${run}/bin"))`))
-  // The store only for the install, the registry only for the fetch (which writes no copy and reaches no localhost).
-  assert.doesNotMatch(p, /pnpm\/store|\*:443|DNSConfiguration/)
-  const install = profile({ run, git: GIT, mode: 'install', store: '/x/store' })
+  assert.ok(p.includes(`(deny file-write* (subpath "${run}/wt/.git"))`))
+  assert.ok(!p.includes(homedir()), "nothing in the user's home")
+  // The store only for the install, the registry only for the fetch (which reaches no localhost).
+  assert.doesNotMatch(p, /pnpm-store|\*:443|DNSConfiguration/)
+  const install = profile({ run, mode: 'install', store: '/x/store' })
   assert.match(install, /\(subpath "\/x\/store\/v10\/projects"\)/)
-  const fetch = profile({ run, git: GIT, mode: 'fetch', store: '/x/store', fetchHome: '/x/home' })
+  const fetch = profile({ run, mode: 'fetch', store: '/x/store' })
   assert.match(fetch, /\(remote ip "\*:443"\)/)
   assert.doesNotMatch(fetch, /localhost/)
   assert.ok(
     fetch.includes(
-      `(allow file-write* (subpath "/x/store") (subpath "/x/home") (subpath "${run}/wt/node_modules"))`,
+      `(allow file-write* (subpath "/x/store") (subpath "${run}/fetch") (subpath "${run}/wt/node_modules"))`,
     ),
   )
   assert.equal(fetch.match(/file-write\*/g).length, 2)
-  // A path that would change the profile is refused.
-  assert.throws(() => profile({ run: '/tmp/a") (allow default', git: GIT }), /can't hold/)
-  assert.throws(() => profile({ run, git: 'relative' }), /can't hold/)
+  // 'own' (the clone, the removal): the review user's folders, whole; no network.
+  const own = profile({ run, mode: 'own' })
+  assert.ok(
+    own.includes(
+      `(allow file-write* (subpath "${run}/wt") (subpath "${run}/home") (subpath "${run}/fetch"))`,
+    ),
+  )
+  assert.doesNotMatch(own, /network/)
+  assert.doesNotMatch(profile({ mode: 'check' }), /file-write\* \(subpath|network/)
+  assert.equal(STORE, '/private/var/ow-review/pnpm-store')
+  // A path that would change the profile is refused, and so is a mode that doesn't exist.
+  assert.throws(() => profile({ run: '/tmp/a") (allow default' }), /can't hold/)
+  assert.throws(() => profile({ run, mode: 'all' }), /no sandbox mode/)
 })
 
-test('a clean environment: the mark, the run home, its own turbo cache, no network for corepack', () => {
+test('a clean environment: the mark, the run home, git without outside settings, its own turbo cache', () => {
   const env = environment({ run })
   assert.equal(env[MARK], 'run-0123456789abcdef')
   assert.equal(env.HOME, `${run}/home`)
-  assert.equal(env.TURBO_CACHE_DIR, `${run}/wt/.turbo/cache`)
+  assert.equal(env.USER, REVIEW_USER)
+  assert.equal(env.COREPACK_HOME, `${run}/corepack`)
   assert.equal(env.COREPACK_ENABLE_NETWORK, '0')
+  assert.equal(env.GIT_CONFIG_GLOBAL, '/dev/null')
+  assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
+  assert.equal(env.GIT_CONFIG_KEY_0, 'core.attributesFile')
+  assert.equal(env.GIT_CONFIG_VALUE_0, '/dev/null')
+  assert.equal(env.TURBO_CACHE_DIR, `${run}/wt/.turbo/cache`)
   assert.ok(env.PATH.startsWith(`${run}/bin:`))
   assert.deepEqual(
-    Object.keys(env).filter((k) => /TOKEN|KEY|SECRET|PASSWORD|AUTH/i.test(k)),
+    Object.keys(env).filter((k) => /TOKEN|SECRET|PASSWORD|AUTH/i.test(k)),
     [],
   )
-  const cmd = wrap('true', { run, git: GIT })
-  assert.ok(cmd.startsWith(`${SANDBOX_EXEC} -p '`))
-  assert.match(cmd, / \/usr\/bin\/env -i /)
+  const cmd = wrap('true', { run })
+  assert.ok(cmd.startsWith(SUDO_PREFIX), cmd.slice(0, 80))
+  assert.match(cmd, / '\/usr\/bin\/env' '-i' /)
 })
 
 test('commands start in the copy, where the session stands in a checkout', () => {
@@ -141,9 +154,75 @@ test('the review folder and its state must be trustworthy, and the install finis
   assert.equal(layout(run).wt, `${run}/wt`)
 })
 
-/** Runs `command` in the sandbox; { ok, out }. */
+// ---------------------------------------------------------------------------------------------------------------------
+// Real commands, as the review user, in a review folder like the one `prepare` makes (in /private/tmp: the user's
+// temp folder is closed to the review user).
+
+const mac = existsSync(SANDBOX_EXEC) && !inReviewSandbox()
+const skip = !mac ? 'macOS only, outside the sandbox' : (reviewUserProblem() ?? false)
+const tag = `${userInfo().uid}-${randomBytes(4).toString('hex')}`
+const live = `/private/tmp/ow-review-test-${tag}`
+// Outside the review folder, open to every user, so only the sandbox stands in the way: a file, a socket, a folder.
+const outside = `/private/tmp/ow-review-test-${tag}-outside`
+let lrun = null
+let older = null
+
+before(() => {
+  if (skip) return
+  mkdirSync(outside, { mode: 0o755 })
+  chmodSync(outside, 0o755)
+  writeFileSync(join(outside, 'outside.txt'), 'secret\n', { mode: 0o644 })
+  // An older run (a leftover process from it had rights there only) and this run.
+  older = makeRun(live)
+  openRun(older)
+  inSandbox(
+    profile({ run: older, mode: 'own' }),
+    environment({ run: older }),
+    `mkdir -p ${quote(`${older}/home`)}`,
+    'setup',
+  )
+  lrun = makeRun(live)
+  const l = layout(lrun)
+  mkdirSync(l.bin, { mode: 0o755 })
+  writeFileSync(join(l.bin, 'pnpm'), '#!/bin/sh\n', { mode: 0o755 })
+  writeFileSync(join(live, 'state.json'), '{}\n', { mode: 0o600 })
+  // A probe that reads another process's arguments and environment (KERN_PROCARGS2), built with the toolchain.
+  const clang = '/Library/Developer/CommandLineTools/usr/bin/clang'
+  if (existsSync(clang)) {
+    const src = join(outside, 'procargs.c')
+    writeFileSync(
+      src,
+      '#include <sys/sysctl.h>\n#include <stdlib.h>\n#include <string.h>\n' +
+        'int main(int c, char **v) { int mib[3] = {CTL_KERN, KERN_PROCARGS2, atoi(v[1])};\n' +
+        '  static char b[262144]; size_t n = sizeof b; if (sysctl(mib, 3, b, &n, NULL, 0)) return 1;\n' +
+        '  for (size_t i = 0; i + 13 < n; i++) if (!memcmp(b + i, "ow-probe-3cr3t", 14)) return 0; return 1; }\n',
+    )
+    spawnSync(clang, ['-o', join(l.bin, 'procargs'), src])
+  }
+  openRun(lrun)
+  inSandbox(
+    profile({ run: lrun, mode: 'own' }),
+    environment({ run: lrun }),
+    [
+      `mkdir -p ${quote(l.tmp)} ${quote(`${l.wt}/packages/db/src`)} ${quote(`${l.wt}/node_modules/.cache`)}`,
+      `cd ${quote(l.wt)}`,
+      "echo 'the copy' > README.md && echo 'export {}' > packages/db/src/a.ts",
+      'git -c init.defaultBranch=main init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm x',
+    ].join(' && '),
+    'setup',
+  )
+})
+
+after(() => {
+  if (skip) return
+  remove(live, { kill: false })
+  rmSync(outside, { recursive: true, force: true })
+})
+
+/** Runs `command` as the agents' Bash does: from the main checkout, wrapped; { ok, out }. */
 function runs(command, env = {}) {
-  const r = spawnSync('/bin/zsh', ['-fc', wrap(command, { run, git: GIT, checkouts: [REPO] })], {
+  const r = spawnSync('/bin/zsh', ['-fc', wrap(command, { cwd: REPO, run: lrun, checkouts: [REPO] })], {
+    cwd: REPO,
     encoding: 'utf8',
     env: { ...process.env, ...env },
     timeout: 20000,
@@ -157,23 +236,24 @@ const connect = (target) =>
     `const s=require('net').connect(${target});s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),5000)`,
   )
 
-test('in the sandbox: the copy, its home, build output, git objects and the toolchain work', {
-  skip: !mac,
+test('in the sandbox: the review user, the copy, its home, build output, git and the toolchain work', {
+  skip,
 }, () => {
+  assert.equal(runs('id -un').out.trim(), REVIEW_USER)
   assert.deepEqual(runs('cat README.md'), { ok: true, out: 'the copy\n' })
-  assert.ok(runs(`echo x > ${run}/home/notes.txt`).ok)
+  assert.ok(runs(`echo x > ${quote(`${lrun}/home/notes.txt`)}`).ok)
   for (const f of [
     'node_modules/.cache/x',
     'packages/db/dist/x.js',
     '.turbo/cache/x',
     'packages/db/x.tsbuildinfo',
   ]) {
-    const path = join(run, 'wt', f)
+    const path = join(lrun, 'wt', f)
     assert.ok(runs(`mkdir -p ${quote(dirname(path))} && echo x > ${quote(path)}`).ok, f)
   }
-  assert.ok(runs('cd packages/db && pwd').out.includes(`${run}/wt/packages/db`))
+  assert.ok(runs('cd packages/db && pwd').out.includes(`${lrun}/wt/packages/db`))
   assert.ok(runs(node('console.log(1 + 1)')).out.includes('2'))
-  assert.ok(runs(`git --git-dir=${quote(GIT)} log --oneline -1`).ok)
+  assert.ok(runs('git log --oneline -1 && git status --short').ok)
   // A command keeps its quotes, line breaks, $ and backslashes.
   const tricky = `it's "a" $HOME \\n \`x\`\nline 2`
   assert.equal(runs(`printf '%s' ${quote(tricky)}`).out, tricky)
@@ -187,45 +267,53 @@ test('in the sandbox: the copy, its home, build output, git objects and the tool
   )
 })
 
-test('in the sandbox: no escape', { skip: !mac }, async () => {
-  // A local Unix socket (like Docker's, ssh-agent's or Claude Code's messaging) outside the review folder.
-  const sock = join(base, 's.sock')
+test('in the sandbox: no escape', { skip }, async () => {
+  // A Unix socket anyone may open (like Docker's or ssh-agent's) outside the review folder.
+  const sock = join(outside, 's.sock')
   const server = createServer((c) => c.end('hi')).listen(sock)
   await new Promise((r) => server.once('listening', r))
+  chmodSync(sock, 0o777)
+  // One of the user's processes, with a secret in its environment.
+  const victim = spawn('/bin/sleep', ['60'], { env: { OW_PROBE: 'ow-probe-3cr3t' }, stdio: 'ignore' })
   try {
     const home = homedir()
-    const outside = join(base, 'outside.txt')
+    const file = join(outside, 'outside.txt')
+    const probe = join(lrun, 'bin/procargs')
+    if (existsSync(probe))
+      assert.equal(spawnSync(probe, [String(victim.pid)]).status, 0, 'the probe works outside the sandbox')
     const escapes = {
-      'read a file outside': `cat ${quote(outside)}`,
+      'read a file outside': `cat ${quote(file)}`,
       'read the main checkout': `cat ${quote(join(REPO, 'package.json'))}`,
       'list the home folder': `ls ${quote(home)}`,
       'read ~/.ssh': `ls ${quote(join(home, '.ssh'))}`,
       'list /Users': 'ls /Users',
       'list /private/tmp': 'ls /private/tmp',
       'write the main checkout': `touch ${quote(join(REPO, 'sandbox-escape'))}`,
-      'write the main .git': `touch ${quote(join(GIT, 'sandbox-escape'))}`,
       'write /private/tmp': 'touch /private/tmp/ow-sandbox-escape',
-      'write the shim': `touch ${quote(join(run, 'bin/pnpm'))}`,
-      'write state.json': `echo '{}' > ${quote(join(root, 'state.json'))}`,
-      'write an older run': `touch ${quote(join(root, 'run-ffffffffffffffff/x'))}`,
-      "write the copy's sources": `echo x >> ${quote(join(run, 'wt/packages/db/src/a.ts'))}`,
-      'add a file to the copy': `touch ${quote(join(run, 'wt/packages/db/src/b.ts'))}`,
-      "write the copy's .git": `echo x >> ${quote(join(run, 'wt/.git'))}`,
+      'write the shim': `touch ${quote(join(lrun, 'bin/pnpm'))}`,
+      'write state.json': `echo '{}' > ${quote(join(live, 'state.json'))}`,
+      'write an older run': `touch ${quote(join(older, 'home/x'))}`,
+      "write the copy's sources": `echo x >> ${quote(join(lrun, 'wt/packages/db/src/a.ts'))}`,
+      'add a file to the copy': `touch ${quote(join(lrun, 'wt/packages/db/src/b.ts'))}`,
+      "write the copy's .git": `echo x >> ${quote(join(lrun, 'wt/.git/config'))}`,
+      "a build folder name in the copy's .git": `mkdir -p ${quote(join(lrun, 'wt/.git/hooks/node_modules'))}`,
       'hard-link a file in': node(
-        `require('fs').linkSync(${JSON.stringify(outside)}, ${JSON.stringify(join(run, 'home/l'))})`,
+        `require('fs').linkSync(${JSON.stringify(file)}, ${JSON.stringify(join(lrun, 'home/l'))})`,
       ),
-      'read through a link': `ln -sf ${quote(outside)} ${quote(join(run, 'home/s'))} && cat ${quote(join(run, 'home/s'))}`,
+      'read through a link': `ln -sf ${quote(file)} ${quote(join(lrun, 'home/s'))} && cat ${quote(join(lrun, 'home/s'))}`,
       'a DNS lookup': node("require('dns').lookup('example.com',(e)=>process.exit(e?1:0))"),
       'TCP to the internet': connect("443,'1.1.1.1'"),
       'a Unix socket': connect(JSON.stringify(sock)),
-      'watch a folder outside': node(`require('fs').watch(${JSON.stringify(base)}, () => {})`),
+      'watch a folder outside': node(`require('fs').watch(${JSON.stringify(outside)}, () => {})`),
       // Read-only probes, so a broken sandbox changes nothing (open launches apps, pbcopy overwrites the clipboard).
       LaunchServices: '/usr/bin/lsappinfo front | grep -q ASN',
       'the clipboard': '/usr/bin/pbpaste >/dev/null',
       'Apple Events': `/usr/bin/osascript -e ${quote('tell application "System Events" to get name of every process')}`,
       'the keychain': '/usr/bin/security find-generic-password -s github.com',
       launchd: '/bin/launchctl list',
-      'signal another process': 'kill -0 1',
+      sudo: '/usr/bin/sudo -n true',
+      "signal the user's process": `kill -0 ${victim.pid}`,
+      "read the user's process environment": existsSync(probe) ? `${quote(probe)} ${victim.pid}` : 'false',
       'the session environment': '[ -n "$OW_SANDBOX_TEST_TOKEN" ]',
     }
     const leaks = Object.entries(escapes)
@@ -235,6 +323,21 @@ test('in the sandbox: no escape', { skip: !mac }, async () => {
     assert.ok(!existsSync(join(REPO, 'sandbox-escape')))
     assert.ok(!existsSync('/private/tmp/ow-sandbox-escape'))
   } finally {
+    victim.kill()
     server.close()
   }
+})
+
+test('leftovers: every process of the review user is stopped', { skip }, (t) => {
+  const others = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim()
+  if (others) return t.skip('the review user has processes running (a review?): not stopping them')
+  assert.ok(runs('/bin/sleep 300 >/dev/null 2>&1 &').ok)
+  const pids = killLeftovers()
+  assert.ok(pids.length >= 1, 'the sleep was running')
+  let left = 'x'
+  for (let i = 0; i < 20 && left; i++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+    left = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim()
+  }
+  assert.equal(left, '')
 })

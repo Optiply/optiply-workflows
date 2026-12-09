@@ -7,12 +7,12 @@ import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { MARK, REVIEW_ROOT } from '../tools/review-sandbox.mjs'
+import { inReviewSandbox, REVIEW_ROOT } from '../tools/review-sandbox.mjs'
 import { check, decide, isScratch } from './review-agent-guard.mjs'
 
 // Inside the review sandbox (a review agent running these), HOME and the temp folder are in the review folder the
 // guard refuses: these tests then check the sandbox's layout, not the guard. The main session and CI run them.
-const test = process.env[MARK]
+const test = inReviewSandbox()
   ? (name) =>
       nodeTest(name, { skip: 'inside the review sandbox: the main session and CI run these' }, () => {})
   : nodeTest
@@ -672,7 +672,9 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
     const out = JSON.parse(r.stdout)
     return (
       r.status === 0 &&
-      out.hookSpecificOutput.updatedInput.command.startsWith('/usr/bin/sandbox-exec -p ') &&
+      out.hookSpecificOutput.updatedInput.command.startsWith(
+        "/usr/bin/sudo '-n' '-u' '_owreview' '/usr/bin/sandbox-exec' '-p' ",
+      ) &&
       out.hookSpecificOutput.permissionDecision === 'allow'
     )
   }
@@ -735,7 +737,24 @@ test('Read, Grep and Glob may not open the review folder (sandboxed code writes 
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: `${root}/run-0123456789abcdef/wt` } },
     { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: root } },
     { tool_name: 'Glob', tool_input: { pattern: `${root}/**/*.ts` } },
+    // A folder that holds it: Grep and Glob recurse.
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/private/tmp' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/tmp/' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/' } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: '/private' } },
+    { tool_name: 'Glob', tool_input: { pattern: '/private/tmp/**/README.md' } },
+    { tool_name: 'Glob', tool_input: { pattern: '/*/tmp/ow-review-*/**' } },
+    { tool_name: 'Glob', tool_input: { pattern: '../../../../../../private/tmp/**', path: REPO } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO, glob: '../../../../../../tmp/**' } },
   ])
     assert.match(decide(event) ?? '', /review folder/, JSON.stringify(event.tool_input))
-  assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } }), null)
+  for (const event of [
+    { tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: join(REPO, 'apps'), glob: '*.ts' } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: REPO } },
+    { tool_name: 'Glob', tool_input: { pattern: `${REPO}/apps/**/*.ts` } },
+    { tool_name: 'Read', tool_input: { file_path: '/private/tmp' } },
+  ])
+    assert.equal(decide(event), null, JSON.stringify(event.tool_input))
 })
