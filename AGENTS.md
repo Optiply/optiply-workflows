@@ -18,6 +18,15 @@ code.
 - **Before every PR:** before opening a PR (or marking a draft ready), run both in parallel in diff mode on the branch's
   changes against `origin/main`. Show the user both reports and wait. The user decides what gets fixed; open the PR
   only after that.
+- **Their Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, macOS Seatbelt, deny-by-default): a review
+  copy of one commit, no network but localhost, writes only to its folder. The main session, around each run:
+  1. `git fetch origin`, then `node .claude/tools/review-sandbox.mjs prepare <branch>` (add `--fetch` when the
+     install says packages are missing). Without a prepared copy the agents' Bash is blocked.
+  2. Runs what needs the network itself and puts the output in the prompt: `corepack pnpm audit --prod` for the
+     security auditor, `gh` reads if asked.
+  3. Before opening the PR: `node .claude/tools/review-sandbox.mjs verify <branch>` (the branch is still the reviewed
+     commit and the checkout is clean; after fixes, prepare and review again). Then
+     `node .claude/tools/review-sandbox.mjs remove`. Never run the copy's code or git outside the sandbox.
 
 # Cloud security checker (report only)
 

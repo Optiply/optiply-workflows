@@ -278,14 +278,23 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   the results.
 - **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
   (see "Audit logs").
-- **The review agents can run `node -e`** (inline code) and the repo's tests by design, so their guard is not a hard
-  wall: anything they can be tricked into running can do what the user can. A first OS sandbox (macOS Seatbelt
-  around every allowed command) was built on 2026-12-07 and held back after review: its allow-by-default profile
-  left Unix sockets (Docker Desktop, the Chrome bridge), `open`, the clipboard and Apple Events reachable, its
-  "outside" mode let `pnpm` load the repo's `.pnpmfile.cjs` with the network, and home secrets were only listed one
-  by one. Next PR: a deny-by-default profile, reads limited to the repo, the scratch space and the toolchains, no
-  network at all (the main session runs `gh` and `pnpm audit`), writes only to the agent's own temp folder, and the
-  main session checking a reviewed worktree is unchanged before committing. Waiting on that PR.
+- **The review agents run in an OS sandbox (2026-12-09)**, the wall their guard can't be (it decides from a command's
+  text, and `node -e` or a test can do anything). Every Bash command the guard allows runs in macOS Seatbelt,
+  deny-by-default (`.claude/tools/review-sandbox.mjs`): it reads only a **review copy** of the commit under review
+  (a worktree in `/private/tmp/ow-review-<uid>`, private and checked), the main checkout's `.git` and the toolchains;
+  writes only that folder; gets a clean environment (no session tokens); and has no DNS, no Internet, no Unix sockets
+  (Docker Desktop, the Chrome bridge), no Apple Events, clipboard, keychain, LaunchServices (`open`) or launchd. The
+  copy's `node_modules` is cloned (copy-on-write), so writes can't reach the shared pnpm store, and its install runs
+  in the sandbox too (the branch's `.pnpmfile.cjs` and install scripts boxed in). The main session prepares the copy,
+  runs what needs the network (`gh`, `pnpm audit`), and before a PR checks that the branch is still the reviewed
+  commit and the checkout clean (`verify`). Tested with 22 escape attempts (read-only probes); with the profile
+  switched to allow-by-default the test lists 14 leaks. Round 1 (2026-12-07, allow-by-default) was held back.
+  **Left open:** localhost. The tests need it (Postgres, HTTP servers on 127.0.0.1), and Seatbelt can't narrow it:
+  a port deny after a wildcard localhost allow is ignored, and listing the 16k ephemeral ports doesn't compile. So
+  local services are reachable from the sandbox: the stack on port 3000 (sign-in needed, but its webhook URLs aren't),
+  the IDE bridge (token needed), and anything else listening on 127.0.0.1. `file-read-metadata` is allowed everywhere
+  (names, sizes and dates by exact path; no contents or folder listings). The Read, Grep and Glob tools run outside
+  the sandbox (Claude Code runs them); only the guard checks them, and they can't send anything anywhere.
 - **Guard holes closed on 2026-12-07** (found while reviewing that sandbox): docker global flags passing for the
   command (`docker -l info run …`; only `--debug` and `--log-level` are allowed before it), container `inspect` and
   `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
@@ -319,6 +328,6 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
   itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
-  the agent runs, and spellings no round has found yet. Until that PR, treat the review agents as able to read what
-  you can.
+  the agent runs, and spellings no round has found yet. Since 2026-12-09 that sandbox holds them for Bash; the
+  Read, Grep and Glob tools still rely on the guard alone (they read, but can't send anything anywhere).
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.
