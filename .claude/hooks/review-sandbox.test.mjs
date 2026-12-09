@@ -1,6 +1,7 @@
 // node --test .claude/hooks/review-sandbox.test.mjs
 // The review agents' OS sandbox (.claude/tools/review-sandbox.mjs). The escape checks run real commands in Seatbelt,
-// so they run on macOS only (CI is Linux: there the guard blocks Bash, which the guard's own tests check).
+// so they run on macOS only (CI is Linux: there the guard blocks Bash, which the guard's own tests check), and not
+// inside the sandbox itself (a review agent running these tests: Seatbelt can't nest).
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
@@ -34,7 +35,7 @@ import {
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const GIT = join(REPO, '.git')
-const mac = existsSync(SANDBOX_EXEC)
+const mac = existsSync(SANDBOX_EXEC) && !process.env[MARK]
 
 // A review folder like the one `prepare` makes: private, with a run holding a copy, a home and a shim folder.
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'ow-review-test-')))
