@@ -5,10 +5,17 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { after, test } from 'node:test'
+import { after, test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { REVIEW_ROOT } from '../tools/review-sandbox.mjs'
+import { MARK, REVIEW_ROOT } from '../tools/review-sandbox.mjs'
 import { check, decide, isScratch } from './review-agent-guard.mjs'
+
+// Inside the review sandbox (a review agent running these), HOME and the temp folder are in the review folder the
+// guard refuses: these tests then check the sandbox's layout, not the guard. The main session and CI run them.
+const test = process.env[MARK]
+  ? (name) =>
+      nodeTest(name, { skip: 'inside the review sandbox: the main session and CI run these' }, () => {})
+  : nodeTest
 
 const S = '/private/tmp/claude-501/x/scratchpad'
 const HOME = homedir()
