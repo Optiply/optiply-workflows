@@ -79,7 +79,11 @@ test('the profile denies by default and allows only the listed places', () => {
   const fetch = profile({ run, git: GIT, mode: 'fetch', store: '/x/store', fetchHome: '/x/home' })
   assert.match(fetch, /\(remote ip "\*:443"\)/)
   assert.doesNotMatch(fetch, /localhost/)
-  assert.match(fetch, /\n\(allow file-write\* \(subpath "\/x\/store"\) \(subpath "\/x\/home"\)\)/)
+  assert.ok(
+    fetch.includes(
+      `(allow file-write* (subpath "/x/store") (subpath "/x/home") (subpath "${run}/wt/node_modules"))`,
+    ),
+  )
   assert.equal(fetch.match(/file-write\*/g).length, 2)
   // A path that would change the profile is refused.
   assert.throws(() => profile({ run: '/tmp/a") (allow default', git: GIT }), /can't hold/)

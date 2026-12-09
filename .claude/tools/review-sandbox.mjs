@@ -132,7 +132,7 @@ const SYSTEM_READS = [
 
 /**
  * The Seatbelt profile for a run. `mode`: 'agent' (the agents' commands), 'install' (+ reading the pnpm store and
- * writing its projects/ list), 'fetch' (no copy writes; the store, a temp home and the registry over HTTPS).
+ * writing its projects/ list), 'fetch' (the store, a temp home, the copy's node_modules, the registry over HTTPS).
  */
 export function profile({ run, git, home = HOME, mode = 'agent', store = null, fetchHome = null }) {
   const l = layout(run)
@@ -159,7 +159,8 @@ export function profile({ run, git, home = HOME, mode = 'agent', store = null, f
     if (!store || !fetchHome) throw new Error('fetch needs the store and a home')
     lines.push(
       `  (subpath ${sb(l.wt)}) (subpath ${sb(store)}) (subpath ${sb(fetchHome)}))`,
-      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(fetchHome)}))`,
+      // pnpm fetch fills the copy's node_modules too (cloned from the store, like the install).
+      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(fetchHome)}) (subpath ${sb(`${l.wt}/node_modules`)}))`,
       // The registry: DNS and HTTPS. Nothing on localhost.
       '(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
       '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:443"))',
@@ -417,7 +418,7 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
         profile({ run, git: gitDir, mode: 'fetch', store, fetchHome: prepHome }),
         { HOME: prepHome, TMPDIR: `${prepHome}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
         `cd ${quote(l.wt)} && ${process.execPath} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ` +
-          `--config.store-dir=${quote(store)}`,
+          `--config.package-import-method=clone --config.store-dir=${quote(store)}`,
         'the fetch (in its sandbox)',
       )
     }
