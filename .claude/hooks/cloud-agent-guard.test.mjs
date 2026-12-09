@@ -3,14 +3,24 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, linkSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { after, before, test } from 'node:test'
+import { after, before, test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { inReviewSandbox } from '../tools/review-sandbox.mjs'
 import { COMMAND, check, decide, OUT, REPO, SCRIPT_SHA256, scriptHash } from './cloud-agent-guard.mjs'
+
+// Inside the review sandbox (a review agent running these), the test files can't be made (no hard links out of the
+// copy, HOME is the run's): the main session and CI run these.
+const sandboxed = inReviewSandbox()
+const test = sandboxed
+  ? (name) =>
+      nodeTest(name, { skip: 'inside the review sandbox: the main session and CI run these' }, () => {})
+  : nodeTest
 
 // Test files in OUT (the real script replaces OUT on every run; these are removed afterwards).
 const made = []
 let outMode
 before(() => {
+  if (sandboxed) return
   mkdirSync(OUT, { recursive: true, mode: 0o700 })
   outMode = statSync(OUT).mode & 0o777
   chmodSync(OUT, 0o700)
@@ -24,6 +34,7 @@ before(() => {
   add('Guard.Test.TXT', (p) => writeFileSync(p, 'x\n'))
 })
 after(() => {
+  if (sandboxed) return
   for (const p of made) rmSync(p, { force: true })
   chmodSync(OUT, outMode)
 })

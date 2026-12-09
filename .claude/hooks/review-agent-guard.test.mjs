@@ -746,6 +746,8 @@ test('Read, Grep and Glob may not open the review folder (sandboxed code writes 
     { tool_name: 'Glob', tool_input: { pattern: '/*/tmp/ow-review-*/**' } },
     { tool_name: 'Glob', tool_input: { pattern: '../../../../../../private/tmp/**', path: REPO } },
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO, glob: '../../../../../../tmp/**' } },
+    { tool_name: 'Glob', tool_input: { pattern: '{../../../../../../private/tmp/ow-review-501,x}/**' } },
+    { tool_name: 'Glob', tool_input: { pattern: '~/../../private/tmp/**' } },
   ])
     assert.match(decide(event) ?? '', /review folder/, JSON.stringify(event.tool_input))
   for (const event of [
@@ -754,6 +756,7 @@ test('Read, Grep and Glob may not open the review folder (sandboxed code writes 
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: join(REPO, 'apps'), glob: '*.ts' } },
     { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: REPO } },
     { tool_name: 'Glob', tool_input: { pattern: `${REPO}/apps/**/*.ts` } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.{ts,tsx}', path: REPO } },
     { tool_name: 'Read', tool_input: { file_path: '/private/tmp' } },
   ])
     assert.equal(decide(event), null, JSON.stringify(event.tool_input))

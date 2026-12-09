@@ -30,11 +30,17 @@ fi
 
 if [ "${1:-}" = --remove ]; then
   pkill -9 -U "$NAME" 2>/dev/null || true
+  # What it left: its folders in review copies (you can't delete them without it), its System V shared memory.
+  shopt -s nullglob
+  for d in /private/tmp/ow-review-*/run-*/{wt,home,fetch}; do
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %Su "$d")" = "$NAME" ]; then rm -rf "$d"; fi
+  done
+  ipcs -m -s | awk -v u="$NAME" '($1 == "m" || $1 == "s") && $5 == u { print "-" $1, $2 }' | xargs -n 2 ipcrm 2>/dev/null || true
   rm -f "$RULE_FILE"
   rm -rf "$HOME_DIR"
   dscl . -delete "/Users/$NAME" 2>/dev/null || true
   dscl . -delete "/Groups/$NAME" 2>/dev/null || true
-  echo "Removed $NAME, its home and the sudo rule."
+  echo "Removed $NAME, its home, what it left in review copies, and the sudo rule."
   exit 0
 fi
 

@@ -161,7 +161,7 @@ const SYSTEM_READS = [
  * - 'install': + reading the pnpm store and writing its projects/ list;
  * - 'fetch': the run, the store and the copy's node_modules, the registry over HTTPS; nothing on localhost;
  * - 'own': the run's own folders, whole (the clone, and their removal); no network;
- * - 'check': the system only (is the sandbox there).
+ * - 'check': the system only (is the sandbox there); 'ipc': + System V shared memory (deleting leftovers).
  */
 export function profile({ run = null, mode = 'agent', store = STORE }) {
   const lines = [
@@ -182,6 +182,7 @@ export function profile({ run = null, mode = 'agent', store = STORE }) {
     ...SYSTEM_READS.map((s) => `  ${s}`),
   ]
   if (mode === 'check') return [...lines, ')'].join('\n')
+  if (mode === 'ipc') return [...lines, ')', '(allow ipc-sysv-shm ipc-sysv-sem)'].join('\n')
   if (!run) throw new Error('a profile needs its run folder')
   const l = layout(run)
   if (mode === 'fetch') {
@@ -283,7 +284,9 @@ export function startDir(cwd, { run, checkouts = [REPO] }) {
   const path = posix.normalize(cwd).replace(/^\/(tmp|var|etc)(?=\/|$)/, '/private/$1')
   const inside = (p, base) => p === base || p.startsWith(`${base}/`)
   if (inside(path, run)) return path
-  for (const c of checkouts) if (inside(path, c)) return wt + path.slice(c.length)
+  // The longest match first: a worktree inside the main checkout is its own checkout.
+  for (const c of [...checkouts].sort((a, b) => b.length - a.length))
+    if (inside(path, c)) return wt + path.slice(c.length)
   return wt
 }
 
@@ -383,17 +386,66 @@ export function makeRun(root) {
 /** Lets the review user into a run made by makeRun, once the main session's own files are in it. */
 export const openRun = (run) => grant(run, 'list,search,add_subdirectory')
 
-/** Stops every process of the review user (leftovers of earlier runs). Returns their pids. */
+/** The review user's processes (pids). */
+const reviewPids = () =>
+  (spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout ?? '')
+    .split('\n')
+    .map(Number)
+    .filter(Boolean)
+
+/** Sends `signal` as the review user: to `pids`, or to every process of its own (kill -1; that kill gets it too). */
+function signal(sig, pids = null) {
+  if (pids && !pids.length) return
+  const [cmd, ...args] = asReviewUser(['/bin/kill', `-${sig}`, ...(pids ? pids.map(String) : ['-1'])])
+  spawnSync(cmd, args, { cwd: '/' })
+}
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+
+/**
+ * Stops every process of the review user (leftovers of earlier runs), even ones that keep forking new ones: each one
+ * seen is frozen (a stopped process can't fork) until a listing shows no new one, then all are killed (kill -1:
+ * whatever their environment or folder), until none is left. The kill is sent even when none is seen (one may be
+ * starting). Returns their pids; throws if some won't stop. (Freezing goes by pid: `kill -STOP -1` would freeze the
+ * kill itself, and sudo with it.)
+ */
 export function killLeftovers() {
   if (spawnSync('/usr/bin/id', ['-u', REVIEW_USER]).status !== 0) return []
-  const ps = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' })
-  const pids = (ps.stdout ?? '').split('\n').map(Number).filter(Boolean)
-  if (pids.length) {
-    // kill -1 as that user: every process of its own, whatever its environment or folder.
-    const [cmd, ...args] = asReviewUser(['/bin/kill', '-9', '-1'])
-    spawnSync(cmd, args, { cwd: '/' })
+  const seen = new Set()
+  for (let round = 0; round < 20; round++) {
+    let before = null
+    for (let i = 0; i < 100; i++) {
+      const now = reviewPids().sort((a, b) => a - b)
+      for (const p of now) seen.add(p)
+      const key = now.join(',')
+      if (key === before) break
+      signal('STOP', now)
+      before = key
+    }
+    signal('KILL')
+    pause(100)
+    if (!reviewPids().length) return [...seen]
   }
-  return pids
+  throw new Error(
+    `${REVIEW_USER}'s processes won't stop (${reviewPids().join(', ')}): ${reviewUserProblem() ?? 'stop them by hand'}`,
+  )
+}
+
+/**
+ * Deletes the review user's System V shared memory and semaphores: they outlive their processes, and the system has
+ * few of them (32 shared memory segments), so leftovers could keep the user's own Postgres from starting.
+ */
+export function removeIpc() {
+  const ipcs = spawnSync('/usr/bin/ipcs', ['-m', '-s'], { encoding: 'utf8' })
+  const args = []
+  for (const line of (ipcs.stdout ?? '').split('\n')) {
+    // T ID KEY MODE OWNER GROUP
+    const m = /^([ms])\s+(\d+)\s+\S+\s+\S+\s+(\S+)\s/.exec(line)
+    if (m && m[3] === REVIEW_USER) args.push(`-${m[1]}`, m[2])
+  }
+  if (args.length)
+    inSandbox(profile({ mode: 'ipc' }), {}, `/usr/bin/ipcrm ${args.join(' ')}`, 'deleting shared memory')
+  return args.length / 2
 }
 
 /**
@@ -402,7 +454,7 @@ export function killLeftovers() {
  */
 export function removeRun(run) {
   const l = layout(run)
-  // Only what the review user owns (a folder of ours, say from an older layout, goes with the rest below).
+  // Only what the review user owns (a folder of ours goes with the rest below).
   const theirs = [l.wt, l.home, l.fetch].filter((p) => {
     try {
       return lstatSync(p).uid !== userInfo().uid
@@ -424,22 +476,51 @@ export function removeRun(run) {
   rmSync(run, { recursive: true, force: true })
 }
 
-/** Stops the review user's processes and deletes the review folder (its state first: the guard then blocks Bash). */
-export function remove(root = REVIEW_ROOT, { kill = true } = {}) {
+/** Where `remove` keeps the commit whose copy it removed (verify reads it after the copy is gone). */
+export const reviewedFile = (root) => `${root}.reviewed`
+
+/** The last removed copy's { sha, ref } when the file is ours, plain and private; else null. */
+function readReviewed(root) {
+  const file = reviewedFile(root)
+  try {
+    const st = lstatSync(file)
+    if (!st.isFile() || st.uid !== userInfo().uid || (st.mode & 0o077) !== 0) return null
+    const r = JSON.parse(readFileSync(file, 'utf8'))
+    return typeof r?.sha === 'string' ? r : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Deletes the review folder: its state first (the guard then blocks Bash), then every process of the review user, its
+ * shared memory, and the runs. `record`: keep the copy's commit for verify (the command line's remove does).
+ */
+export function remove(root = REVIEW_ROOT, { kill = true, record = false } = {}) {
   let killed = []
   if (existsSync(root)) {
     const st = lstatSync(root)
     if (st.isSymbolicLink() || st.uid !== userInfo().uid)
       throw new Error(`${root} isn't ours: remove it by hand`)
+    const state = readState(root)
     rmSync(`${root}/state.json`, { force: true })
+    if (record && !state.problem) {
+      rmSync(reviewedFile(root), { force: true })
+      writeFileSync(
+        reviewedFile(root),
+        `${JSON.stringify({ sha: state.sha, ref: state.ref, removedAt: new Date().toISOString() })}\n`,
+        { mode: 0o600, flag: 'wx' },
+      )
+    }
   }
-  if (kill) killed = killLeftovers()
+  if (kill) {
+    killed = killLeftovers()
+    removeIpc()
+  }
   if (existsSync(root)) {
     for (const name of readdirSync(root)) if (/^run-/.test(name)) removeRun(`${root}/${name}`)
     rmSync(root, { recursive: true, force: true })
   }
-  // Older layouts made the copy a worktree of the main checkout: forget any whose folder is gone.
-  spawnSync('git', ['worktree', 'prune'], { cwd: REPO })
   return killed
 }
 
@@ -485,31 +566,65 @@ function reviewFilesChanged() {
   return r.status === 0 ? r.stdout.trim().split('\n').filter(Boolean) : files
 }
 
-/** Why the commit's settings could make `pnpm fetch` (which has the network) run its code or go elsewhere, or null. */
-function fetchProblem(sha) {
-  const show = (path) => spawnSync('git', ['show', `${sha}:${path}`], { cwd: REPO, encoding: 'utf8' })
-  if (show('.npmrc').status === 0) return 'the commit has an .npmrc (it can redirect the registry)'
-  if (/^configDependencies\s*:/m.test(show('pnpm-workspace.yaml').stdout ?? ''))
-    return 'pnpm-workspace.yaml has configDependencies (installed and run before the fetch)'
-  if (/resolution:\s*\{[^}\n]*\b(tarball|repo|type:\s*git)\b/.test(show('pnpm-lock.yaml').stdout ?? ''))
-    return 'pnpm-lock.yaml has a tarball or git dependency'
+/** pnpm settings that could make the fetch run code or fetch from elsewhere (any spelling: no escapes are allowed). */
+const RISKY_SETTINGS = /configDependencies|pnpmfile|registr|packageManager|nodeVersion|executionEnv|\.npmrc/i
+
+/**
+ * Why the commit could make `pnpm fetch` (which has the network) run code or fetch from elsewhere, or null. Accepts
+ * only the plain form pnpm writes; anything else (escapes, anchors, tags, a resolution other than a registry
+ * integrity) is refused, so YAML spellings can't hide a setting from these checks.
+ */
+export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson = '{}' }) {
+  if (npmrc) return 'the commit has an .npmrc (it can redirect the registry)'
+  const plain = (text) => !/\\|(^|[\s:,[{-])[&*!][^\s]|<<|^---|^%/m.test(text)
+  if (!plain(workspace)) return 'pnpm-workspace.yaml has escapes, anchors, tags or several documents'
+  if (RISKY_SETTINGS.test(workspace))
+    return 'pnpm-workspace.yaml has a setting that could run code or change the registry'
+  let pkg
+  try {
+    pkg = JSON.parse(packageJson)
+  } catch {
+    return "package.json isn't JSON"
+  }
+  if (pkg?.pnpm && RISKY_SETTINGS.test(JSON.stringify(pkg.pnpm)))
+    return "package.json's pnpm settings could run code or change the registry"
+  if (!plain(lockfile)) return 'pnpm-lock.yaml has escapes, anchors, tags or several documents'
+  for (const line of lockfile.split('\n'))
+    if (
+      /(^|[\s{,'"])(resolution|tarball|repo|commit|type)['"]?\s*:/i.test(line) &&
+      !/^ {4}resolution: \{integrity: sha512-[A-Za-z0-9+/]+=*\}$/.test(line)
+    )
+      return `pnpm-lock.yaml has a dependency that isn't a registry package: ${line.trim().slice(0, 80)}`
   return null
 }
 
 function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   if (!existsSync(SANDBOX_EXEC)) throw new Error(`${SANDBOX_EXEC} is missing (macOS only)`)
+  // The shim and the fetch run this node as the review user, in the sandbox: it must be a system install.
+  if (!/^\/usr\/(local\/)?bin\/node$/.test(NODE))
+    throw new Error(
+      `run prepare with the system node (/usr/local/bin/node), not ${NODE}: the sandbox can't read it`,
+    )
   const sha = git(['rev-parse', '--verify', `${ref}^{commit}`])
   const originMain = git(['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'])
   // From git, not the copy's files (a link there could point anywhere).
+  const show = (path) => spawnSync('git', ['show', `${sha}:${path}`], { cwd: REPO, encoding: 'utf8' })
   const branchPnpm = pnpmVersion(git(['show', `${sha}:package.json`]), ref)
   const mainPnpm = pnpmVersion(git(['show', `${originMain}:package.json`]), 'origin/main')
   if (fetch) {
-    const problem = fetchProblem(sha)
+    const problem = fetchProblem({
+      npmrc: show('.npmrc').status === 0,
+      workspace: show('pnpm-workspace.yaml').stdout,
+      lockfile: show('pnpm-lock.yaml').stdout,
+      packageJson: show('package.json').stdout,
+    })
     if (problem) throw new Error(`--fetch refused: ${problem}`)
   }
   const userProblem = reviewUserProblem()
   if (userProblem) throw new Error(userProblem)
   remove(root)
+  // A new copy is under review: the last removed one no longer counts for verify.
+  rmSync(reviewedFile(root), { force: true })
   const runDir = makeRun(root)
   const l = layout(runDir)
 
@@ -517,7 +632,7 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   const pnpmCjs = stagePnpm(branchPnpm, l.corepack)
   const mainCjs = fetch ? stagePnpm(mainPnpm, l.corepack) : null
   mkdirSync(l.bin, { mode: 0o755 })
-  writeFileSync(`${l.bin}/pnpm`, `#!/bin/sh\nexec ${NODE} ${pnpmCjs} "$@"\n`, { mode: 0o755 })
+  writeFileSync(`${l.bin}/pnpm`, `#!/bin/sh\nexec ${quote(NODE)} ${quote(pnpmCjs)} "$@"\n`, { mode: 0o755 })
   const tmpRef = 'refs/ow-review/head'
   git(['update-ref', tmpRef, sha])
   try {
@@ -530,9 +645,8 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
 
   // The review user's part, each step in its own sandbox: the clone (from the bundle only), the fetch, the install.
   const env = environment({ run: runDir })
-  inSandbox(
-    profile({ run: runDir, mode: 'own' }),
-    env,
+  const own = (script, what) => inSandbox(profile({ run: runDir, mode: 'own' }), env, script, what)
+  own(
     [
       `mkdir -p ${quote(l.tmp)}${fetch ? ` ${quote(l.fetch)}` : ''}`,
       `git -c init.defaultBranch=main init -q ${quote(l.wt)}`,
@@ -553,15 +667,26 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     inSandbox(
       profile({ run: runDir, mode: 'fetch' }),
       { HOME: l.fetch, TMPDIR: `${l.fetch}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
-      `cd ${quote(l.wt)} && ${NODE} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ${pnpmFlags}`,
+      `cd ${quote(l.wt)} && ${quote(NODE)} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ${pnpmFlags}`,
       'the fetch (in its sandbox)',
     )
+    // The fetch fills node_modules without running the dependencies' builds, and the install would then see nothing
+    // to do: it starts from an empty node_modules instead (the packages are in the store now).
+    own(
+      `cd ${quote(l.wt)} && /usr/bin/find . -name node_modules -type d -prune -exec /bin/rm -rf {} +`,
+      "emptying the fetch's node_modules",
+    )
   }
-  // The install, in the sandbox: offline, the store readable, its projects/ list writable.
+  // The install, in the sandbox: offline, the store readable, its projects/ list writable. Then no build may be
+  // pending (embedded Postgres, re2, isolated-vm, esbuild): a copy without them fails its tests for nothing.
+  const pendingCheck =
+    'const m = JSON.parse(require("fs").readFileSync("node_modules/.modules.yaml", "utf8"));' +
+    'const p = m.pendingBuilds ?? [];' +
+    'if (p.length) { console.error("builds not run: " + p.join(", ")); process.exit(1) }'
   inSandbox(
     profile({ run: runDir, mode: 'install' }),
     env,
-    `cd ${quote(l.wt)} && pnpm install --offline --frozen-lockfile ${pnpmFlags}`,
+    `cd ${quote(l.wt)} && pnpm install --offline --frozen-lockfile ${pnpmFlags} && ${quote(NODE)} -e ${quote(pendingCheck)}`,
     'the install in the sandbox (missing packages? prepare again with --fetch)',
   )
   // Only now is the copy usable: the guard refuses Bash until the state says the install finished.
@@ -573,17 +698,21 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   return { sha, wt: l.wt, changed: reviewFilesChanged() }
 }
 
-/** Problems that stop a PR: REF isn't the prepared commit, or the checkout has changes the agents never saw. */
+/**
+ * Problems that stop a PR: REF isn't the reviewed commit (the prepared copy's, or the last one `remove` took away),
+ * or the checkout has changes the agents never saw.
+ */
 function verify(ref, root = REVIEW_ROOT) {
   const state = readState(root)
-  if (state.problem) return [`no usable review copy: ${state.problem}`]
+  const reviewed = state.problem ? readReviewed(root) : state
+  if (!reviewed) return [`no reviewed commit: ${state.problem}`]
   const problems = []
   const sha = git(['rev-parse', '--verify', `${ref}^{commit}`])
-  if (sha !== state.sha)
-    problems.push(`${ref} is ${sha.slice(0, 12)}, the copy is of ${state.sha.slice(0, 12)}`)
+  if (sha !== reviewed.sha)
+    problems.push(`${ref} is ${sha.slice(0, 12)}, the reviewed copy was of ${reviewed.sha.slice(0, 12)}`)
   const dirty = git(['status', '--porcelain', '--untracked-files=normal'])
   if (dirty) problems.push(`the checkout has uncommitted changes:\n${dirty}`)
-  return problems
+  return problems.length ? problems : { sha: reviewed.sha }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
@@ -600,16 +729,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
             'to main before starting the agents.',
         )
     } else if (cmd === 'verify') {
-      const problems = verify(ref)
-      if (problems.length) {
-        console.error(`Not the prepared state:\n- ${problems.join('\n- ')}`)
+      const result = verify(ref)
+      if (Array.isArray(result)) {
+        console.error(`Not the reviewed state:\n- ${result.join('\n- ')}`)
         process.exit(1)
       }
-      console.log(
-        `${ref} is the prepared commit (${readState().sha.slice(0, 12)}), and the checkout is clean.`,
-      )
+      console.log(`${ref} is the reviewed commit (${result.sha.slice(0, 12)}), and the checkout is clean.`)
     } else if (cmd === 'remove') {
-      const killed = remove()
+      const killed = remove(REVIEW_ROOT, { record: true })
       console.log(
         `Review copy removed${killed.length ? `; stopped ${REVIEW_USER}'s processes ${killed.join(', ')}` : ''}.`,
       )

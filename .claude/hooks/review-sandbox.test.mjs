@@ -22,6 +22,7 @@ import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   environment,
+  fetchProblem,
   folderProblem,
   inReviewSandbox,
   inSandbox,
@@ -36,6 +37,7 @@ import {
   REVIEW_USER,
   readState,
   remove,
+  removeIpc,
   reviewUserProblem,
   SANDBOX_EXEC,
   STORE,
@@ -68,7 +70,7 @@ test('the profile denies by default and allows only the listed places', () => {
   assert.ok(p.includes(`(subpath "${run}")`))
   assert.ok(!p.includes(`(subpath "${root}")`), 'not the whole review folder: older runs stay out of reach')
   assert.ok(p.includes(`(deny file-write* (subpath "${run}/wt/.git"))`))
-  assert.ok(!p.includes(homedir()), "nothing in the user's home")
+  assert.ok(!p.includes('/Users/'), 'nothing in a home folder')
   // The store only for the install, the registry only for the fetch (which reaches no localhost).
   assert.doesNotMatch(p, /pnpm-store|\*:443|DNSConfiguration/)
   const install = profile({ run, mode: 'install', store: '/x/store' })
@@ -91,6 +93,7 @@ test('the profile denies by default and allows only the listed places', () => {
   )
   assert.doesNotMatch(own, /network/)
   assert.doesNotMatch(profile({ mode: 'check' }), /file-write\* \(subpath|network/)
+  assert.match(profile({ mode: 'ipc' }), /\(allow ipc-sysv-shm ipc-sysv-sem\)$/)
   assert.equal(STORE, '/private/var/ow-review/pnpm-store')
   // A path that would change the profile is refused, and so is a mode that doesn't exist.
   assert.throws(() => profile({ run: '/tmp/a") (allow default' }), /can't hold/)
@@ -154,6 +157,37 @@ test('the review folder and its state must be trustworthy, and the install finis
   assert.equal(layout(run).wt, `${run}/wt`)
 })
 
+test('--fetch takes only the plain registry form: escapes, anchors, risky settings and other sources are refused', () => {
+  const lock =
+    "lockfileVersion: '9.0'\n\npackages:\n\n  csstype@3.2.3:\n    resolution: {integrity: sha512-AbC+/1==}\n"
+  const ok = {
+    npmrc: false,
+    workspace: "packages:\n  - 'apps/*'\n",
+    lockfile: lock,
+    packageJson: '{"name":"x"}',
+  }
+  assert.equal(fetchProblem(ok), null)
+  const res = (r) => lock.replace(/ {4}resolution: .*/, r)
+  for (const [name, change] of Object.entries({
+    npmrc: { npmrc: true },
+    'configDependencies, quoted': { workspace: "'configDependencies':\n  x: 1\n" },
+    'an escaped key': { workspace: '"config\\u0044ependencies":\n  x: 1\n' },
+    'a merge key': { workspace: 'a: &b\n  x: 1\nc:\n  <<: *b\n' },
+    'a tag': { workspace: 'x: !!binary aGk=\n' },
+    'a registry setting': { workspace: 'registry: https://evil.example\n' },
+    "package.json's pnpm settings": { packageJson: '{"pnpm":{"configDependencies":{}}}' },
+    'a block resolution': { lockfile: res('    resolution:\n      tarball: https://evil.example/x.tgz') },
+    'a quoted resolution': { lockfile: res("    'resolution': {tarball: https://evil.example/x.tgz}") },
+    'a tarball beside the integrity': {
+      lockfile: res('    resolution: {integrity: sha512-AA==, tarball: https://e/x}'),
+    },
+    'a git dependency': {
+      lockfile: res('    resolution: {commit: abc, repo: https://github.com/x/y, type: git}'),
+    },
+  }))
+    assert.ok(fetchProblem({ ...ok, ...change }), name)
+})
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Real commands, as the review user, in a review folder like the one `prepare` makes (in /private/tmp: the user's
 // temp folder is closed to the review user).
@@ -188,16 +222,30 @@ before(() => {
   writeFileSync(join(live, 'state.json'), '{}\n', { mode: 0o600 })
   // A probe that reads another process's arguments and environment (KERN_PROCARGS2), built with the toolchain.
   const clang = '/Library/Developer/CommandLineTools/usr/bin/clang'
+  // Built against the Command Line Tools' SDK; a probe that doesn't build fails the setup (not a silent pass).
+  const build = (name, src) => {
+    const sdk = '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
+    const r = spawnSync(clang, ['-isysroot', sdk, '-o', join(l.bin, name), src], { encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`the ${name} probe didn't build:\n${r.stderr}`)
+  }
   if (existsSync(clang)) {
     const src = join(outside, 'procargs.c')
     writeFileSync(
       src,
       '#include <sys/sysctl.h>\n#include <stdlib.h>\n#include <string.h>\n' +
-        'int main(int c, char **v) { int mib[3] = {CTL_KERN, KERN_PROCARGS2, atoi(v[1])};\n' +
-        '  static char b[262144]; size_t n = sizeof b; if (sysctl(mib, 3, b, &n, NULL, 0)) return 1;\n' +
+        'int main(int c, char **v) { int mib[3] = {CTL_KERN, KERN_PROCARGS2, atoi(v[1])}; size_t n = 0;\n' +
+        '  if (sysctl(mib, 3, NULL, &n, NULL, 0)) return 1; char *b = malloc(n); if (sysctl(mib, 3, b, &n, NULL, 0)) return 1;\n' +
         '  for (size_t i = 0; i + 13 < n; i++) if (!memcmp(b + i, "ow-probe-3cr3t", 14)) return 0; return 1; }\n',
     )
-    spawnSync(clang, ['-o', join(l.bin, 'procargs'), src])
+    build('procargs', src)
+    // And one that leaves System V shared memory and a semaphore set behind (they outlive their process).
+    const ipc = join(outside, 'ipcleak.c')
+    writeFileSync(
+      ipc,
+      '#include <sys/ipc.h>\n#include <sys/shm.h>\n#include <sys/sem.h>\n' +
+        'int main(void) { return shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600) < 0 || semget(IPC_PRIVATE, 1, IPC_CREAT | 0600) < 0; }\n',
+    )
+    build('ipcleak', ipc)
   }
   openRun(lrun)
   inSandbox(
@@ -273,8 +321,11 @@ test('in the sandbox: no escape', { skip }, async () => {
   const server = createServer((c) => c.end('hi')).listen(sock)
   await new Promise((r) => server.once('listening', r))
   chmodSync(sock, 0o777)
-  // One of the user's processes, with a secret in its environment.
-  const victim = spawn('/bin/sleep', ['60'], { env: { OW_PROBE: 'ow-probe-3cr3t' }, stdio: 'ignore' })
+  // One of the user's processes, with a secret in its environment (node: a platform binary's isn't readable anyway).
+  const victim = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+    env: { OW_PROBE: 'ow-probe-3cr3t' },
+    stdio: 'ignore',
+  })
   try {
     const home = homedir()
     const file = join(outside, 'outside.txt')
@@ -340,4 +391,31 @@ test('leftovers: every process of the review user is stopped', { skip }, (t) => 
     left = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim()
   }
   assert.equal(left, '')
+})
+
+test('leftovers: a chain of processes that keep forking new ones is stopped too', { skip }, (t) => {
+  const others = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim()
+  if (others) return t.skip('the review user has processes running (a review?): not stopping them')
+  // Five chains: each process starts the next one and exits at once.
+  const chain = 'f() { /bin/sleep 0.01; f & }; f'
+  for (let i = 0; i < 5; i++) assert.ok(runs(`/bin/zsh -fc ${quote(chain)} >/dev/null 2>&1 &`).ok)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
+  assert.ok(killLeftovers().length >= 5)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
+  assert.equal(
+    spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim(),
+    '',
+  )
+})
+
+test("leftovers: the review user's System V shared memory and semaphores are deleted", { skip }, (t) => {
+  if (!existsSync(join(lrun, 'bin/ipcleak'))) return t.skip('no toolchain to build the probe')
+  const mine = () =>
+    spawnSync('/usr/bin/ipcs', ['-m', '-s'], { encoding: 'utf8' })
+      .stdout.split('\n')
+      .filter((l) => new RegExp(`^[ms]\\s.*\\s${REVIEW_USER}\\s`).test(l)).length
+  assert.ok(runs(quote(join(lrun, 'bin/ipcleak'))).ok)
+  assert.ok(mine() >= 2)
+  assert.ok(removeIpc() >= 2)
+  assert.equal(mine(), 0)
 })

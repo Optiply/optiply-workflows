@@ -29,7 +29,13 @@ let password = read(passwordFile) // an empty file counts as none
 let pg: EmbeddedInstance
 let rotated = false
 if (password) {
-  pg = await start(password)
+  pg = await start(password).catch((error) => {
+    if (!String(error).includes('password authentication failed')) throw error
+    throw new Error(
+      `${passwordFile} doesn't open ${dataDir}. If the database is older than that file (restored from a backup, ` +
+        'say), it still has the old fixed password: empty the file and run this again to change it.',
+    )
+  })
 } else if (!existsSync(`${dataDir}/PG_VERSION`)) {
   // A new database: its password is on disk before initdb sets it.
   password = randomBytes(18).toString('base64url')
@@ -39,16 +45,18 @@ if (password) {
   // The old fixed password, changed to the pending one (kept from an earlier try that stopped half way).
   password = read(pendingFile) || randomBytes(18).toString('base64url')
   save(pendingFile, password)
+  let old: EmbeddedInstance | null = null
   try {
-    pg = await start('ow')
-    const sql = postgres(pg.url, { max: 1, onnotice: () => {} })
+    old = await start('ow')
+    const sql = postgres(old.url, { max: 1, onnotice: () => {} })
     try {
       await sql.unsafe(`alter role ow password '${password}'`)
     } finally {
       await sql.end()
     }
-    await pg.stop()
+    await old.stop()
   } catch (error) {
+    await old?.stop().catch(() => {})
     // Changed already, by a try that stopped before saving it? Then the pending one opens it.
     try {
       await (await start(password)).stop()

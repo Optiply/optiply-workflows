@@ -23,16 +23,17 @@ code.
   Once per Mac, the user runs `sudo .claude/tools/review-user-setup.sh` (the user, its home with its pnpm store, and one
   sudoers rule; `--remove` undoes it). The main session, around each run:
   1. Keeps the main checkout on `main` unless the branch under review changes the guard, the sandbox or the agents
-     (they run under the checked-out ones; `prepare` warns). Closes any tunnel to production (localhost is reachable
-     from the sandbox).
+     (they run under the checked-out ones; `prepare` warns). Closes any tunnel to production and opens none until
+     the `remove` in step 4 (localhost is reachable from the sandbox, and production Postgres's `ow` password is
+     still the fixed one).
   2. `git fetch origin`, then `node .claude/tools/review-sandbox.mjs prepare <branch>` (add `--fetch` the first time
      and when the install says packages are missing). Without a prepared copy the agents' Bash is blocked.
   3. Runs what needs the network itself and puts the output in the prompt: `corepack pnpm audit --prod` for the
      security auditor, `gh` reads if asked.
-  4. Before opening the PR: `node .claude/tools/review-sandbox.mjs verify <branch>` (the branch is still the prepared
-     commit and the checkout is clean; after fixes, prepare and review again). Then
-     `node .claude/tools/review-sandbox.mjs remove` (it also stops every `_owreview` process). Never run the copy's
-     code or git outside the sandbox.
+  4. As soon as both reports are in: `node .claude/tools/review-sandbox.mjs remove` (it stops every `_owreview`
+     process, deletes its shared memory and keeps the reviewed commit for `verify`). Before opening the PR:
+     `node .claude/tools/review-sandbox.mjs verify <branch>` (the branch is still the reviewed commit and the checkout
+     is clean; after fixes, prepare and review again). Never run the copy's code or git outside the sandbox.
 
 # Cloud security checker (report only)
 

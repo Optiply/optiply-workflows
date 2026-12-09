@@ -40,13 +40,17 @@ export async function startEmbeddedPostgres(opts: {
     postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories='],
   })
   if (!exists) await pg.initialise()
-  await pg.start()
+  // embedded-postgres rejects with no value when the server exits at once (the port in use, say).
+  await pg.start().catch((err: unknown) => {
+    throw err ?? new Error(`Postgres didn't start on port ${opts.port} (is the port in use?)`)
+  })
   try {
     await pg.createDatabase(opts.database)
   } catch (err) {
     if (!String(err).includes('already exists')) {
-      // A wrong password, say: don't leave a server running that nobody holds.
-      await pg.stop().catch(() => {})
+      // A wrong password, say: don't leave a server running that nobody holds. (stop() never settles when the server
+      // already exited: wait 5 seconds at most.)
+      await Promise.race([pg.stop().catch(() => {}), new Promise((done) => setTimeout(done, 5000).unref())])
       throw err
     }
   }

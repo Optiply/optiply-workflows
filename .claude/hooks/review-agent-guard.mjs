@@ -1685,6 +1685,9 @@ function reviewFolder(tool, input) {
   if (reaches(base ?? posix.resolve(CWD, String(input.path)), true)) return reason
   const pattern = tool === 'Glob' ? input.pattern : input.glob
   if (typeof pattern === 'string' && pattern) {
+    // A brace group can hold a path of its own ({../../x,y}/**): one with a / or .. in it is refused.
+    if (/\{[^}]*(\/|\.\.)/.test(pattern))
+      return `${tool} with a path in a {…} group (it could reach the review folder): name the folder in path`
     // The fixed start of the glob: the folders before the first wildcard (or brace).
     const fixed = pattern.split('/').slice(
       0,
@@ -1692,7 +1695,7 @@ function reviewFolder(tool, input) {
     )
     const start = fixed.length ? fixed.join('/') || '/' : '.'
     const p =
-      absolute(start.startsWith('/') ? start : posix.join(base ?? CWD, start)) ??
+      absolute(/^[/~]/.test(start) ? start : posix.join(base ?? CWD, start)) ??
       posix.resolve(base ?? CWD, start)
     if (reaches(p, true)) return reason
   }

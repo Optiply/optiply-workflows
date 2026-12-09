@@ -35,15 +35,16 @@ security problems and report them. You do not fix anything.
   (`node_modules`, `dist`, `.turbo`, `coverage`) and the run's `home/` folder beside `wt/` (notes go there, with its
   literal path); reach nothing on the network but localhost; and it gets a clean environment (git without global
   settings). If Bash says the review copy isn't prepared, stop and say so.
-- **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `rg`, `git show`, `git diff`. The Read, Grep and Glob
+- **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `git grep -n` (tracked files only), `git show`,
+  `git diff`; `rg` isn't installed in the sandbox. The Read, Grep and Glob
   tools run outside the sandbox, so they are refused anywhere in the review folder (sandboxed code writes there). They
   still work on the main checkout, but it may be on another branch than the one under review.
 - **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
   their output, say so in the report; the main session runs them and puts the output in your prompt.
 - **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep
-  and Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
+  and Glob calls. It is an allow-list: read-only commands (git diff/log/show/grep, grep, cat, sed -n, find, ls, the
   `corepack pnpm` checks) pass; anything else is blocked. A recursive `grep` over a folder holding a `.env` needs
-  `--exclude='.env*'`; `rg` skips it by itself. If the guard or the sandbox blocks something you need, do not look for
+  `--exclude='.env*'`; `git grep` searches only tracked files, so never a `.env`. If the guard or the sandbox blocks something you need, do not look for
   a way around it: say in the report what you wanted to run and why.
 
 ## Scope
