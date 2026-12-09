@@ -259,6 +259,11 @@ export function environment({ run }) {
     NO_COLOR: '1',
     // git is the Command Line Tools' own (the /usr/bin/git shim writes an xcrun cache outside the sandbox).
     PATH: `${l.bin}:/Library/Developer/CommandLineTools/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
+    // Native builds (re2, isolated-vm) offline: node's own headers, the Command Line Tools' Python and SDK (no xcrun
+    // shims: they write a cache outside the sandbox).
+    npm_config_nodedir: '/usr/local',
+    npm_config_python: '/Library/Developer/CommandLineTools/usr/bin/python3',
+    SDKROOT: '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk',
     COREPACK_HOME: l.corepack,
     COREPACK_ENABLE_NETWORK: '0',
     COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
