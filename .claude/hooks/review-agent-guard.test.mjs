@@ -5,9 +5,17 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { after, test } from 'node:test'
+import { after, test as nodeTest } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { inReviewSandbox, REVIEW_ROOT } from '../tools/review-sandbox.mjs'
 import { check, decide, isScratch } from './review-agent-guard.mjs'
+
+// Inside the review sandbox (a review agent running these), HOME and the temp folder are in the review folder the
+// guard refuses: these tests then check the sandbox's layout, not the guard. The main session and CI run them.
+const test = inReviewSandbox()
+  ? (name) =>
+      nodeTest(name, { skip: 'inside the review sandbox: the main session and CI run these' }, () => {})
+  : nodeTest
 
 const S = '/private/tmp/claude-501/x/scratchpad'
 const HOME = homedir()
@@ -583,73 +591,88 @@ test('scratch paths: .. and variables are resolved, not trusted', () => {
   assert.equal(isScratch('x'), false)
 })
 
-test('Read, Grep and Glob: no secrets, but searching for the word .env is fine', () => {
-  assert.match(
-    decide({ tool_name: 'Read', tool_input: { file_path: '/Users/optiply/optiply-workflows/.env' } }),
-    /\.env/,
-  )
-  assert.match(decide({ tool_name: 'Read', tool_input: { file_path: '/Users/optiply/.ssh/config' } }), /SSH/)
-  assert.match(decide({ tool_name: 'Read', tool_input: { file_path: `${S}/.env` } }), /\.env/)
-  // round 4: Grep's path and glob are checked like Read's path (rg reads a file named on its command line)
-  const grep = (input) => decide({ tool_name: 'Grep', tool_input: { pattern: '.', ...input } })
-  assert.match(grep({ path: '/Users/optiply/optiply-workflows/apps/server/.env' }), /\.env/)
-  assert.match(grep({ path: '/Users/optiply/optiply-workflows', glob: '**/.env' }), /\.env/)
-  assert.match(decide({ tool_name: 'Glob', tool_input: { pattern: '**/.env*' } }), /\.env|hidden/)
-  // round 5: any glob that could match a .env name (rg -g overrides its hidden-file skip)
-  for (const glob of ['*.env', '*env', '?env', '.e?v', '*nv', '**', '*', '.[e]nv', '*.{env,x}'])
-    assert.match(grep({ path: '/Users/optiply/optiply-workflows', glob }), /\.env/, glob)
-  for (const glob of ['*.md', '**/*.ts', '**/*.{ts,tsx}', 'apps/**/*.mjs'])
-    assert.equal(grep({ path: '/Users/optiply/optiply-workflows', glob }), null, glob)
-  assert.match(
-    decide({
-      tool_name: 'Glob',
-      tool_input: { pattern: '*', path: '/Users/optiply/Desktop/retool_exports' },
-    }),
-    /Retool/,
-  )
-  assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: 'apps/server/.env.example' } }), null)
+test('Grep and Glob are refused; Read opens only one exact saved output of this session', () => {
+  const session = join(dir, '.claude/projects/-p/0000-s')
+  const results = join(session, 'tool-results')
+  mkdirSync(results, { recursive: true })
+  writeFileSync(join(results, 'b1.txt'), 'saved output\n')
+  writeFileSync(join(dir, 'elsewhere.txt'), 'not an output\n')
+  symlinkSync(join(dir, 'elsewhere.txt'), join(results, 'link.txt'))
+  symlinkSync(dir, join(session, 'linked'))
+  const file = join(results, 'b1.txt')
+  const transcripts = [`${session}.jsonl`, join(session, 'subagents/agent-a1.jsonl')]
+  const read = (file_path, transcript_path = transcripts[0]) =>
+    decide({ tool_name: 'Read', tool_input: { file_path }, transcript_path })
+  for (const transcript of transcripts) assert.equal(read(file, transcript), null, transcript)
   assert.equal(
-    decide({ tool_name: 'Grep', tool_input: { pattern: '\\.env', path: 'apps/server/src' } }),
+    decide({
+      tool_name: 'Read',
+      tool_input: { file_path: file, offset: 10, limit: 20 },
+      transcript_path: transcripts[0],
+    }),
     null,
   )
-  assert.equal(decide({ tool_name: 'Read', tool_input: { file_path: 'apps/server/src/config.ts' } }), null)
-  // round 3: letter case, above the home folder, and the agent's own saved tool outputs (this session's only)
-  assert.match(decide({ tool_name: 'Read', tool_input: { file_path: `${REPO}/.ENV` } }), /\.env/)
+  // Everything else, however it is spelled (each round found one more spelling Claude Code reads its own way).
+  const home = HOME
+  const root = REVIEW_ROOT
+  for (const path of [
+    join(REPO, 'README.md'),
+    'README.md',
+    'apps/server/.env.example',
+    `${REPO}/.env`,
+    `${home}/.ssh/config`,
+    `${home}/.zshrc`,
+    `${root}/run-0123456789abcdef/home/x`,
+    `${root.replace('/private', '')}/run-0123456789abcdef/wt/README.md`,
+    `/System/Volumes/Data${home}/.zshrc`,
+    `/System/Volumes/Data/../Data${home}/x.txt`,
+    `/.nofollow${home}/x.txt`,
+    `/.resolve/0${home}/x.txt`,
+    '/.vol/16777234/2',
+    `/Volumes/Backup${home}/Documents/x.txt`,
+    ` ${file}`,
+    `${file} `,
+    `\t${file}`,
+    `\n${file}`,
+    `\u00a0${file}`,
+    ` /private/tmp/ow-review-501/run-0123456789abcdef/home/x`,
+    `${results}/./b1.txt`,
+    `${results}//b1.txt`,
+    `${results}/../tool-results/b1.txt`,
+    `${session}/linked/elsewhere.txt`,
+    `${results}/link.txt`,
+    `${results}/missing.txt`,
+    results,
+    `${results}/`,
+    `${results}/b?.txt`,
+    `${results}/*.txt`,
+    `~/.claude/projects/-p/0000-s/tool-results/b1.txt`,
+    `${results}/B1.TXT`,
+    file.replace('b1', 'b\u03011'),
+    '',
+  ])
+    assert.match(read(path) ?? '', /saved tool outputs/, JSON.stringify(path))
+  assert.match(read(file, join(dir, '.claude/projects/-p/1111-other.jsonl')) ?? '', /saved tool outputs/)
+  assert.match(read(file, null) ?? '', /saved tool outputs/)
+  assert.match(read(file, `${session}/../0000-s.jsonl`) ?? '', /saved tool outputs/)
+  assert.match(decide({ tool_name: 'Read', tool_input: { file_path: 42 } }) ?? '', /saved tool outputs/)
+  // Not with Bash either (the folder also holds the main session's outputs).
   assert.match(
-    decide({ tool_name: 'Read', tool_input: { file_path: `${HOME.toLowerCase()}/.zshrc` } }),
-    /outside/,
-  )
-  assert.match(grep({ path: dirname(HOME) }), /above the home/)
-  // Saved outputs: the Read tool only, one exact existing file of this session (the folder also holds the main
-  // session's outputs: no cat, Grep, listing or glob).
-  const session = join(dir, '.claude/projects/-p/0000-s')
-  mkdirSync(join(session, 'tool-results'), { recursive: true })
-  writeFileSync(join(session, 'tool-results/b1.txt'), 'saved output\n')
-  const file = join(session, 'tool-results/b1.txt')
-  const read = (path, transcript_path) =>
-    decide({ tool_name: 'Read', tool_input: { file_path: path }, transcript_path })
-  assert.equal(read(file, join(session, 'subagents/agent-a1.jsonl')), null)
-  assert.equal(read(file, `${session}.jsonl`), null)
-  assert.match(read(file, join(dir, '.claude/projects/-p/1111-other.jsonl')), /transcripts/)
-  assert.match(read(file, undefined), /transcripts/)
-  assert.match(read(join(session, 'tool-results/missing.txt'), `${session}.jsonl`), /transcripts/)
-  assert.match(read(join(session, 'tool-results'), `${session}.jsonl`), /transcripts/)
-  assert.match(
-    decide({
-      tool_name: 'Bash',
-      tool_input: { command: `cat ${file}` },
-      transcript_path: `${session}.jsonl`,
-    }),
+    decide({ tool_name: 'Bash', tool_input: { command: `cat ${file}` }, transcript_path: transcripts[0] }),
     /transcripts/,
   )
-  assert.match(
-    decide({
-      tool_name: 'Grep',
-      tool_input: { pattern: 'x', path: join(session, 'tool-results') },
-      transcript_path: `${session}.jsonl`,
-    }),
-    /transcripts/,
-  )
+  for (const event of [
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: results } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: REPO } },
+    { tool_name: 'Glob', tool_input: { pattern: '*' } },
+  ])
+    assert.match(
+      decide({ ...event, transcript_path: transcripts[0] }) ?? '',
+      /isn't for the review agents/,
+      JSON.stringify(event.tool_input),
+    )
 })
 
 test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input', () => {
@@ -658,10 +681,62 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
   const blocked = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push' } }))
   assert.equal(blocked.status, 2)
   assert.match(blocked.stderr, /review-agent guard: git push/)
-  assert.equal(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } })).status, 0)
+  // Allowed: rewritten to run in the OS sandbox, or blocked because the sandbox (macOS) or the review copy is missing.
+  const passes = (r) => {
+    if (r.status === 2) return /sandbox|review copy|prepare/.test(r.stderr)
+    const out = JSON.parse(r.stdout)
+    return (
+      r.status === 0 &&
+      out.hookSpecificOutput.updatedInput.command.startsWith(
+        "/usr/bin/sudo '-n' '-u' '_owreview' '/usr/bin/sandbox-exec' '-p' ",
+      ) &&
+      out.hookSpecificOutput.permissionDecision === 'allow'
+    )
+  }
+  assert.ok(passes(run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' } }))))
+  // Read outside the saved outputs: exit 2 with the reason.
+  const read = run(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } }))
+  assert.equal(read.status, 2)
+  assert.match(read.stderr, /saved tool outputs/)
   assert.equal(run('not json').status, 2)
   // The cwd from the hook input is where relative paths resolve.
   const grep = { tool_name: 'Bash', tool_input: { command: 'grep -rn SECRET .' } }
-  assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'with') })).status, 2)
-  assert.equal(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') })).status, 0)
+  const withEnv = run(JSON.stringify({ ...grep, cwd: join(dir, 'with') }))
+  assert.equal(withEnv.status, 2)
+  assert.match(withEnv.stderr, /\.env/)
+  assert.ok(passes(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') }))))
+})
+
+test('commands that need the network are refused with that reason', () => {
+  const net = (command) => decide({ tool_name: 'Bash', tool_input: { command } })
+  for (const command of [
+    'gh pr view 37',
+    'curl -s https://example.com',
+    'COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm audit --prod',
+    'corepack pnpm outdated',
+    'git fetch origin',
+    'git ls-remote origin',
+    'timeout 5 curl https://example.com',
+    'git log -1 && gh run list',
+    'docker images',
+    'corepack pnpm --filter @ow/server audit',
+    'pnpm -C apps/server audit',
+    'git -C apps fetch',
+    'git remote update',
+    'git submodule update --init',
+  ])
+    assert.match(
+      net(command) ?? '',
+      /network|docker|not on the review agents' list|changes the repository|changes remotes/,
+      command,
+    )
+  for (const command of [
+    'git log -1',
+    'grep -rn curl --exclude=.env* apps/server/src',
+    'corepack pnpm test',
+    'corepack pnpm --filter @ow/server test',
+    'command -v gh',
+    'git remote -v',
+  ])
+    assert.equal(net(command), null, command)
 })

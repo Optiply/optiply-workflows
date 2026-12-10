@@ -10,7 +10,6 @@
 // space (/tmp, /private/tmp, /private/var/folders, $TMPDIR). Secrets (.env files, keys, the Retool exports) can't be
 // read, and in the home folder only this repo can be read at all (an allow-list: paths are resolved first, so a parent
 // folder, a glob, ~user, ../, // or a symlink can't reach the rest); `cd` only goes into the repo or the scratch space.
-// Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
 //
 // The shell is zsh. Shapes it reads differently from this tokenizer are refused rather than modelled (five review
 // rounds kept finding new ones): an argument whose value the shell decides ($x, ${x:-…}, $( ), backticks; only echo
@@ -18,18 +17,26 @@
 // nested backticks, unquoted heredocs with ${, $( ), backticks or a line ending in \, `<<` next to (( or $[, and sed
 // scripts with [ … ] or anything but p, d, q, = and s.
 //
-// A guard against mistakes, not a wall (and not a sandbox): it decides from a command's text what will be read or
-// written, and review rounds keep finding spellings that slip past it; code an agent is allowed to run (tests,
-// `node -e`, a script in its scratchpad) is not inspected and can do anything the user can. Treat the review agents as
-// able to read what the user can until the OS sandbox (docs/runbooks/cloud-security.md, "Weak spots") is in place.
+// A guard against mistakes, not a wall: it decides from a command's text what will be read or written, and review
+// rounds keep finding spellings that slip past it; code an agent is allowed to run (tests, `node -e`) is not inspected.
+// The wall is the OS sandbox (.claude/tools/review-sandbox.mjs): every Bash command this guard allows comes back
+// rewritten to run there, as the separate user _owreview and deny-by-default: it reads only its run folder (the review
+// copy of the commit under review) and the toolchains, writes only the copy's build output and its own home, and has
+// no network but localhost. The rewrite comes with permissionDecision "allow": auto mode won't approve input a hook changed after its
+// review, and the agents can't run anything else; the guard and the sandbox are the check. Commands that need the
+// network (gh, curl, pnpm audit, git fetch, docker) are refused here with that reason: the main session runs them. No
+// sandbox (not macOS) or no prepared review copy: Bash is blocked. Read, Grep and Glob run outside the sandbox (Claude
+// Code runs them, as the user, and reads a path its own way), so Grep and Glob are refused and Read opens only the
+// agent's own saved tool outputs, one exact file: the agents read and search the copy through Bash.
 // Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sandboxed } from '../tools/review-sandbox.mjs'
 
 // ---------------------------------------------------------------------------------------------------------------------
 // A small shell tokenizer: words with quotes removed, redirections, and the operators between commands.
@@ -399,18 +406,29 @@ const SECRET_PATH = [
  * of it that exists, then the rest as written.
  */
 function real(p) {
+  // The data volume's spelling is mapped only after resolving (before, a `..` after it would climb from elsewhere).
   let head = p
   let tail = ''
   for (;;) {
     try {
-      const r = realpathSync.native(head)
-      return tail ? posix.join(r, tail) : r
+      const r = dataVolume(realpathSync.native(head))
+      return tail ? dataVolume(posix.join(r, tail)) : r
     } catch {
-      if (head === '/' || !head.includes('/')) return posix.normalize(p)
+      if (head === '/' || !head.includes('/')) return dataVolume(posix.normalize(p))
       tail = tail ? posix.join(posix.basename(head), tail) : posix.basename(head)
       head = posix.dirname(head)
     }
   }
+}
+
+/**
+ * `p` without the data volume's own spelling: macOS reaches /Users, /private and the rest of the data volume through
+ * /System/Volumes/Data too, and realpath leaves that spelling as it is, so every check would miss it.
+ */
+function dataVolume(p) {
+  return /^\/+system\/+volumes\/+data(\/|$)/i.test(p)
+    ? `/${p.replace(/^\/+system\/+volumes\/+data\/*/i, '')}`
+    : p
 }
 
 /** True when `p` is `root` or under it, ignoring letter case (the Mac's disk does: /users/x is /Users/x). */
@@ -451,6 +469,8 @@ const REAL_HOME = real(HOME)
 let CWD = process.cwd()
 /** This session's folder under ~/.claude/projects (its saved tool outputs may be read), from the hook input. */
 let SESSION_DIR = null
+/** The session's folder as Claude Code spells it (transcript_path). */
+let SESSION_RAW = null
 
 /** Folders a `cd` earlier in the same command may have moved to: relative words are checked against these too. */
 let CD_TARGETS = []
@@ -1074,7 +1094,7 @@ function checkWords(words) {
       const plain = rest.filter((t) => !t.startsWith('-'))
       const targets = rest.includes('-e') || rest.includes('-f') ? plain : plain.slice(1)
       return (targets.length ? targets : ['.']).some(holdsEnvFile)
-        ? "a recursive grep over a folder with a .env file (add --exclude='.env*', or use rg, which skips it)"
+        ? "a recursive grep over a folder with a .env file (add --exclude='.env*', or use git grep -n, which reads only tracked files)"
         : null
     }
     case 'uniq': {
@@ -1606,39 +1626,24 @@ function globMatchesEnv(glob) {
 
 /**
  * True when `value` is one of this session's saved tool outputs (Claude Code stores large outputs there and tells the
- * agent to Read them): an exact plain file, for the Read tool only. The folder also holds the main session's outputs,
- * so no listing, search or glob.
+ * agent to Read them): one exact, existing plain file in the session's tool-results folder, spelled exactly as that
+ * folder is (plain ASCII path characters, no whitespace, `.` or `..`: nothing Claude Code would read differently),
+ * reached without links. The folder also holds the main session's outputs, so no listing, search or glob.
  */
 function savedOutput(value) {
-  if (!SESSION_DIR || !value.startsWith('/') || /[*?[]/.test(value)) return false
-  const path = absolute(value)
-  if (!path || posix.dirname(path).toLowerCase() !== `${SESSION_DIR}/tool-results`.toLowerCase()) return false
+  if (!SESSION_RAW || typeof value !== 'string') return false
+  if (!/^(\/[A-Za-z0-9._@+-]+)+$/.test(value) || value.split('/').some((p) => p === '.' || p === '..'))
+    return false
+  const folder = posix.dirname(value)
+  if (folder !== `${SESSION_RAW}/tool-results` && folder !== `${SESSION_DIR}/tool-results`) return false
   try {
-    return statSync(path).isFile()
+    return (
+      lstatSync(value).isFile() &&
+      realpathSync.native(value) === `${realpathSync.native(folder)}/${posix.basename(value)}`
+    )
   } catch {
     return false
   }
-}
-
-/** Read, Grep and Glob: no secrets. */
-export function checkPath(tool, input) {
-  const values =
-    tool === 'Read' ? [input.file_path] : [input.path, tool === 'Glob' ? input.pattern : input.glob]
-  for (const value of values) {
-    if (!value) continue
-    if (tool === 'Read') {
-      if (savedOutput(value)) continue
-      const s = secret(value)
-      if (s) return s
-      continue
-    }
-    // The path and file glob, like Read's path (the search pattern itself may name .env). A glob also must not be able
-    // to match a .env file: ripgrep's -g overrides its skipping of hidden files.
-    const s = secret(value)
-    if (s) return s
-    if (value !== input.path && globMatchesEnv(value)) return 'a glob that could match .env files'
-  }
-  return null
 }
 
 export function decide(event) {
@@ -1648,9 +1653,90 @@ export function decide(event) {
   // The session's folder: …/<project>/<session>.jsonl, or …/<project>/<session>/subagents/agent-….jsonl for an agent.
   const transcript = typeof event.transcript_path === 'string' ? event.transcript_path : ''
   const m = /^(\/.+\/\.claude\/projects\/[^/]+\/[^/]+?)(\.jsonl|\/subagents\/[^/]+\.jsonl)$/.exec(transcript)
-  SESSION_DIR = m && !m[1].includes('/../') ? real(m[1]) : null
-  if (event.tool_name === 'Bash') return check(String(input.command ?? ''))
-  if (['Read', 'Grep', 'Glob'].includes(event.tool_name)) return checkPath(event.tool_name, input)
+  SESSION_RAW = m && !m[1].includes('/../') ? m[1] : null
+  SESSION_DIR = SESSION_RAW ? real(SESSION_RAW) : null
+  if (event.tool_name === 'Bash') {
+    const command = String(input.command ?? '')
+    return check(command) ?? needsNetwork(command)
+  }
+  // Read, Grep and Glob run as you, outside the sandbox, and decide from a path's text, which Claude Code may read
+  // differently (trimmed, another volume's spelling, a link planted in the copy): every review round found one more.
+  // The agents read and search the copy with Bash, in the sandbox; Read opens only their own saved outputs.
+  if (event.tool_name === 'Grep' || event.tool_name === 'Glob')
+    return `${event.tool_name} isn't for the review agents (it runs outside the sandbox): search the copy with Bash (git grep -n, find)`
+  if (event.tool_name === 'Read')
+    return savedOutput(input.file_path)
+      ? null
+      : 'Read opens only your own saved tool outputs (it runs outside the sandbox): read the copy with Bash (cat -n, sed -n, git show)'
+  return null
+}
+
+/** Programs and subcommands that need the network or Docker's socket, which the sandbox doesn't have. */
+const NETWORK_PROGRAMS = new Set(['gh', 'curl', 'wget', 'docker', 'ssh', 'scp', 'nc', 'telnet'])
+const NETWORK_GIT = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
+const NETWORK_GIT_SUB = {
+  remote: ['update', 'show', 'prune'],
+  submodule: ['update', 'sync', 'add', 'foreach'],
+}
+const NETWORK_PNPM = new Set([
+  'audit',
+  'outdated',
+  'view',
+  'info',
+  'fetch',
+  'dlx',
+  'add',
+  'install',
+  'i',
+  'update',
+  'up',
+])
+/** Options that take the next word as their value (so it isn't the subcommand). */
+const VALUE_OPTIONS = {
+  git: new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']),
+  pnpm: new Set(['--filter', '-F', '-C', '--dir', '--workspace', '--prefix', '--reporter', '--loglevel']),
+}
+
+/** The words after `at` that aren't options or option values. */
+function plainWords(words, at, valueOptions) {
+  const out = []
+  for (let i = at; i < words.length; i++) {
+    if (valueOptions.has(words[i])) i++
+    else if (!words[i].startsWith('-')) out.push(words[i])
+  }
+  return out
+}
+
+/** Why `command` can't work in the sandbox (it needs the network), or null. */
+export function needsNetwork(command) {
+  const reason = (what) =>
+    `${what} needs the network, and the sandbox has none: ask for its output in your report (the main session runs it)`
+  for (const tokens of commands(command)) {
+    const words = tokens.filter((t) => !t.redir).map((t) => t.text)
+    let i = 0
+    // Assignments, keywords, wrappers and their options or durations come before the program.
+    while (
+      i < words.length &&
+      (/^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(words[i]) ||
+        KEYWORDS.has(words[i]) ||
+        ['env', 'builtin', 'xargs', 'corepack'].includes(words[i]) ||
+        (words[i] === 'command' && !/^-[vV]$/.test(words[i + 1] ?? '')) ||
+        words[i] in WRAPPERS ||
+        (i > 0 && /^(-|\d)/.test(words[i])))
+    )
+      i++
+    if (words[i] === 'command') continue // command -v x: a lookup
+    const head = posix.basename(words[i] ?? '')
+    if (NETWORK_PROGRAMS.has(head)) return reason(head)
+    if (head === 'git') {
+      const [sub, action] = plainWords(words, i + 1, VALUE_OPTIONS.git)
+      if (NETWORK_GIT.has(sub) || NETWORK_GIT_SUB[sub]?.includes(action)) return reason(`git ${sub}`)
+    }
+    if (head === 'pnpm' || head === 'npm') {
+      const [sub] = plainWords(words, i + 1, VALUE_OPTIONS.pnpm)
+      if (NETWORK_PNPM.has(sub)) return reason(`${head} ${sub}`)
+    }
+  }
   return null
 }
 
@@ -1668,6 +1754,27 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   } catch (error) {
     reason = `the guard failed (${error.message}), so the call is blocked`
   }
+  // An allowed Bash command runs only in the OS sandbox: rewritten, or blocked when the sandbox can't be set up.
+  let output = null
+  if (!reason && event.tool_name === 'Bash') {
+    try {
+      const input = event.tool_input ?? {}
+      const out = sandboxed(String(input.command ?? ''), event.cwd, { checkouts: ROOTS })
+      if (out.reason) reason = out.reason
+      else
+        output = {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            // Auto mode gives no verdict on input a hook rewrote after its review; the guard and sandbox decide.
+            permissionDecision: 'allow',
+            permissionDecisionReason: 'review-agent guard: an allowed command, run in the OS sandbox',
+            updatedInput: { ...input, command: out.command },
+          },
+        }
+    } catch (error) {
+      reason = `the OS sandbox can't be set up (${error.message}), so the call is blocked`
+    }
+  }
   if (reason) {
     process.stderr.write(
       `Blocked by the review-agent guard: ${reason}. This agent is report-only: describe in your report what you ` +
@@ -1675,5 +1782,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     )
     process.exit(2)
   }
+  // Synchronously: process.exit doesn't wait for a piped stdout to drain.
+  if (output) writeSync(1, `${JSON.stringify(output)}\n`)
   process.exit(0)
 }

@@ -1,7 +1,7 @@
 ---
 name: security-auditor
 description: Read-only security audit of Optiply Workflows. Use on demand ("run the security auditor", "audit <area>") and before every PR, on the branch's changes against origin/main. Reports findings ranked by severity; never changes code, data or infrastructure.
-tools: Read, Grep, Glob, Bash
+tools: Read, Bash
 hooks:
   PreToolUse:
     - matcher: "Bash|Read|Grep|Glob"
@@ -25,14 +25,30 @@ security problems and report them. You do not fix anything.
   commands. The local stack on localhost:3000 is shared with the user; leave it alone.
 - **Never print secret values** you come across (env files, keys, tokens). Say where a secret is exposed, not what it is.
   `~/Desktop/retool_exports` is sensitive: do not open it.
-- Bash is for read-only inspection: `git diff/log/show`, `grep`, `corepack pnpm audit`, `corepack pnpm why`, `ls`, `cat`.
-  pnpm is not on PATH on this Mac: always run it as `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm …`.
-- **A guard enforces this.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash, Read, Grep and
-  Glob calls. It is an allow-list: read-only commands (git diff/log/show, grep, rg, cat, sed -n, find, ls, the
-  `corepack pnpm` checks, GETs with curl, gh pr view/diff) pass; anything else is blocked. Write only to your
-  scratchpad, with its literal path (not a variable). A recursive `grep` over a folder holding a `.env` needs
-  `--exclude='.env*'`; `rg` skips it by itself. If the guard blocks something you need, do not look for a way around
-  it: say in the report what you wanted to run and why.
+- Bash is for read-only inspection: `git diff/log/show`, `grep`, `corepack pnpm why`, `ls`, `cat`. pnpm runs through
+  corepack: `corepack pnpm …`.
+- **Your Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, deny-by-default, as the separate user
+  `_owreview`), in the **review copy**: a clone of the commit under review (with `origin/main`) in
+  `/private/tmp/ow-review-<uid>/run-<random>/wt` (the main session prepares it before starting you). Each command
+  starts at the copy's root (or the same subfolder as your cwd), and a `cd` lasts only for that command; run `pwd` once
+  to learn the copy's path. It can read only its run folder and the toolchains; write only the copy's build output
+  (`node_modules`, `dist`, `.turbo`, `coverage`) and the run's `home/` folder beside `wt/` (notes go there, with its
+  literal path); reach nothing on the network but localhost; and it gets a clean environment (git without global
+  settings). If Bash says the review copy isn't prepared, stop and say so.
+- **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `git grep -n` (tracked files only), `git show`,
+  `git diff`; `rg` isn't installed in the sandbox. Search with `git grep -n` or `find`. The Read tool runs outside the
+  sandbox, so it opens only your own saved tool outputs (the exact path Claude Code gives you when an output is too
+  long); everything else, the main checkout included, you read through Bash. Don't run commands in the background
+  (`run_in_background`): their output goes to a file outside the sandbox that you can't read. For a long run, send the
+  output to a file in the run's home folder, by its literal path (the copy's path with `home` for `wt`:
+  `… > /private/tmp/ow-review-<uid>/run-<id>/home/test.log 2>&1`), and read it there with Bash.
+- **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
+  their output, say so in the report; the main session runs them and puts the output in your prompt.
+- **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash and Read
+  calls. It is an allow-list: read-only commands (git diff/log/show/grep, grep, cat, sed -n, find, ls, the
+  `corepack pnpm` checks) pass; anything else is blocked. A recursive `grep` over a folder holding a `.env` needs
+  `--exclude='.env*'`; `git grep` searches only tracked files, so never a `.env`. If the guard or the sandbox blocks something you need, do not look for
+  a way around it: say in the report what you wanted to run and why.
 
 ## Scope
 
@@ -60,7 +76,7 @@ The prompt says which mode:
 | Web app: XSS, unsafe HTML, token handling | `apps/web/src/` (look for `dangerouslySetInnerHTML`, `innerHTML`, `eval`, `new Function`, `postMessage`) |
 | Audit log completeness | `apps/server/src/services/audit-log.ts`, `apps/server/src/api/audit.ts` |
 | Deploy and containers | `Dockerfile`, `apps/code-executor/Dockerfile`, `deploy/` (Caddyfile, compose, scripts), `.github/workflows/` |
-| Dependencies | `corepack pnpm audit --prod` (report high/critical with the path from `corepack pnpm why`) |
+| Dependencies | the `pnpm audit --prod` output in your prompt (the main session runs it: no network here); report high/critical with the path from `corepack pnpm why` |
 
 `docs/architecture.md` and `docs/runbooks/` explain intended behaviour. A finding is only real if the code breaks that
 intent, or the intent itself is unsafe.

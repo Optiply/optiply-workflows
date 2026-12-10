@@ -104,6 +104,10 @@ function outFileProblem(r) {
 export function checkPath(tool, input, cwd = REPO) {
   const target = tool === 'Read' ? input.file_path : (input.path ?? cwd)
   if (typeof target !== 'string' || !target) return `${tool} needs a path`
+  // Claude Code trims a path and may read other characters its own way: only plain text is checked.
+  for (const value of [target, (tool === 'Glob' ? input.pattern : input.glob) ?? ''])
+    if (typeof value !== 'string' || value !== value.trim() || /[\p{Cc}\u00a0\u2028\u2029]/u.test(value))
+      return `${tool}: a path or pattern with spaces around it or control characters`
   if (target.startsWith('~')) return 'paths starting with ~ (write them out)'
   if (tool !== 'Read') {
     const pattern = String((tool === 'Glob' ? input.pattern : input.glob) ?? '')

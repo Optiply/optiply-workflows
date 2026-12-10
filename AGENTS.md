@@ -18,6 +18,24 @@ code.
 - **Before every PR:** before opening a PR (or marking a draft ready), run both in parallel in diff mode on the branch's
   changes against `origin/main`. Show the user both reports and wait. The user decides what gets fixed; open the PR
   only after that.
+- **Their Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, macOS Seatbelt, deny-by-default, as the
+  separate user `_owreview`): a review copy of one commit, no network but localhost, writes only to its build output.
+  Their only other tool is Read, and only for their own saved tool outputs (Grep and Glob are refused): they read
+  everything through Bash. Once per Mac, the user runs `sudo .claude/tools/review-user-setup.sh` (the user, its home with its pnpm store, and one
+  sudoers rule; `--remove` undoes it). The main session, around each run:
+  1. Keeps the main checkout on `main` unless the branch under review changes the guard, the sandbox or the agents
+     (they run under the checked-out ones; `prepare` warns). Closes any tunnel to production and opens none until
+     the `remove` in step 4 (localhost is reachable from the sandbox, and production Postgres's `ow` password is
+     still the fixed one). Until then it also starts no local service, or a client of one that isn't running (the
+     sandbox can listen on a free localhost port and pose as it).
+  2. `git fetch origin`, then `node .claude/tools/review-sandbox.mjs prepare <branch>` (add `--fetch` the first time
+     and when the install says packages are missing). Without a prepared copy the agents' Bash is blocked.
+  3. Runs what needs the network itself and puts the output in the prompt: `corepack pnpm audit --prod` for the
+     security auditor, `gh` reads if asked.
+  4. As soon as both reports are in: `node .claude/tools/review-sandbox.mjs remove` (it stops every `_owreview`
+     process, deletes its shared memory and keeps the reviewed commit for `verify`). Before opening the PR:
+     `node .claude/tools/review-sandbox.mjs verify <branch>` (the branch is still the reviewed commit and the checkout
+     is clean; after fixes, prepare and review again). Never run the copy's code or git outside the sandbox.
 
 # Cloud security checker (report only)
 

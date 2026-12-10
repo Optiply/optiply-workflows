@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -63,6 +64,11 @@ export async function startTestDatabase(
     port: await freePort(),
     database: 'test',
     persistent: false,
+    // A new superuser password each time: never a fixed one (see startEmbeddedPostgres).
+    password: randomBytes(18).toString('base64url'),
+  }).catch((err: unknown) => {
+    rmSync(dataDir, { recursive: true, force: true })
+    throw err
   })
   await prepare(pg.url, adminOnlyStaging)
   return {

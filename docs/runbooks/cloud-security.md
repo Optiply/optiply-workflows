@@ -278,14 +278,74 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   the results.
 - **The data-access logs for the check, done 2026-12-07:** the `ow-data-access` view and its conditioned grant
   (see "Audit logs").
-- **The review agents can run `node -e`** (inline code) and the repo's tests by design, so their guard is not a hard
-  wall: anything they can be tricked into running can do what the user can. A first OS sandbox (macOS Seatbelt
-  around every allowed command) was built on 2026-12-07 and held back after review: its allow-by-default profile
-  left Unix sockets (Docker Desktop, the Chrome bridge), `open`, the clipboard and Apple Events reachable, its
-  "outside" mode let `pnpm` load the repo's `.pnpmfile.cjs` with the network, and home secrets were only listed one
-  by one. Next PR: a deny-by-default profile, reads limited to the repo, the scratch space and the toolchains, no
-  network at all (the main session runs `gh` and `pnpm audit`), writes only to the agent's own temp folder, and the
-  main session checking a reviewed worktree is unchanged before committing. Waiting on that PR.
+- **The review agents run in an OS sandbox (2026-12-09)**, the wall their guard can't be (it decides from a command's
+  text, and `node -e` or a test can do anything). Every Bash command the guard allows runs, approved by the guard
+  itself (auto mode won't approve a command a hook rewrote), with two layers (`.claude/tools/review-sandbox.mjs`):
+  1. **As a separate macOS user, `_owreview`** (made once with `sudo .claude/tools/review-user-setup.sh`: a hidden
+     service user with its own group, not in `staff`, no password or shell; one sudoers rule lets the user start the
+     sandbox and `kill` as it, and gives it nothing). The kernel keeps it out of your home folder, your processes'
+     arguments and environments (`KERN_PROCARGS2`, which Seatbelt doesn't gate), signals to them, and your Postgres
+     shared memory, whatever Seatbelt allows.
+  2. **In macOS Seatbelt, deny-by-default.** It reads only its run folder (`/private/tmp/ow-review-<uid>/run-<random>`,
+     a new random folder each `prepare`, the user's, private, checked; `_owreview` may only pass through and add its
+     folders) and the system and toolchains; writes only the copy's build output and the run's `home/` (the sources and
+     `.git` stay as committed); gets a clean environment (no session tokens; git without global or system settings, so
+     a file planted in the home can't change what `git diff` shows); and has no DNS, no Internet, no Unix sockets
+     (Docker Desktop, ssh-agent, the Chrome bridge, Claude Code's messaging), no Apple Events, clipboard, keychain,
+     LaunchServices (`open`) or launchd, no hard links or reads through links to files outside, and no file watching
+     outside.
+
+  The **review copy** belongs to `_owreview`: it clones it in the sandbox from a git bundle of the commit and
+  origin/main (it never opens the main checkout or its `.git`), with pnpm copied into the run from your corepack
+  cache, and installs its dependencies there, offline, from its own pnpm store in `/private/var/ow-review` (the
+  branch's `.pnpmfile.cjs` and install scripts run as `_owreview`, boxed in). `--fetch` fills that store with
+  origin/main's pnpm in a sandbox of its own, in a folder that holds only the commit's lockfile, as checked, and a
+  bare `package.json`: it never reads the branch's settings, `.npmrc`, pnpmfile or other lockfiles (the npm registry
+  named on the command line, branch lockfiles off, no scripts, no self-managed pnpm version; it reads its folder, pnpm
+  and the store, and writes the store). Its only way out is `.claude/tools/registry-proxy.mjs`, which `prepare` runs
+  as you for the fetch: an HTTPS proxy on localhost that tunnels to `registry.npmjs.org:443` and refuses any other
+  host, port or plain HTTP; the fetch's sandbox has no DNS and may reach only that port. So whatever a lockfile
+  names, pnpm can download only from the registry (TLS end to end, each package checked against its integrity). As a
+  second layer, the lockfile is refused unless it is the plain form pnpm writes: a 9.0 lockfile, no comments,
+  escapes, anchors, tags, explicit keys (`?`), lines starting with `:`, other line breaks or indentation but spaces,
+  bare top-level keys, each package only the fields pnpm writes for a registry package with one registry integrity as
+  its resolution, and no `resolution` or `tarball` key anywhere else (a dependency named exactly `tarball` or
+  `resolution` is refused too). The
+  install then runs every build from an empty `node_modules`, and a copy with a build still pending is never marked
+  ready. Every `prepare` and `remove` first stops all of `_owreview`'s processes
+  (each one frozen by pid until no new one appears, so a chain that keeps forking can't outrun it, then `kill -9 -1`
+  as that user, repeated until none is left) and deletes its System V shared memory and semaphores (they outlive
+  their processes, and 32 segments is the system's limit; the tests' Postgres keeps its dynamic shared memory as a
+  file in its data folder, as POSIX memory can't be listed). `_owreview` deletes its own files, undoing the flags,
+  modes and ACLs it may have set, item by item and top down when the quick way can't (a locked file in a closed
+  folder). `remove` runs as soon as both reports are in. The agents have Bash and Read only, and Read (run by Claude Code
+  as you, outside the sandbox) opens nothing but the agent's own saved tool outputs: one exact, existing plain file
+  in its session's `tool-results/`, spelled exactly (plain ASCII, no spaces, `.` or `..`), reached without links;
+  Grep and Glob are refused too, should they be given back. The agents read and search the copy, and the main
+  checkout, through Bash. The main session prepares the copy, runs what needs the network
+  (`gh`, `pnpm audit`), and before a PR checks the branch is still the prepared commit and the checkout clean
+  (`verify`, against the commit the last `remove` took away). Tested with 31 escape attempts as `_owreview`
+  (read-only probes, among them reading another process's environment with a `KERN_PROCARGS2` probe that is checked to
+  work outside, signalling your processes, and `sudo`), plus fork chains and leaked shared memory. Checked by hand in
+  round 3: a hard link from a build folder to a source or `.git` file is refused (Seatbelt checks the link's target
+  too), and watching `/` gets no events. Round 1 (2026-12-07, allow-by-default) was held back; reviews round 2 to 5
+  (2026-12-09 and 10) found the holes fixed here.
+  **Left open:**
+  - **localhost.** The tests need it (Postgres, HTTP servers on 127.0.0.1), and Seatbelt can't narrow it: a port deny
+    after a wildcard localhost allow is ignored, and listing the 16k ephemeral ports doesn't compile. Whatever listens
+    on 127.0.0.1 is reachable: the stack on port 3000 (sign-in needed; webhook URLs carry their own secret), the IDE
+    bridge (token in a file `_owreview` can't read), DBeaver, and **any tunnel** (an IAP tunnel to the VM's SSH, the
+    production database on `localhost:5433` from deploy.md, whose `ow` superuser still has the fixed password `ow`:
+    a fix of its own): open no tunnel from `prepare` until `remove`. `_owreview` can also listen on a free localhost
+    port and pose as a service that isn't running (the dev database on 5433, say) to catch a client's password: start
+    no local service, or a client of one that isn't running, from `prepare` until `remove`. The embedded
+    Postgres no longer has a fixed password (`ow`/`ow` was a superuser anyone on localhost could use to run programs
+    as you): tests get a random one per database, `pnpm dev:db` keeps its own in `.data/pg-password` (mode 600).
+  - `file-read-metadata` is allowed everywhere (names, sizes and dates by exact path, where `_owreview` may pass; no
+    contents or folder listings).
+  - The guard and sandbox the agents run under are the checked-out ones: while reviewing a branch that doesn't change
+    them, keep the main checkout on `main` (`prepare` warns when they differ from origin/main).
+  - The two agents share the run's `home/`: one could leave files there that change the other's tools (not git's).
 - **Guard holes closed on 2026-12-07** (found while reviewing that sandbox): docker global flags passing for the
   command (`docker -l info run …`; only `--debug` and `--log-level` are allowed before it), container `inspect` and
   `logs` (they show the stack's `.env` values), `gh api` short-flag groups (`-iXDELETE`, `-ftitle=x`), `gh auth
@@ -315,10 +375,32 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   agent's own saved outputs are readable with the Read tool only, one exact file (the folder also holds the main
   session's outputs: no `cat`, Grep or listing). No longer refused: `git log -S'/Users/…'`, `rg -A 2 '~/…'`, jq
   filters that mention `env` as a string or key, and `ps -ef` (`-e` is `-A` on macOS; `-E` prints environments).
+- **Round 5 (2026-12-10):** Read, Grep and Glob took `/System/Volumes/Data/../Data/Users/…` (the guard mapped the
+  data volume's spelling before resolving, so `..` climbed from `/`) and `/.nofollow/…`, `/.resolve/<n>/…` (Claude
+  Code's Read refused those two itself): now `..`, hidden top folders and `/System/Volumes/…` are refused, and the
+  spelling is mapped only after resolving.
+- **Round 6 (2026-12-10):** a space or tab in front of a path got Read, Grep and Glob past every check (Claude Code
+  trims it; the guard saw a relative path in the repo), `--fetch` could be steered by the branch's pnpm settings
+  (`mergeGitBranchLockfiles` and an unchecked `pnpm-lock.<name>.yaml`, `${VAR-…}` spellings of setting names), and a
+  lockfile comment could hide a source. Rounds 2 to 6 each found another way the text check and what Claude Code or
+  pnpm reads differ, so the cause went: the agents lost Grep and Glob and Read opens only their saved outputs (above),
+  and the fetch reads only the checked lockfile. The cloud checker's guard also refuses spaces around a path and
+  control characters. The tests' Postgres sets `dynamic_shared_memory_type=mmap` at initdb too (initdb had picked
+  System V, which runs out with a few servers at once in the sandbox).
+- **Round 7 (2026-12-10):** a YAML explicit key spread over two lines (`{? resolution` then `:{type: git, …}`) in a
+  snapshot without a packages entry got past the lockfile check, and pnpm read it as a git source. Rounds 4 to 7 each
+  found such a spelling, so the fetch's network went instead: it reaches only the registry proxy (above), and the
+  lockfile check refuses explicit keys too. The agents are told not to run commands in the background (the output
+  lands outside the sandbox) but to send long output to a file in the run's home.
+- **Round 8 (2026-12-10):** no High or Medium findings. Hardened: every review-user process is stopped again right
+  before the registry proxy starts (it accepts any local caller while it runs), and the install starts only once the
+  proxy has exited; either side of a tunnel closing closes the other; `prepare` also warns when the proxy differs
+  from origin/main; zsh's heredoc temp files go to the run's home (`TMPPREFIX`). `node --input-type=module -e` stays
+  refused (plain `node -e` works).
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
   itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
-  the agent runs, and spellings no round has found yet. Until that PR, treat the review agents as able to read what
-  you can.
+  the agent runs, and spellings no round has found yet. Since 2026-12-09 that sandbox holds them for Bash; since
+  round 6 the Read tool opens only the agent's own saved outputs, and Grep and Glob are refused.
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.
