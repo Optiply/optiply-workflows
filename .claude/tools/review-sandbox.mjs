@@ -296,9 +296,13 @@ export const quote = (text) => `'${text.replace(/'/g, `'\\''`)}'`
 export function startDir(cwd, { run, checkouts = [REPO] }) {
   const { wt } = layout(run)
   if (typeof cwd !== 'string' || !cwd.startsWith('/')) return wt
-  const path = posix.normalize(cwd).replace(/^\/(tmp|var|etc)(?=\/|$)/, '/private/$1')
+  // macOS's /tmp, /var and /etc are links into /private: both spellings name the same place. The run is written the
+  // same way before comparing (on Linux, where the tests also run, it really is under /tmp).
+  const norm = (p) => posix.normalize(p).replace(/^\/(tmp|var|etc)(?=\/|$)/, '/private/$1')
+  const path = norm(cwd)
   const inside = (p, base) => p === base || p.startsWith(`${base}/`)
-  if (inside(path, run)) return path
+  const runNorm = norm(run)
+  if (inside(path, runNorm)) return run + path.slice(runNorm.length)
   // The longest match first: a worktree inside the main checkout is its own checkout.
   for (const c of [...checkouts].sort((a, b) => b.length - a.length))
     if (inside(path, c)) return wt + path.slice(c.length)
