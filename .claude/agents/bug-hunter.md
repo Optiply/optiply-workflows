@@ -36,7 +36,10 @@ report them with enough detail to reproduce. You do not fix anything.
 - **Read the copy through Bash:** `cat -n`, `sed -n '10,80p'`, `git grep -n` (tracked files only), `git show`,
   `git diff`; `rg` isn't installed in the sandbox. Search with `git grep -n` or `find`. The Read tool runs outside the
   sandbox, so it opens only your own saved tool outputs (the exact path Claude Code gives you when an output is too
-  long); everything else, the main checkout included, you read through Bash.
+  long); everything else, the main checkout included, you read through Bash. Don't run commands in the background
+  (`run_in_background`): their output goes to a file outside the sandbox that you can't read. For a long run, send the
+  output to a file in the run's home folder, by its literal path (the copy's path with `home` for `wt`:
+  `… > /private/tmp/ow-review-<uid>/run-<id>/home/test.log 2>&1`), and read it there with Bash.
 - **No network:** `gh`, `curl`, `pnpm audit`/`outdated`/`view`, `git fetch` and `docker` are refused. If you need
   their output, say so in the report; the main session runs them and puts the output in your prompt.
 - **A guard checks each call first.** `.claude/hooks/review-agent-guard.mjs` runs before each of your Bash and Read

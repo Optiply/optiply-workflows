@@ -300,12 +300,17 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   cache, and installs its dependencies there, offline, from its own pnpm store in `/private/var/ow-review` (the
   branch's `.pnpmfile.cjs` and install scripts run as `_owreview`, boxed in). `--fetch` fills that store with
   origin/main's pnpm in a sandbox of its own, in a folder that holds only the commit's lockfile, as checked, and a
-  bare `package.json`: it never reads the branch's settings, `.npmrc`, pnpmfile or other lockfiles (HTTPS out, the
-  npm registry named on the command line, branch lockfiles off, no scripts, no self-managed pnpm version; it reads
-  its folder, pnpm and the store, and writes the store). The lockfile is refused unless it is the plain form pnpm
-  writes: a 9.0 lockfile, no comments, escapes, anchors, tags, other line breaks or indentation but spaces, bare
-  top-level keys, each package only the fields pnpm writes for a registry package with one registry integrity as its
-  resolution, and no `resolution` or `tarball` key anywhere else (so no tarball, git or folder dependencies). The
+  bare `package.json`: it never reads the branch's settings, `.npmrc`, pnpmfile or other lockfiles (the npm registry
+  named on the command line, branch lockfiles off, no scripts, no self-managed pnpm version; it reads its folder, pnpm
+  and the store, and writes the store). Its only way out is `.claude/tools/registry-proxy.mjs`, which `prepare` runs
+  as you for the fetch: an HTTPS proxy on localhost that tunnels to `registry.npmjs.org:443` and refuses any other
+  host, port or plain HTTP; the fetch's sandbox has no DNS and may reach only that port. So whatever a lockfile
+  names, pnpm can download only from the registry (TLS end to end, each package checked against its integrity). As a
+  second layer, the lockfile is refused unless it is the plain form pnpm writes: a 9.0 lockfile, no comments,
+  escapes, anchors, tags, explicit keys (`?`), lines starting with `:`, other line breaks or indentation but spaces,
+  bare top-level keys, each package only the fields pnpm writes for a registry package with one registry integrity as
+  its resolution, and no `resolution` or `tarball` key anywhere else (a dependency named exactly `tarball` or
+  `resolution` is refused too). The
   install then runs every build from an empty `node_modules`, and a copy with a build still pending is never marked
   ready. Every `prepare` and `remove` first stops all of `_owreview`'s processes
   (each one frozen by pid until no new one appears, so a chain that keeps forking can't outrun it, then `kill -9 -1`
@@ -382,6 +387,11 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   and the fetch reads only the checked lockfile. The cloud checker's guard also refuses spaces around a path and
   control characters. The tests' Postgres sets `dynamic_shared_memory_type=mmap` at initdb too (initdb had picked
   System V, which runs out with a few servers at once in the sandbox).
+- **Round 7 (2026-12-10):** a YAML explicit key spread over two lines (`{? resolution` then `:{type: git, …}`) in a
+  snapshot without a packages entry got past the lockfile check, and pnpm read it as a git source. Rounds 4 to 7 each
+  found such a spelling, so the fetch's network went instead: it reaches only the registry proxy (above), and the
+  lockfile check refuses explicit keys too. The agents are told not to run commands in the background (the output
+  lands outside the sandbox) but to send long output to a file in the run's home.
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS

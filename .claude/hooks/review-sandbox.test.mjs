@@ -16,11 +16,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { createServer } from 'node:net'
+import { createServer, connect as netConnect } from 'node:net'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { REGISTRY, startProxy } from '../tools/registry-proxy.mjs'
 import {
   environment,
   fetchProblem,
@@ -77,9 +78,13 @@ test('the profile denies by default and allows only the listed places', () => {
   assert.doesNotMatch(p, /pnpm-store|\*:443|DNSConfiguration/)
   const install = profile({ run, mode: 'install', store: '/x/store' })
   assert.match(install, /\(subpath "\/x\/store\/v10\/projects"\)/)
-  const fetch = profile({ run, mode: 'fetch', store: '/x/store' })
-  assert.match(fetch, /\(remote ip "\*:443"\)/)
-  assert.doesNotMatch(fetch, /localhost/)
+  const fetch = profile({ run, mode: 'fetch', store: '/x/store', proxyPort: 41234 })
+  // The network: the registry proxy's port only (no DNS, no other address or port).
+  assert.deepEqual(
+    fetch.split('\n').filter((l) => /network|mDNSResponder|DNSConfiguration/.test(l)),
+    ['(allow network-outbound (remote ip "localhost:41234"))'],
+  )
+  assert.throws(() => profile({ run, mode: 'fetch' }), /proxy/)
   assert.ok(fetch.includes(`(allow file-write* (subpath "/x/store") (subpath "${run}/fetch"))`))
   assert.equal(fetch.match(/file-write\*/g).length, 2)
   // It reads its own folder, pnpm and the store: never the copy (the branch's settings and other lockfiles).
@@ -215,9 +220,58 @@ test('--fetch: the lockfile is read as pnpm writes it, every other layout is ref
     'a tab before a field': `${head}packages:\n  a@1.0.0:\n\t  resolution: ${tgz}\n`,
     'an NBSP before a field': `${head}packages:\n  a@1.0.0:\n   \u00a0resolution: {integrity: sha512-AAAA==}\n`,
     'a resolution in a snapshot': `${head}packages:\n${a}snapshots:\n  evil@1.0.0:\n    resolution: ${tgz}\n`,
+    // round 7: an explicit key whose `:` is on the next line, in a snapshot without a packages entry
+    'an explicit key': `${head}packages:\n${a}snapshots:\n  'evil@git+https://e.x/x.git#0123': {? resolution\n    :{type: git, repo: 'https://e.x/x.git', commit: '0123'}}\n`,
+    'an explicit key, spaced': `${head}packages:\n${a}snapshots:\n  evil@1.0.0: {x: 1, ?  tarball\n    : https://e.x/x.tgz}\n`,
     'a source in a deprecation note': `${head}packages:\n  a@1.0.0:\n    resolution: {integrity: sha512-AAAA==}\n    deprecated: x\n      resolution: ${tgz}\n`,
   }))
     assert.ok(fp(lockfile), name)
+})
+
+test('the registry proxy tunnels to the registry only: other hosts, ports and plain HTTP are refused', async () => {
+  // A local server stands in for the registry (no network in the tests).
+  const upstream = createServer((socket) => socket.end('registry\n'))
+  await new Promise((ok) => upstream.listen(0, '127.0.0.1', ok))
+  const proxy = await startProxy({ upstream: { host: '127.0.0.1', port: upstream.address().port } })
+  const port = proxy.address().port
+  const ask = (request) =>
+    new Promise((ok, fail) => {
+      const socket = netConnect(port, '127.0.0.1', () => socket.write(request))
+      let out = ''
+      socket.on('data', (d) => {
+        out += d
+      })
+      socket.on('end', () => ok(out))
+      socket.on('error', fail)
+    })
+  try {
+    assert.equal(REGISTRY, 'registry.npmjs.org:443')
+    const through = await ask(
+      'CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n',
+    )
+    assert.match(through, /^HTTP\/1\.1 200 [\s\S]*registry\n$/)
+    for (const target of [
+      'evil.example:443',
+      'registry.npmjs.org:80',
+      'registry.npmjs.org:4430',
+      'REGISTRY.npmjs.org:443',
+      'registry.npmjs.org.evil.example:443',
+      '127.0.0.1:443',
+      'registry.npmjs.org',
+    ])
+      assert.match(
+        await ask(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`),
+        /^HTTP\/1\.1 403/,
+        target,
+      )
+    assert.match(
+      await ask('GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n'),
+      /^HTTP\/1\.1 403/,
+    )
+  } finally {
+    proxy.close()
+    upstream.close()
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------------

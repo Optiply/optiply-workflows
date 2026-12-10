@@ -21,8 +21,9 @@
 //
 // The copy belongs to _owreview: it clones it, in the sandbox, from a git bundle of the commit and origin/main (it
 // never reads the main checkout or its .git), and installs its dependencies there, offline, from its own pnpm store
-// (in its home; `--fetch` fills it from the registry with origin/main's pnpm, in a sandbox of its own: HTTPS out,
-// writes only to the store). So the branch's .pnpmfile.cjs and install scripts run as _owreview, boxed in.
+// (in its home; `--fetch` fills it from the registry with origin/main's pnpm, in a sandbox of its own that reaches
+// only the npm registry, through registry-proxy.mjs, reads only the checked lockfile and writes only the store). So
+// the branch's .pnpmfile.cjs and install scripts run as _owreview, boxed in.
 //
 // Each `prepare` makes a new run folder with a random name, after stopping every _owreview process: a process left
 // running by an earlier run (nothing stops a sandboxed command from leaving one) is gone, and its profile allowed only
@@ -36,7 +37,7 @@
 //
 // Test: node --test .claude/hooks/review-sandbox.test.mjs
 
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -163,12 +164,12 @@ const SYSTEM_READS = [
  * The Seatbelt profile. `mode`:
  * - 'agent': the agents' commands (reads the run; writes its home and the copy's build output; localhost);
  * - 'install': + reading the pnpm store and writing its projects/ list;
- * - 'fetch': its own folder (the checked lockfile alone), pnpm and the store, the registry over HTTPS; nothing on
- *   localhost;
+ * - 'fetch': its own folder (the checked lockfile alone), pnpm and the store; the network only to the registry
+ *   proxy's port on localhost (`proxyPort`), no DNS;
  * - 'own': the run's own folders, whole (the clone, and their removal); no network;
  * - 'check': the system only (is the sandbox there); 'ipc': + System V shared memory (deleting leftovers).
  */
-export function profile({ run = null, mode = 'agent', store = STORE }) {
+export function profile({ run = null, mode = 'agent', store = STORE, proxyPort = null }) {
   const lines = [
     '(version 1)',
     '(deny default)',
@@ -191,13 +192,15 @@ export function profile({ run = null, mode = 'agent', store = STORE }) {
   if (!run) throw new Error('a profile needs its run folder')
   const l = layout(run)
   if (mode === 'fetch') {
+    if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535)
+      throw new Error("the fetch profile needs the registry proxy's port")
     lines.push(
       // Its own folder (the checked lockfile alone), origin/main's pnpm and the store: never the copy.
       `  (subpath ${sb(l.fetch)}) (subpath ${sb(l.corepack)}) (subpath ${sb(store)}))`,
       `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(l.fetch)}))`,
-      // The registry: DNS and HTTPS. Nothing on localhost.
-      '(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
-      '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:443"))',
+      // The registry, through the proxy only (it tunnels to registry.npmjs.org:443 and nowhere else): no DNS, no
+      // other address or port.
+      `(allow network-outbound (remote ip "localhost:${proxyPort}"))`,
     )
     return lines.join('\n')
   }
@@ -607,8 +610,11 @@ function reviewFilesChanged() {
   return r.status === 0 ? r.stdout.trim().split('\n').filter(Boolean) : files
 }
 
-/** YAML that can hide what a line seems to say: escapes, anchors and aliases, tags, merges, explicit keys, documents. */
-const NOT_PLAIN = /\\|(^|[\s:,[{-])[&*!][^\s]|<<|^\s*[?:](\s|$)|^---|^\.\.\.|^%/m
+/**
+ * YAML that can hide what a line seems to say: escapes, anchors and aliases, tags, merges, explicit keys (`? key`
+ * anywhere, its `:` on a later line), a line that starts with `:`, several documents, directives.
+ */
+const NOT_PLAIN = /\\|(^|[\s:,[{-])[&*!][^\s]|<<|(^|[\s,[{])\?(\s|$)|^\s*:|^---|^\.\.\.|^%/m
 
 /** A registry package's resolution, as pnpm writes it. */
 const REGISTRY_RESOLUTION = /^ {4}resolution: \{integrity: sha(512|1)-[A-Za-z0-9+/]+=*\}$/
@@ -715,7 +721,38 @@ export function fetchProblem({ lockfile }) {
   return why ? `pnpm-lock.yaml ${why}` : null
 }
 
-function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
+/** registry-proxy.mjs, started as the user for one fetch: resolves to { port, stop }. */
+function startRegistryProxy() {
+  const child = spawn(NODE, [`${REPO}/.claude/tools/registry-proxy.mjs`], {
+    cwd: '/',
+    env: { PATH: '/usr/bin:/bin' },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  const stop = () => {
+    child.stdin.end()
+    child.kill()
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      stop()
+      reject(new Error("the registry proxy didn't start"))
+    }, 10_000)
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+      const m = /^(\d+)\n/.exec(out)
+      if (!m) return
+      clearTimeout(timer)
+      resolve({ port: Number(m[1]), stop })
+    })
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      reject(new Error(`the registry proxy exited (${code})`))
+    })
+  })
+}
+
+async function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   if (!existsSync(SANDBOX_EXEC)) throw new Error(`${SANDBOX_EXEC} is missing (macOS only)`)
   // The shim and the fetch run this node as the review user, in the sandbox: it must be a system install.
   if (!/^\/usr\/(local\/)?bin\/node$/.test(NODE))
@@ -799,17 +836,33 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     '--config.manage-package-manager-versions=false'
   if (fetch) {
     // Missing packages from the registry, into the store: origin/main's pnpm (not the branch's) in a sandbox of its
-    // own (HTTPS out; reads its folder, pnpm and the store; writes the store and its folder), with the checked
-    // lockfile alone, the registry named, no pnpmfile, no scripts and no branch lockfiles merged in. It never sees the
-    // copy, so the install below runs every build from an empty node_modules.
-    inSandbox(
-      profile({ run: runDir, mode: 'fetch' }),
-      { HOME: l.fetch, TMPDIR: `${l.fetch}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
-      `cd ${quote(l.project)} && ${quote(NODE)} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ` +
-        '--config.registry=https://registry.npmjs.org/ --config.merge-git-branch-lockfiles=false ' +
-        `--config.git-branch-lockfile=false ${pnpmFlags}`,
-      'the fetch (in its sandbox)',
-    )
+    // own (reads its folder, pnpm and the store; writes the store and its folder), with the checked lockfile alone,
+    // no pnpmfile, no scripts and no branch lockfiles merged in. Its only way out is the registry proxy (registry.
+    // npmjs.org:443 and nothing else), so no lockfile spelling can make it download from anywhere else. It never sees
+    // the copy, so the install below runs every build from an empty node_modules.
+    const proxy = await startRegistryProxy()
+    try {
+      const url = `http://127.0.0.1:${proxy.port}`
+      inSandbox(
+        profile({ run: runDir, mode: 'fetch', proxyPort: proxy.port }),
+        {
+          HOME: l.fetch,
+          TMPDIR: `${l.fetch}/`,
+          PATH: '/usr/local/bin:/usr/bin:/bin',
+          HTTPS_PROXY: url,
+          https_proxy: url,
+          HTTP_PROXY: url,
+          http_proxy: url,
+        },
+        `cd ${quote(l.project)} && ${quote(NODE)} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ` +
+          '--config.registry=https://registry.npmjs.org/ --config.merge-git-branch-lockfiles=false ' +
+          `--config.git-branch-lockfile=false --config.https-proxy=${url} --config.proxy=${url} ` +
+          `--config.noproxy= ${pnpmFlags}`,
+        'the fetch (in its sandbox)',
+      )
+    } finally {
+      proxy.stop()
+    }
   }
   // The install, in the sandbox: offline, the store readable, its projects/ list writable. Then no build may be
   // pending (embedded Postgres, re2, isolated-vm, esbuild): a copy without them fails its tests for nothing.
@@ -857,7 +910,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
   const ref = args.find((a) => !a.startsWith('--')) ?? 'HEAD'
   try {
     if (cmd === 'prepare') {
-      const { sha, wt, changed } = prepare(ref, { fetch: args.includes('--fetch') })
+      const { sha, wt, changed } = await prepare(ref, { fetch: args.includes('--fetch') })
       console.log(`Review copy of ${ref} (${sha.slice(0, 12)}) ready in ${wt}.`)
       if (changed.length)
         console.log(
