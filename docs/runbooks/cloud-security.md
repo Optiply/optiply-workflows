@@ -392,6 +392,11 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   found such a spelling, so the fetch's network went instead: it reaches only the registry proxy (above), and the
   lockfile check refuses explicit keys too. The agents are told not to run commands in the background (the output
   lands outside the sandbox) but to send long output to a file in the run's home.
+- **Round 8 (2026-12-10):** no High or Medium findings. Hardened: every review-user process is stopped again right
+  before the registry proxy starts (it accepts any local caller while it runs), and the install starts only once the
+  proxy has exited; either side of a tunnel closing closes the other; `prepare` also warns when the proxy differs
+  from origin/main; zsh's heredoc temp files go to the run's home (`TMPPREFIX`). `node --input-type=module -e` stays
+  refused (plain `node -e` works).
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS

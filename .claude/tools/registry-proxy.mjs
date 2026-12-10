@@ -42,7 +42,9 @@ export function startProxy({ allow = REGISTRY, upstream = { host: 'registry.npmj
       socket.pipe(up)
     })
     up.setTimeout(120_000, () => up.destroy())
+    // Either side closing (an error, the idle timeout, the client leaving) closes the other.
     up.on('error', () => socket.destroy())
+    up.on('close', () => socket.destroy())
     socket.on('close', () => up.destroy())
   })
   server.on('clientError', (_error, socket) => socket.destroy())

@@ -259,6 +259,8 @@ export function environment({ run }) {
     [MARK]: posix.basename(run),
     HOME: l.home,
     TMPDIR: `${l.tmp}/`,
+    // zsh's heredoc temp files (its default, /tmp/zsh, is outside what the sandbox writes).
+    TMPPREFIX: `${l.tmp}/zsh`,
     USER: REVIEW_USER,
     LOGNAME: REVIEW_USER,
     SHELL: '/bin/zsh',
@@ -602,7 +604,12 @@ function stagePnpm(version, corepack) {
 
 /** The review files that differ between this checkout and origin/main (the agents run under this checkout's). */
 function reviewFilesChanged() {
-  const files = ['.claude/hooks/review-agent-guard.mjs', '.claude/tools/review-sandbox.mjs', '.claude/agents']
+  const files = [
+    '.claude/hooks/review-agent-guard.mjs',
+    '.claude/tools/review-sandbox.mjs',
+    '.claude/tools/registry-proxy.mjs',
+    '.claude/agents',
+  ]
   const r = spawnSync('git', ['diff', '--name-only', 'origin/main', '--', ...files], {
     cwd: REPO,
     encoding: 'utf8',
@@ -728,9 +735,13 @@ function startRegistryProxy() {
     env: { PATH: '/usr/bin:/bin' },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
+  const exited = new Promise((done) => child.once('exit', done))
+  child.once('error', () => {})
+  // Stops it and resolves once it has exited (the install, which runs the branch's scripts, starts only then).
   const stop = () => {
     child.stdin.end()
     child.kill()
+    return exited
   }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -840,6 +851,10 @@ async function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     // no pnpmfile, no scripts and no branch lockfiles merged in. Its only way out is the registry proxy (registry.
     // npmjs.org:443 and nothing else), so no lockfile spelling can make it download from anywhere else. It never sees
     // the copy, so the install below runs every build from an empty node_modules.
+    // Nothing of the review user's may be running while the proxy is up: it would be a way out to the registry.
+    killLeftovers()
+    if (reviewPids().length)
+      throw new Error(`${REVIEW_USER} processes are still running: the fetch can't start`)
     const proxy = await startRegistryProxy()
     try {
       const url = `http://127.0.0.1:${proxy.port}`
@@ -861,7 +876,7 @@ async function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
         'the fetch (in its sandbox)',
       )
     } finally {
-      proxy.stop()
+      await proxy.stop()
     }
   }
   // The install, in the sandbox: offline, the store readable, its projects/ list writable. Then no build may be

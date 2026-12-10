@@ -110,6 +110,7 @@ test('a clean environment: the mark, the run home, git without outside settings,
   const env = environment({ run })
   assert.equal(env[MARK], 'run-0123456789abcdef')
   assert.equal(env.HOME, `${run}/home`)
+  assert.equal(env.TMPPREFIX, `${run}/home/tmp/zsh`)
   assert.equal(env.USER, REVIEW_USER)
   assert.equal(env.COREPACK_HOME, `${run}/corepack`)
   assert.equal(env.COREPACK_ENABLE_NETWORK, '0')
@@ -230,16 +231,26 @@ test('--fetch: the lockfile is read as pnpm writes it, every other layout is ref
 
 test('the registry proxy tunnels to the registry only: other hosts, ports and plain HTTP are refused', async () => {
   // A local server stands in for the registry (no network in the tests).
-  const upstream = createServer((socket) => socket.end('registry\n'))
+  // It greets, then echoes what the client sends through the tunnel (both directions are checked).
+  const upstream = createServer((socket) => {
+    socket.write('registry\n')
+    socket.on('data', (d) => socket.end(`echo:${d}`))
+  })
   await new Promise((ok) => upstream.listen(0, '127.0.0.1', ok))
   const proxy = await startProxy({ upstream: { host: '127.0.0.1', port: upstream.address().port } })
   const port = proxy.address().port
-  const ask = (request) =>
+  const ask = (request, after = '') =>
     new Promise((ok, fail) => {
       const socket = netConnect(port, '127.0.0.1', () => socket.write(request))
       let out = ''
+      let sent = false
       socket.on('data', (d) => {
         out += d
+        // Once the tunnel is up (the greeting has come back), bytes for the registry.
+        if (after && !sent && out.includes('registry\n')) {
+          sent = true
+          socket.write(after)
+        }
       })
       socket.on('end', () => ok(out))
       socket.on('error', fail)
@@ -248,8 +259,9 @@ test('the registry proxy tunnels to the registry only: other hosts, ports and pl
     assert.equal(REGISTRY, 'registry.npmjs.org:443')
     const through = await ask(
       'CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n',
+      'hello',
     )
-    assert.match(through, /^HTTP\/1\.1 200 [\s\S]*registry\n$/)
+    assert.match(through, /^HTTP\/1\.1 200 [\s\S]*registry\necho:hello$/)
     for (const target of [
       'evil.example:443',
       'registry.npmjs.org:80',
@@ -394,6 +406,8 @@ test('in the sandbox: the review user, the copy, its home, build output, git and
   // A command keeps its quotes, line breaks, $ and backslashes.
   const tricky = `it's "a" $HOME \\n \`x\`\nline 2`
   assert.equal(runs(`printf '%s' ${quote(tricky)}`).out, tricky)
+  // A heredoc (zsh writes its temp file under TMPPREFIX, in the run's home).
+  assert.deepEqual(runs("cat <<'EOF'\nfrom a heredoc\nEOF"), { ok: true, out: 'from a heredoc\n' })
   // localhost: the tests' servers.
   assert.ok(
     runs(
