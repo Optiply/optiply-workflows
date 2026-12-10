@@ -10,7 +10,6 @@
 // space (/tmp, /private/tmp, /private/var/folders, $TMPDIR). Secrets (.env files, keys, the Retool exports) can't be
 // read, and in the home folder only this repo can be read at all (an allow-list: paths are resolved first, so a parent
 // folder, a glob, ~user, ../, // or a symlink can't reach the rest); `cd` only goes into the repo or the scratch space.
-// Read, Grep and Glob are checked for the same secrets (a glob that could match a .env name is refused).
 //
 // The shell is zsh. Shapes it reads differently from this tokenizer are refused rather than modelled (five review
 // rounds kept finding new ones): an argument whose value the shell decides ($x, ${x:-…}, $( ), backticks; only echo
@@ -27,18 +26,17 @@
 // review, and the agents can't run anything else; the guard and the sandbox are the check. Commands that need the
 // network (gh, curl, pnpm audit, git fetch, docker) are refused here with that reason: the main session runs them. No
 // sandbox (not macOS) or no prepared review copy: Bash is blocked. Read, Grep and Glob run outside the sandbox (Claude
-// Code runs them, as the user), so they may not open anything in the review folder, where sandboxed code writes (a
-// link swapped in after this check would be followed), nor search a folder that holds it: the agents read the copy
-// through Bash.
+// Code runs them, as the user, and reads a path its own way), so Grep and Glob are refused and Read opens only the
+// agent's own saved tool outputs, one exact file: the agents read and search the copy through Bash.
 // Exit 2 blocks the call; stderr is the reason the agent sees.
 //
 // Test: node --test .claude/hooks/review-agent-guard.test.mjs
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REVIEW_ROOT, sandboxed } from '../tools/review-sandbox.mjs'
+import { sandboxed } from '../tools/review-sandbox.mjs'
 
 // ---------------------------------------------------------------------------------------------------------------------
 // A small shell tokenizer: words with quotes removed, redirections, and the operators between commands.
@@ -471,6 +469,8 @@ const REAL_HOME = real(HOME)
 let CWD = process.cwd()
 /** This session's folder under ~/.claude/projects (its saved tool outputs may be read), from the hook input. */
 let SESSION_DIR = null
+/** The session's folder as Claude Code spells it (transcript_path). */
+let SESSION_RAW = null
 
 /** Folders a `cd` earlier in the same command may have moved to: relative words are checked against these too. */
 let CD_TARGETS = []
@@ -1626,39 +1626,24 @@ function globMatchesEnv(glob) {
 
 /**
  * True when `value` is one of this session's saved tool outputs (Claude Code stores large outputs there and tells the
- * agent to Read them): an exact plain file, for the Read tool only. The folder also holds the main session's outputs,
- * so no listing, search or glob.
+ * agent to Read them): one exact, existing plain file in the session's tool-results folder, spelled exactly as that
+ * folder is (plain ASCII path characters, no whitespace, `.` or `..`: nothing Claude Code would read differently),
+ * reached without links. The folder also holds the main session's outputs, so no listing, search or glob.
  */
 function savedOutput(value) {
-  if (!SESSION_DIR || !value.startsWith('/') || /[*?[]/.test(value)) return false
-  const path = absolute(value)
-  if (!path || posix.dirname(path).toLowerCase() !== `${SESSION_DIR}/tool-results`.toLowerCase()) return false
+  if (!SESSION_RAW || typeof value !== 'string') return false
+  if (!/^(\/[A-Za-z0-9._@+-]+)+$/.test(value) || value.split('/').some((p) => p === '.' || p === '..'))
+    return false
+  const folder = posix.dirname(value)
+  if (folder !== `${SESSION_RAW}/tool-results` && folder !== `${SESSION_DIR}/tool-results`) return false
   try {
-    return statSync(path).isFile()
+    return (
+      lstatSync(value).isFile() &&
+      realpathSync.native(value) === `${realpathSync.native(folder)}/${posix.basename(value)}`
+    )
   } catch {
     return false
   }
-}
-
-/** Read, Grep and Glob: no secrets. */
-export function checkPath(tool, input) {
-  const values =
-    tool === 'Read' ? [input.file_path] : [input.path, tool === 'Glob' ? input.pattern : input.glob]
-  for (const value of values) {
-    if (!value) continue
-    if (tool === 'Read') {
-      if (savedOutput(value)) continue
-      const s = secret(value)
-      if (s) return s
-      continue
-    }
-    // The path and file glob, like Read's path (the search pattern itself may name .env). A glob also must not be able
-    // to match a .env file: ripgrep's -g overrides its skipping of hidden files.
-    const s = secret(value)
-    if (s) return s
-    if (value !== input.path && globMatchesEnv(value)) return 'a glob that could match .env files'
-  }
-  return null
 }
 
 export function decide(event) {
@@ -1668,70 +1653,21 @@ export function decide(event) {
   // The session's folder: …/<project>/<session>.jsonl, or …/<project>/<session>/subagents/agent-….jsonl for an agent.
   const transcript = typeof event.transcript_path === 'string' ? event.transcript_path : ''
   const m = /^(\/.+\/\.claude\/projects\/[^/]+\/[^/]+?)(\.jsonl|\/subagents\/[^/]+\.jsonl)$/.exec(transcript)
-  SESSION_DIR = m && !m[1].includes('/../') ? real(m[1]) : null
+  SESSION_RAW = m && !m[1].includes('/../') ? m[1] : null
+  SESSION_DIR = SESSION_RAW ? real(SESSION_RAW) : null
   if (event.tool_name === 'Bash') {
     const command = String(input.command ?? '')
     return check(command) ?? needsNetwork(command)
   }
-  if (['Read', 'Grep', 'Glob'].includes(event.tool_name))
-    return (
-      oddPath(event.tool_name, input) ??
-      reviewFolder(event.tool_name, input) ??
-      checkPath(event.tool_name, input)
-    )
-  return null
-}
-
-/**
- * Read, Grep and Glob take plain paths only, as the checks place a path by its text: no `..` (after a spelling the
- * checks map, such as /System/Volumes/Data/.., it climbs from somewhere else than the text says), no hidden top
- * folder (/.vol, /.nofollow, /.resolve and the like: the kernel's own ways in, which realpath doesn't map back) and
- * no other volume's path (/System/Volumes/…, the data volume's own spelling included).
- */
-function oddPath(tool, input) {
-  for (const value of [input.file_path, input.path, tool === 'Glob' ? input.pattern : input.glob]) {
-    if (typeof value !== 'string' || !value) continue
-    if (value.split('/').includes('..')) return `${tool} with .. in its path (${value}): use the plain path`
-    const p = posix.normalize(value.replace(/^~(?=\/|$)/, HOME))
-    if (/^\/+\./.test(p)) return `${tool} on a hidden top folder's path (${value}): use the plain path`
-    if (/^\/+system\/+volumes(\/|$)/i.test(p))
-      return `${tool} on another volume's path (${value}): use the plain path`
-  }
-  return null
-}
-
-/** The review folder, both spellings (/tmp is /private/tmp). */
-const REVIEW_ROOTS = [REVIEW_ROOT, REVIEW_ROOT.replace(/^\/private/, '')]
-
-/**
- * Read, Grep and Glob may not open the review folder (sandboxed code writes there; links would be followed), and Grep
- * and Glob may not search a folder that holds it (they recurse). A glob counts from its fixed start (before the first
- * wildcard), resolved against the path it searches.
- */
-function reviewFolder(tool, input) {
-  const reason = `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, git grep -n, git show)`
-  const reaches = (p, recursive) =>
-    p &&
-    REVIEW_ROOTS.some((root) => inside(p, root) || (recursive && inside(root, p.replace(/\/+$/, '') || '/')))
-  if (tool === 'Read') return reaches(absolute(String(input.file_path ?? '')), false) ? reason : null
-  const base = typeof input.path === 'string' && input.path ? absolute(input.path) : CWD
-  if (reaches(base ?? posix.resolve(CWD, String(input.path)), true)) return reason
-  const pattern = tool === 'Glob' ? input.pattern : input.glob
-  if (typeof pattern === 'string' && pattern) {
-    // A brace group can hold a path of its own ({../../x,y}/**): one with a / or .. in it is refused.
-    if (/\{[^}]*(\/|\.\.)/.test(pattern))
-      return `${tool} with a path in a {…} group (it could reach the review folder): name the folder in path`
-    // The fixed start of the glob: the folders before the first wildcard (or brace).
-    const fixed = pattern.split('/').slice(
-      0,
-      pattern.split('/').findIndex((part) => /[*?[{]/.test(part)),
-    )
-    const start = fixed.length ? fixed.join('/') || '/' : '.'
-    const p =
-      absolute(/^[/~]/.test(start) ? start : posix.join(base ?? CWD, start)) ??
-      posix.resolve(base ?? CWD, start)
-    if (reaches(p, true)) return reason
-  }
+  // Read, Grep and Glob run as you, outside the sandbox, and decide from a path's text, which Claude Code may read
+  // differently (trimmed, another volume's spelling, a link planted in the copy): every review round found one more.
+  // The agents read and search the copy with Bash, in the sandbox; Read opens only their own saved outputs.
+  if (event.tool_name === 'Grep' || event.tool_name === 'Glob')
+    return `${event.tool_name} isn't for the review agents (it runs outside the sandbox): search the copy with Bash (git grep -n, find)`
+  if (event.tool_name === 'Read')
+    return savedOutput(input.file_path)
+      ? null
+      : 'Read opens only your own saved tool outputs (it runs outside the sandbox): read the copy with Bash (cat -n, sed -n, git show)'
   return null
 }
 

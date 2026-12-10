@@ -80,12 +80,11 @@ test('the profile denies by default and allows only the listed places', () => {
   const fetch = profile({ run, mode: 'fetch', store: '/x/store' })
   assert.match(fetch, /\(remote ip "\*:443"\)/)
   assert.doesNotMatch(fetch, /localhost/)
-  assert.ok(
-    fetch.includes(
-      `(allow file-write* (subpath "/x/store") (subpath "${run}/fetch") (subpath "${run}/wt/node_modules"))`,
-    ),
-  )
+  assert.ok(fetch.includes(`(allow file-write* (subpath "/x/store") (subpath "${run}/fetch"))`))
   assert.equal(fetch.match(/file-write\*/g).length, 2)
+  // It reads its own folder, pnpm and the store: never the copy (the branch's settings and other lockfiles).
+  assert.ok(fetch.includes(`(subpath "${run}/fetch") (subpath "${run}/corepack") (subpath "/x/store"))`))
+  assert.ok(!fetch.includes(`(subpath "${run}")`) && !fetch.includes(`${run}/wt`))
   // 'own' (the clone, the removal): the review user's folders, whole; no network.
   const own = profile({ run, mode: 'own' })
   assert.ok(
@@ -159,39 +158,27 @@ test('the review folder and its state must be trustworthy, and the install finis
   assert.equal(layout(run).wt, `${run}/wt`)
 })
 
-test('--fetch takes only the plain registry form: escapes, anchors, risky settings and other sources are refused', () => {
+test('--fetch takes only the plain registry form: escapes, anchors and other sources are refused', () => {
   const lock =
     "lockfileVersion: '9.0'\n\npackages:\n\n  csstype@3.2.3:\n    resolution: {integrity: sha512-AbC+/1==}\n"
-  const ok = {
-    npmrc: false,
-    workspace: "packages:\n  - 'apps/*'\n",
-    lockfile: lock,
-    packageJson: '{"name":"x"}',
-  }
-  assert.equal(fetchProblem(ok), null)
+  assert.equal(fetchProblem({ lockfile: lock }), null)
   const res = (r) => lock.replace(/ {4}resolution: .*/, r)
-  for (const [name, change] of Object.entries({
-    npmrc: { npmrc: true },
-    'configDependencies, quoted': { workspace: "'configDependencies':\n  x: 1\n" },
-    'an escaped key': { workspace: '"config\\u0044ependencies":\n  x: 1\n' },
-    'a merge key': { workspace: 'a: &b\n  x: 1\nc:\n  <<: *b\n' },
-    'a tag': { workspace: 'x: !!binary aGk=\n' },
-    'a registry setting': { workspace: 'registry: https://evil.example\n' },
-    "package.json's pnpm settings": { packageJson: '{"pnpm":{"configDependencies":{}}}' },
-    'a block resolution': { lockfile: res('    resolution:\n      tarball: https://evil.example/x.tgz') },
-    'a quoted resolution': { lockfile: res("    'resolution': {tarball: https://evil.example/x.tgz}") },
-    'a tarball beside the integrity': {
-      lockfile: res('    resolution: {integrity: sha512-AA==, tarball: https://e/x}'),
-    },
-    'a git dependency': {
-      lockfile: res('    resolution: {commit: abc, repo: https://github.com/x/y, type: git}'),
-    },
+  for (const [name, lockfile] of Object.entries({
+    'no lockfile': '',
+    'a merge key': `${lock}x: &b\n  y: 1\nz:\n  <<: *b\n`,
+    'a tag': `${lock}x: !!binary aGk=\n`,
+    'an escape': res('    resolution: {integrity: sha512-AA==, "\\u0074arball": x}'),
+    'a block resolution': res('    resolution:\n      tarball: https://evil.example/x.tgz'),
+    'a quoted resolution': res("    'resolution': {tarball: https://evil.example/x.tgz}"),
+    'a tarball beside the integrity': res('    resolution: {integrity: sha512-AA==, tarball: https://e/x}'),
+    'a git dependency': res('    resolution: {commit: abc, repo: https://github.com/x/y, type: git}'),
+    'a directory dependency': res('    resolution: {directory: ../x, type: directory}'),
   }))
-    assert.ok(fetchProblem({ ...ok, ...change }), name)
+    assert.ok(fetchProblem({ lockfile }), name)
 })
 
 test('--fetch: the lockfile is read as pnpm writes it, every other layout is refused (round 5)', () => {
-  const fp = (lockfile) => fetchProblem({ npmrc: false, workspace: '', lockfile, packageJson: '{}' })
+  const fp = (lockfile) => fetchProblem({ lockfile })
   // The repo's own lockfile passes (it is what a --fetch reads).
   assert.equal(fp(readFileSync(join(REPO, 'pnpm-lock.yaml'), 'utf8')), null)
   const head = "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n\n"
@@ -222,6 +209,13 @@ test('--fetch: the lockfile is read as pnpm writes it, every other layout is ref
     'another lockfile version': `lockfileVersion: '6.0'\npackages:\n${a}`,
     'a resolution on lines of its own': `${head}packages:\n  a@1.0.0:\n    resolution:\n      integrity: x\n`,
     'a flow mapping for the fields': `${head}packages:\n  a@1.0.0:\n    {resolution: ${tgz}}\n`,
+    // round 6: a comment that goes on with a quoted value left open, other indentation, a source in snapshots
+    'a comment': `${head}packages:\n${a}snapshots:\n  evil@1.0.0: {x: "\n#", resolution: ${tgz}}\n`,
+    'a plain comment': `${head}# a comment\npackages:\n${a}`,
+    'a tab before a field': `${head}packages:\n  a@1.0.0:\n\t  resolution: ${tgz}\n`,
+    'an NBSP before a field': `${head}packages:\n  a@1.0.0:\n   \u00a0resolution: {integrity: sha512-AAAA==}\n`,
+    'a resolution in a snapshot': `${head}packages:\n${a}snapshots:\n  evil@1.0.0:\n    resolution: ${tgz}\n`,
+    'a source in a deprecation note': `${head}packages:\n  a@1.0.0:\n    resolution: {integrity: sha512-AAAA==}\n    deprecated: x\n      resolution: ${tgz}\n`,
   }))
     assert.ok(fp(lockfile), name)
 })

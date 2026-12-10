@@ -20,7 +20,8 @@ code.
   only after that.
 - **Their Bash runs in an OS sandbox** (`.claude/tools/review-sandbox.mjs`, macOS Seatbelt, deny-by-default, as the
   separate user `_owreview`): a review copy of one commit, no network but localhost, writes only to its build output.
-  Once per Mac, the user runs `sudo .claude/tools/review-user-setup.sh` (the user, its home with its pnpm store, and one
+  Their only other tool is Read, and only for their own saved tool outputs (Grep and Glob are refused): they read
+  everything through Bash. Once per Mac, the user runs `sudo .claude/tools/review-user-setup.sh` (the user, its home with its pnpm store, and one
   sudoers rule; `--remove` undoes it). The main session, around each run:
   1. Keeps the main checkout on `main` unless the branch under review changes the guard, the sandbox or the agents
      (they run under the checked-out ones; `prepare` warns). Closes any tunnel to production and opens none until

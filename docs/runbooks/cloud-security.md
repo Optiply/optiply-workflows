@@ -299,22 +299,25 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   origin/main (it never opens the main checkout or its `.git`), with pnpm copied into the run from your corepack
   cache, and installs its dependencies there, offline, from its own pnpm store in `/private/var/ow-review` (the
   branch's `.pnpmfile.cjs` and install scripts run as `_owreview`, boxed in). `--fetch` fills that store with
-  origin/main's pnpm in a sandbox of its own (HTTPS out, writes only to the store, no `.pnpmfile`, no scripts, no
-  self-managed pnpm version), and is refused when the commit has an `.npmrc`, `configDependencies`, or tarball or git
-  dependencies (it takes only the plain form pnpm writes: a 9.0 lockfile with bare top-level keys, no escapes,
-  anchors, tags or other line breaks, each package only the fields pnpm writes for a registry package with one
-  registry integrity as its resolution, and no other line that names a source). After a fetch the copy's `node_modules` is emptied so the install runs every build, and a copy with a
-  build still pending is never marked ready. Every `prepare` and `remove` first stops all of `_owreview`'s processes
+  origin/main's pnpm in a sandbox of its own, in a folder that holds only the commit's lockfile, as checked, and a
+  bare `package.json`: it never reads the branch's settings, `.npmrc`, pnpmfile or other lockfiles (HTTPS out, the
+  npm registry named on the command line, branch lockfiles off, no scripts, no self-managed pnpm version; it reads
+  its folder, pnpm and the store, and writes the store). The lockfile is refused unless it is the plain form pnpm
+  writes: a 9.0 lockfile, no comments, escapes, anchors, tags, other line breaks or indentation but spaces, bare
+  top-level keys, each package only the fields pnpm writes for a registry package with one registry integrity as its
+  resolution, and no `resolution` or `tarball` key anywhere else (so no tarball, git or folder dependencies). The
+  install then runs every build from an empty `node_modules`, and a copy with a build still pending is never marked
+  ready. Every `prepare` and `remove` first stops all of `_owreview`'s processes
   (each one frozen by pid until no new one appears, so a chain that keeps forking can't outrun it, then `kill -9 -1`
   as that user, repeated until none is left) and deletes its System V shared memory and semaphores (they outlive
   their processes, and 32 segments is the system's limit; the tests' Postgres keeps its dynamic shared memory as a
   file in its data folder, as POSIX memory can't be listed). `_owreview` deletes its own files, undoing the flags,
   modes and ACLs it may have set, item by item and top down when the quick way can't (a locked file in a closed
-  folder). `remove` runs as soon as both reports are in. Read, Grep and Glob (run by Claude Code as you, outside the
-  sandbox) are refused in the review folder and on any folder that holds it (they recurse), so a link swapped in
-  there can't be followed, and on paths with `..`, a hidden top folder (`/.vol`, `/.nofollow`, `/.resolve`) or
-  `/System/Volumes/…` (the kernel's other ways in, which the guard can't place); the agents read the copy through
-  Bash. The main session prepares the copy, runs what needs the network
+  folder). `remove` runs as soon as both reports are in. The agents have Bash and Read only, and Read (run by Claude Code
+  as you, outside the sandbox) opens nothing but the agent's own saved tool outputs: one exact, existing plain file
+  in its session's `tool-results/`, spelled exactly (plain ASCII, no spaces, `.` or `..`), reached without links;
+  Grep and Glob are refused too, should they be given back. The agents read and search the copy, and the main
+  checkout, through Bash. The main session prepares the copy, runs what needs the network
   (`gh`, `pnpm audit`), and before a PR checks the branch is still the prepared commit and the checkout clean
   (`verify`, against the commit the last `remove` took away). Tested with 31 escape attempts as `_owreview`
   (read-only probes, among them reading another process's environment with a `KERN_PROCARGS2` probe that is checked to
@@ -371,10 +374,18 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   data volume's spelling before resolving, so `..` climbed from `/`) and `/.nofollow/…`, `/.resolve/<n>/…` (Claude
   Code's Read refused those two itself): now `..`, hidden top folders and `/System/Volumes/…` are refused, and the
   spelling is mapped only after resolving.
+- **Round 6 (2026-12-10):** a space or tab in front of a path got Read, Grep and Glob past every check (Claude Code
+  trims it; the guard saw a relative path in the repo), `--fetch` could be steered by the branch's pnpm settings
+  (`mergeGitBranchLockfiles` and an unchecked `pnpm-lock.<name>.yaml`, `${VAR-…}` spellings of setting names), and a
+  lockfile comment could hide a source. Rounds 2 to 6 each found another way the text check and what Claude Code or
+  pnpm reads differ, so the cause went: the agents lost Grep and Glob and Read opens only their saved outputs (above),
+  and the fetch reads only the checked lockfile. The cloud checker's guard also refuses spaces around a path and
+  control characters. The tests' Postgres sets `dynamic_shared_memory_type=mmap` at initdb too (initdb had picked
+  System V, which runs out with a few servers at once in the sandbox).
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS
   itself refuses the read): symlinks whose target doesn't exist yet when the command is checked, files read by code
-  the agent runs, and spellings no round has found yet. Since 2026-12-09 that sandbox holds them for Bash; the
-  Read, Grep and Glob tools still rely on the guard alone (and are refused in the review folder and its parents).
+  the agent runs, and spellings no round has found yet. Since 2026-12-09 that sandbox holds them for Bash; since
+  round 6 the Read tool opens only the agent's own saved outputs, and Grep and Glob are refused.
 - The static IP may cost ~$3.65 a month (see deploy.md); it is the largest item under the cap.

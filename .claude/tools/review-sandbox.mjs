@@ -78,7 +78,8 @@ const REPO = posix.resolve(posix.dirname(fileURLToPath(import.meta.url)), '../..
 /** node, for the pnpm shim: a system install every user can run. */
 const NODE = process.execPath
 
-/** A run's parts: wt, home and fetch are _owreview's; bin, corepack and src.bundle the main session's. */
+/** A run's parts: wt, home and fetch are _owreview's; bin, corepack, src.bundle and pnpm-lock.yaml (the lockfile a
+ * fetch reads, as checked) the main session's. */
 export function layout(run) {
   return {
     run,
@@ -89,6 +90,8 @@ export function layout(run) {
     bin: `${run}/bin`,
     corepack: `${run}/corepack`,
     bundle: `${run}/src.bundle`,
+    lock: `${run}/pnpm-lock.yaml`,
+    project: `${run}/fetch/project`,
   }
 }
 
@@ -160,7 +163,8 @@ const SYSTEM_READS = [
  * The Seatbelt profile. `mode`:
  * - 'agent': the agents' commands (reads the run; writes its home and the copy's build output; localhost);
  * - 'install': + reading the pnpm store and writing its projects/ list;
- * - 'fetch': the run, the store and the copy's node_modules, the registry over HTTPS; nothing on localhost;
+ * - 'fetch': its own folder (the checked lockfile alone), pnpm and the store, the registry over HTTPS; nothing on
+ *   localhost;
  * - 'own': the run's own folders, whole (the clone, and their removal); no network;
  * - 'check': the system only (is the sandbox there); 'ipc': + System V shared memory (deleting leftovers).
  */
@@ -188,9 +192,9 @@ export function profile({ run = null, mode = 'agent', store = STORE }) {
   const l = layout(run)
   if (mode === 'fetch') {
     lines.push(
-      `  (subpath ${sb(run)}) (subpath ${sb(store)}))`,
-      // pnpm fetch fills the copy's node_modules too (cloned from the store, like the install).
-      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(l.fetch)}) (subpath ${sb(`${l.wt}/node_modules`)}))`,
+      // Its own folder (the checked lockfile alone), origin/main's pnpm and the store: never the copy.
+      `  (subpath ${sb(l.fetch)}) (subpath ${sb(l.corepack)}) (subpath ${sb(store)}))`,
+      `(allow file-write* (subpath ${sb(store)}) (subpath ${sb(l.fetch)}))`,
       // The registry: DNS and HTTPS. Nothing on localhost.
       '(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
       '(allow network-outbound (literal "/private/var/run/mDNSResponder") (remote ip "*:443"))',
@@ -603,9 +607,6 @@ function reviewFilesChanged() {
   return r.status === 0 ? r.stdout.trim().split('\n').filter(Boolean) : files
 }
 
-/** pnpm settings that could make the fetch run code or fetch from elsewhere (any spelling: no escapes are allowed). */
-const RISKY_SETTINGS = /configDependencies|pnpmfile|registr|packageManager|nodeVersion|executionEnv|\.npmrc/i
-
 /** YAML that can hide what a line seems to say: escapes, anchors and aliases, tags, merges, explicit keys, documents. */
 const NOT_PLAIN = /\\|(^|[\s:,[{-])[&*!][^\s]|<<|^\s*[?:](\s|$)|^---|^\.\.\.|^%/m
 
@@ -629,30 +630,23 @@ const PACKAGE_FIELDS = new Set([
 /** Line breaks YAML may see inside what JavaScript reads as one line. */
 const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/
 
-/** Words that only a source other than the registry needs (checked on every line, a backstop to the layout check). */
-const OTHER_SOURCE = /tarball|resolution|\b(repo|commit|directory|gitHosted)['"]?\s*:/i
+/**
+ * A resolution or tarball key anywhere but the strict registry line (checked on every line, deprecation notes too: a
+ * backstop to the layout check). Every source pnpm reads sits in a resolution; a package named so would be refused.
+ */
+const OTHER_SOURCE = /\b(tarball|resolution)['"]?\s*:/i
 
 /**
- * Why the commit could make `pnpm fetch` (which has the network) run code or fetch from elsewhere, or null. Accepts
- * only the plain form pnpm writes, so YAML spellings can't hide a setting or a source from these checks: no escapes,
- * anchors, tags, explicit keys, other line breaks or extra documents. The lockfile is version 9.0, its top-level keys
- * bare, and in its packages every entry is `  name@version:` with only the fields pnpm writes for a registry package,
- * bare, at four spaces, and one resolution, a registry integrity. Any other line that names a source is refused too.
+ * Why the commit's lockfile could make `pnpm fetch` (which has the network) fetch from anywhere but the registry, or
+ * null. The fetch reads this lockfile alone, in a folder of its own (never the branch's settings, .npmrc or other
+ * lockfiles), so the lockfile is all there is to check. It accepts only the plain form pnpm writes, so a YAML
+ * spelling can't hide a source: version 9.0, no comments, escapes, anchors, tags, explicit keys, other line breaks or
+ * extra documents; bare top-level keys, each once; in packages every entry `  name@version:` with only the fields pnpm
+ * writes for a registry package, bare, at four spaces, and exactly one resolution, a registry integrity. Any other
+ * line with a source's key (tarball, repo, a resolution elsewhere) is refused too.
  */
-export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson = '{}' }) {
-  if (npmrc) return 'the commit has an .npmrc (it can redirect the registry)'
-  if (NOT_PLAIN.test(workspace) || OTHER_BREAKS.test(workspace))
-    return 'pnpm-workspace.yaml has escapes, anchors, tags, explicit keys, other line breaks or several documents'
-  if (RISKY_SETTINGS.test(workspace))
-    return 'pnpm-workspace.yaml has a setting that could run code or change the registry'
-  let pkg
-  try {
-    pkg = JSON.parse(packageJson)
-  } catch {
-    return "package.json isn't JSON"
-  }
-  if (pkg?.pnpm && RISKY_SETTINGS.test(JSON.stringify(pkg.pnpm)))
-    return "package.json's pnpm settings could run code or change the registry"
+export function fetchProblem({ lockfile }) {
+  if (typeof lockfile !== 'string' || !lockfile) return 'the commit has no pnpm-lock.yaml'
   if (OTHER_BREAKS.test(lockfile)) return 'pnpm-lock.yaml has line breaks other than \\n'
   const bad = (why, line) => `pnpm-lock.yaml ${why}: ${line.trim().slice(0, 80)}`
   let first = true
@@ -663,13 +657,17 @@ export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson
   const close = () =>
     entry && !entry.resolved ? `has a package without a registry resolution (${entry.name})` : null
   for (const line of lockfile.split('\n')) {
-    if (!line.trim() || /^#/.test(line)) continue
-    const indent = line.length - line.trimStart().length
+    if (!line.trim()) continue
+    // pnpm writes no comments, and one could hold what a quoted value left open on the line before goes on with.
+    if (/^\s*#/.test(line)) return bad('has a comment', line)
+    // Indented with spaces only (YAML doesn't count a tab, NBSP or BOM as indentation; trimStart would).
+    const indent = /^ */.exec(line)[0].length
+    if (/\s/.test(line[indent])) return bad('is indented with something other than spaces', line)
     const inDeprecated =
       section === 'packages' && (field === 'deprecated' ? indent > 4 : /^ {4}deprecated: /.test(line))
     if (!inDeprecated && NOT_PLAIN.test(line))
       return bad('has escapes, anchors, tags, explicit keys or several documents', line)
-    if (!inDeprecated && OTHER_SOURCE.test(line) && !REGISTRY_RESOLUTION.test(line))
+    if (OTHER_SOURCE.test(line) && !REGISTRY_RESOLUTION.test(line))
       return bad('names a source other than the registry', line)
     if (first) {
       if (line !== "lockfileVersion: '9.0'") return bad("isn't a version 9.0 lockfile", line)
@@ -743,13 +741,10 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   }
   const branchPnpm = pnpmVersion(git(['show', `${sha}:package.json`]), ref)
   const mainPnpm = pnpmVersion(git(['show', `${originMain}:package.json`]), 'origin/main')
+  // The lockfile a fetch reads: checked here, and handed over as checked (not read again from the copy).
+  const lockfile = fetch ? show('pnpm-lock.yaml') : null
   if (fetch) {
-    const problem = fetchProblem({
-      npmrc: show('.npmrc') !== null,
-      workspace: show('pnpm-workspace.yaml') ?? '',
-      lockfile: show('pnpm-lock.yaml') ?? '',
-      packageJson: show('package.json') ?? '{}',
-    })
+    const problem = fetchProblem({ lockfile })
     if (problem) throw new Error(`--fetch refused: ${problem}`)
   }
   const userProblem = reviewUserProblem()
@@ -773,6 +768,7 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     git(['update-ref', '-d', tmpRef])
   }
   chmodSync(l.bundle, 0o644)
+  if (fetch) writeFileSync(l.lock, lockfile, { mode: 0o644 })
   openRun(runDir)
 
   // The review user's part, each step in its own sandbox: the clone (from the bundle only), the fetch, the install.
@@ -787,6 +783,14 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
       `git checkout -q --detach ${sha}`,
       `git update-ref -d ${tmpRef}`,
       `[ "$(git rev-parse refs/remotes/origin/main)" = ${originMain} ]`,
+      // The fetch's folder: the checked lockfile and a bare package.json, nothing of the branch's else.
+      ...(fetch
+        ? [
+            `mkdir ${quote(l.project)}`,
+            `cp ${quote(l.lock)} ${quote(`${l.project}/pnpm-lock.yaml`)}`,
+            `printf '%s\\n' '{"name":"ow-review-fetch","private":true}' > ${quote(`${l.project}/package.json`)}`,
+          ]
+        : []),
     ].join(' && '),
     'the clone (in the sandbox)',
   )
@@ -794,19 +798,17 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     `--config.package-import-method=clone --config.store-dir=${quote(STORE)} ` +
     '--config.manage-package-manager-versions=false'
   if (fetch) {
-    // Missing packages from the registry: origin/main's pnpm (not the branch's), no .pnpmfile, no scripts, a fresh
-    // home, and a sandbox of its own: HTTPS out, writes only to the store, its home and the copy's node_modules.
+    // Missing packages from the registry, into the store: origin/main's pnpm (not the branch's) in a sandbox of its
+    // own (HTTPS out; reads its folder, pnpm and the store; writes the store and its folder), with the checked
+    // lockfile alone, the registry named, no pnpmfile, no scripts and no branch lockfiles merged in. It never sees the
+    // copy, so the install below runs every build from an empty node_modules.
     inSandbox(
       profile({ run: runDir, mode: 'fetch' }),
       { HOME: l.fetch, TMPDIR: `${l.fetch}/`, PATH: '/usr/local/bin:/usr/bin:/bin' },
-      `cd ${quote(l.wt)} && ${quote(NODE)} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ${pnpmFlags}`,
+      `cd ${quote(l.project)} && ${quote(NODE)} ${quote(mainCjs)} fetch --ignore-pnpmfile --ignore-scripts ` +
+        '--config.registry=https://registry.npmjs.org/ --config.merge-git-branch-lockfiles=false ' +
+        `--config.git-branch-lockfile=false ${pnpmFlags}`,
       'the fetch (in its sandbox)',
-    )
-    // The fetch fills node_modules without running the dependencies' builds, and the install would then see nothing
-    // to do: it starts from an empty node_modules instead (the packages are in the store now).
-    own(
-      `cd ${quote(l.wt)} && /usr/bin/find . -name node_modules -type d -prune -exec /bin/rm -rf {} +`,
-      "emptying the fetch's node_modules",
     )
   }
   // The install, in the sandbox: offline, the store readable, its projects/ list writable. Then no build may be

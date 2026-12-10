@@ -102,6 +102,18 @@ test('Read: the results, the baseline and the docs only, with real paths and any
   }
 })
 
+test('Read, Grep and Glob: spaces around a path or control characters are refused (Claude Code trims)', () => {
+  const doc = `${REPO}/docs/runbooks/cloud-security.md`
+  for (const file_path of [` ${doc}`, `${doc} `, `\t${doc}`, `\n${doc}`, `\u00a0${doc}`, ` ${REPO}/.env`])
+    assert.match(
+      decide({ tool_name: 'Read', cwd: REPO, tool_input: { file_path } }) ?? '',
+      /spaces around it or control characters/,
+      JSON.stringify(file_path),
+    )
+  assert.match(grep({ path: ` ${REPO}/docs` }) ?? '', /spaces around it/)
+  assert.match(glob({ path: `${REPO}/docs`, pattern: '*.md ' }) ?? '', /spaces around it/)
+})
+
 test('Read: OUT must be a private directory', () => {
   chmodSync(OUT, 0o755)
   try {

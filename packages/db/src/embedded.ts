@@ -38,7 +38,9 @@ export async function startEmbeddedPostgres(opts: {
     // (writes only to its own folder). The URL below is 127.0.0.1; embedded-postgres's own createDatabase connects to
     // "localhost", which Node resolves from /etc/hosts and tries ::1 then 127.0.0.1. Connect with `psql -h 127.0.0.1`.
     // Its dynamic shared memory is a file in the data folder (mmap): POSIX memory would outlive a killed server
-    // until reboot, and the sandbox can't list it to clean it up.
+    // until reboot, and the sandbox can't list it to clean it up. initdb picks a type of its own and writes it to
+    // postgresql.conf (System V where POSIX is refused, which runs out with a few servers at once), so it gets it too.
+    initdbFlags: ['--set', 'dynamic_shared_memory_type=mmap'],
     postgresFlags: [
       '-c',
       'listen_addresses=127.0.0.1',
