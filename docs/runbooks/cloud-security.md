@@ -198,8 +198,9 @@ Anything not listed here is drift: report it.
 
 - User-managed service account keys: **only** `ecd4bf58…` on `sdk-index-reader` (created 2026-11-16). Any other key
   on any account: report it as High.
-- Secrets: `ow-env` (accessor: `ow-vm-prod` only; version 4 since 2026-12-02) and `ow-db-readonly` (no accessors;
-  owners only). Any other accessor: report it as High.
+- Secrets: `ow-env` (accessor: `ow-vm-prod` only; **only version 5**, since 2026-12-10: it added `POSTGRES_PASSWORD`,
+  versions 1–4 destroyed the same day) and `ow-db-readonly` (no accessors; owners only). Another enabled `ow-env`
+  version is drift unless a settings change is under way (deploy.md, "Changing a server setting"). Any other accessor: report it as High.
 
 ### Storage and images
 
@@ -335,8 +336,9 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
     after a wildcard localhost allow is ignored, and listing the 16k ephemeral ports doesn't compile. Whatever listens
     on 127.0.0.1 is reachable: the stack on port 3000 (sign-in needed; webhook URLs carry their own secret), the IDE
     bridge (token in a file `_owreview` can't read), DBeaver, and **any tunnel** (an IAP tunnel to the VM's SSH, the
-    production database on `localhost:5433` from deploy.md, whose `ow` superuser still has the fixed password `ow`:
-    a fix of its own): open no tunnel from `prepare` until `remove`. `_owreview` can also listen on a free localhost
+    production database on `localhost:5433` from deploy.md; its `ow` superuser has had a random password from
+    `ow-env` since 2026-12-10, PR #39, so `ow`/`ow` is refused, but a tunnel still offers production's logins to
+    anything on localhost): open no tunnel from `prepare` until `remove`. `_owreview` can also listen on a free localhost
     port and pose as a service that isn't running (the dev database on 5433, say) to catch a client's password: start
     no local service, or a client of one that isn't running, from `prepare` until `remove`. The embedded
     Postgres no longer has a fixed password (`ow`/`ow` was a superuser anyone on localhost could use to run programs
