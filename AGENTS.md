@@ -25,7 +25,8 @@ code.
   1. Keeps the main checkout on `main` unless the branch under review changes the guard, the sandbox or the agents
      (they run under the checked-out ones; `prepare` warns). Closes any tunnel to production and opens none until
      the `remove` in step 4 (localhost is reachable from the sandbox, and production Postgres's `ow` password is
-     still the fixed one).
+     still the fixed one). Until then it also starts no local service, or a client of one that isn't running (the
+     sandbox can listen on a free localhost port and pose as it).
   2. `git fetch origin`, then `node .claude/tools/review-sandbox.mjs prepare <branch>` (add `--fetch` the first time
      and when the install says packages are missing). Without a prepared copy the agents' Bash is blocked.
   3. Runs what needs the network itself and puts the output in the prompt: `corepack pnpm audit --prod` for the

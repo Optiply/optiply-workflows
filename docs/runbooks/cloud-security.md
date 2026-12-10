@@ -301,28 +301,36 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   branch's `.pnpmfile.cjs` and install scripts run as `_owreview`, boxed in). `--fetch` fills that store with
   origin/main's pnpm in a sandbox of its own (HTTPS out, writes only to the store, no `.pnpmfile`, no scripts, no
   self-managed pnpm version), and is refused when the commit has an `.npmrc`, `configDependencies`, or tarball or git
-  dependencies (it takes only the plain form pnpm writes: no escapes, anchors or tags, every resolution a registry
-  integrity). After a fetch the copy's `node_modules` is emptied so the install runs every build, and a copy with a
+  dependencies (it takes only the plain form pnpm writes: a 9.0 lockfile with bare top-level keys, no escapes,
+  anchors, tags or other line breaks, each package only the fields pnpm writes for a registry package with one
+  registry integrity as its resolution, and no other line that names a source). After a fetch the copy's `node_modules` is emptied so the install runs every build, and a copy with a
   build still pending is never marked ready. Every `prepare` and `remove` first stops all of `_owreview`'s processes
   (each one frozen by pid until no new one appears, so a chain that keeps forking can't outrun it, then `kill -9 -1`
   as that user, repeated until none is left) and deletes its System V shared memory and semaphores (they outlive
-  their processes, and 32 segments is the system's limit). `remove` runs as soon as both reports are in. Read, Grep and Glob (run by Claude Code as you, outside the sandbox) are
-  refused in the review folder and on any folder that holds it (they recurse), so a link swapped in there can't be
-  followed; the agents read the copy through Bash. The main session prepares the copy, runs what needs the network
+  their processes, and 32 segments is the system's limit; the tests' Postgres keeps its dynamic shared memory as a
+  file in its data folder, as POSIX memory can't be listed). `_owreview` deletes its own files, undoing the flags,
+  modes and ACLs it may have set, item by item and top down when the quick way can't (a locked file in a closed
+  folder). `remove` runs as soon as both reports are in. Read, Grep and Glob (run by Claude Code as you, outside the
+  sandbox) are refused in the review folder and on any folder that holds it (they recurse), so a link swapped in
+  there can't be followed, and on paths with `..`, a hidden top folder (`/.vol`, `/.nofollow`, `/.resolve`) or
+  `/System/Volumes/…` (the kernel's other ways in, which the guard can't place); the agents read the copy through
+  Bash. The main session prepares the copy, runs what needs the network
   (`gh`, `pnpm audit`), and before a PR checks the branch is still the prepared commit and the checkout clean
   (`verify`, against the commit the last `remove` took away). Tested with 31 escape attempts as `_owreview`
   (read-only probes, among them reading another process's environment with a `KERN_PROCARGS2` probe that is checked to
   work outside, signalling your processes, and `sudo`), plus fork chains and leaked shared memory. Checked by hand in
   round 3: a hard link from a build folder to a source or `.git` file is refused (Seatbelt checks the link's target
-  too), and watching `/` gets no events. Round 1 (2026-12-07, allow-by-default) was held back; reviews round 2 to 4
-  (2026-12-09) found the holes fixed here.
+  too), and watching `/` gets no events. Round 1 (2026-12-07, allow-by-default) was held back; reviews round 2 to 5
+  (2026-12-09 and 10) found the holes fixed here.
   **Left open:**
   - **localhost.** The tests need it (Postgres, HTTP servers on 127.0.0.1), and Seatbelt can't narrow it: a port deny
     after a wildcard localhost allow is ignored, and listing the 16k ephemeral ports doesn't compile. Whatever listens
     on 127.0.0.1 is reachable: the stack on port 3000 (sign-in needed; webhook URLs carry their own secret), the IDE
     bridge (token in a file `_owreview` can't read), DBeaver, and **any tunnel** (an IAP tunnel to the VM's SSH, the
     production database on `localhost:5433` from deploy.md, whose `ow` superuser still has the fixed password `ow`:
-    a fix of its own): open no tunnel from `prepare` until `remove`. The embedded
+    a fix of its own): open no tunnel from `prepare` until `remove`. `_owreview` can also listen on a free localhost
+    port and pose as a service that isn't running (the dev database on 5433, say) to catch a client's password: start
+    no local service, or a client of one that isn't running, from `prepare` until `remove`. The embedded
     Postgres no longer has a fixed password (`ow`/`ow` was a superuser anyone on localhost could use to run programs
     as you): tests get a random one per database, `pnpm dev:db` keeps its own in `.data/pg-password` (mode 600).
   - `file-read-metadata` is allowed everywhere (names, sizes and dates by exact path, where `_owreview` may pass; no
@@ -359,6 +367,10 @@ undo D by setting the old condition back (`assertion.repository == 'Optiply/opti
   agent's own saved outputs are readable with the Read tool only, one exact file (the folder also holds the main
   session's outputs: no `cat`, Grep or listing). No longer refused: `git log -S'/Users/…'`, `rg -A 2 '~/…'`, jq
   filters that mention `env` as a string or key, and `ps -ef` (`-e` is `-A` on macOS; `-E` prints environments).
+- **Round 5 (2026-12-10):** Read, Grep and Glob took `/System/Volumes/Data/../Data/Users/…` (the guard mapped the
+  data volume's spelling before resolving, so `..` climbed from `/`) and `/.nofollow/…`, `/.resolve/<n>/…` (Claude
+  Code's Read refused those two itself): now `..`, hidden top folders and `/System/Volumes/…` are refused, and the
+  spelling is mapped only after resolving.
 - **The review guard is a guard against mistakes, not a wall.** It decides from the command's text which files will
   be read, and four review rounds kept finding new spellings that slip past it; the agents may also run `node -e`
   and the repo's tests, which read anything. Known and left to the OS sandbox above (deny-by-default, where macOS

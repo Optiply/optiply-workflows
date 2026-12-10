@@ -692,25 +692,43 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
   assert.ok(passes(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') }))))
 })
 
-test("Read, Grep and Glob: the data volume's spelling reaches no more than the plain path, other volumes nothing", () => {
+test('Read, Grep and Glob: other volumes, hidden top folders and .. are refused, plain paths pass', () => {
   const home = homedir()
   for (const event of [
     { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data${home}/.zshrc` } },
     { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data${home}/Desktop/notes.txt` } },
+    { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data${join(REPO, 'README.md')}` } },
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: `/System/Volumes/Data${home}` } },
     { tool_name: 'Glob', tool_input: { pattern: `/System/Volumes/Data${home}/Documents/**` } },
     { tool_name: 'Read', tool_input: { file_path: '/System/Volumes/Preboot/x' } },
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/System/Volumes' } },
+    { tool_name: 'Read', tool_input: { file_path: `//sYsTeM//volumes/data${home}/x.txt` } },
+    { tool_name: 'Read', tool_input: { file_path: `/./System/./Volumes/Data${home}/x.txt` } },
+    // round 5: .. after a spelling the guard maps climbed from elsewhere
+    { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data/../Data${home}/x.txt` } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: `/System/Volumes/Data/../Data${home}` } },
+    { tool_name: 'Glob', tool_input: { pattern: `/System/Volumes/Data/../Data${home}/**` } },
+    { tool_name: 'Read', tool_input: { file_path: `${REPO}/../x.txt` } },
+    { tool_name: 'Read', tool_input: { file_path: '../x.txt' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO, glob: '../**' } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/../../x' } },
+    // the kernel's own ways in
     { tool_name: 'Read', tool_input: { file_path: '/.vol/16777234/2' } },
+    { tool_name: 'Read', tool_input: { file_path: `/.nofollow${home}/x.txt` } },
+    { tool_name: 'Read', tool_input: { file_path: `/.resolve/0${home}/x.txt` } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: `/.nofollow${home}` } },
+    { tool_name: 'Glob', tool_input: { pattern: `/.resolve/1${home}/**` } },
+    { tool_name: 'Read', tool_input: { file_path: `//.nofollow${home}/x.txt` } },
   ])
     assert.ok(decide(event), JSON.stringify(event.tool_input))
-  assert.equal(
-    decide({
-      tool_name: 'Read',
-      tool_input: { file_path: `/System/Volumes/Data${join(REPO, 'README.md')}` },
-    }),
-    null,
-  )
+  for (const event of [
+    { tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } },
+    { tool_name: 'Read', tool_input: { file_path: `${REPO}/./README.md` } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: join(REPO, 'packages'), glob: '*.ts' } },
+    { tool_name: 'Glob', tool_input: { pattern: '**/*.ts', path: REPO } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '.' } },
+  ])
+    assert.equal(decide({ cwd: REPO, ...event }), null, JSON.stringify(event.tool_input))
 })
 
 test('commands that need the network are refused with that reason', () => {
@@ -778,7 +796,11 @@ test('Read, Grep and Glob may not open the review folder (sandboxed code writes 
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/system/volumes/data/PRIVATE/tmp' } },
     { tool_name: 'Glob', tool_input: { pattern: '/System/Volumes/Data/private/tmp/**' } },
   ])
-    assert.match(decide(event) ?? '', /review folder/, JSON.stringify(event.tool_input))
+    assert.match(
+      decide(event) ?? '',
+      /review folder|with \.\. in its path|another volume/,
+      JSON.stringify(event.tool_input),
+    )
   for (const event of [
     { tool_name: 'Read', tool_input: { file_path: join(REPO, 'README.md') } },
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO } },

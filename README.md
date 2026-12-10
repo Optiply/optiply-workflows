@@ -34,7 +34,7 @@ corepack enable                  # provides pnpm (or prefix commands with `corep
 pnpm install
 cp .env.example .env             # then set SESSION_SECRET and ENCRYPTION_KEYS (and the OIDC_* values for Google SSO)
 
-pnpm dev:db                      # terminal 1: Postgres on 127.0.0.1:5433 (data in .data/pg)
+pnpm dev:db                      # terminal 1: Postgres on 127.0.0.1:5433 (data in .data/pg); put the DATABASE_URL it prints in .env
 pnpm --filter @ow/server create-admin -- --email you@optiply.nl --name "You"   # local admin (prompts for password)
 pnpm dev                         # terminal 2: API on :3000 (auto-migrates) + web on http://localhost:5173
 ```

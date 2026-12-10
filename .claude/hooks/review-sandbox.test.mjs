@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -187,6 +188,42 @@ test('--fetch takes only the plain registry form: escapes, anchors, risky settin
     },
   }))
     assert.ok(fetchProblem({ ...ok, ...change }), name)
+})
+
+test('--fetch: the lockfile is read as pnpm writes it, every other layout is refused (round 5)', () => {
+  const fp = (lockfile) => fetchProblem({ npmrc: false, workspace: '', lockfile, packageJson: '{}' })
+  // The repo's own lockfile passes (it is what a --fetch reads).
+  assert.equal(fp(readFileSync(join(REPO, 'pnpm-lock.yaml'), 'utf8')), null)
+  const head = "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n\n"
+  const a = '  a@1.0.0:\n    resolution: {integrity: sha512-AAAA==}\n'
+  const tgz = '{tarball: https://evil.example/x.tgz}'
+  assert.equal(
+    fp(
+      `${head}packages:\n\n${a}  '@s/b@2.0.0':\n    resolution: {integrity: sha512-BB==}\n    engines: {node: '>=18'}\n` +
+        "    deprecated: 'see: https://x.y/resolution?'\n    peerDependencies:\n      react: ^18\n\nsnapshots:\n  a@1.0.0: {}\n",
+    ),
+    null,
+  )
+  for (const [name, lockfile] of Object.entries({
+    'a quoted packages key': `${head}'packages':\n  evil@1.0.0:\n    resolution: ${tgz}\n`,
+    'a double-quoted packages key': `${head}"packages":\n  evil@1.0.0:\n    resolution: ${tgz}\n`,
+    'a space before the colon': `${head}packages :\n  evil@1.0.0:\n    resolution: ${tgz}\n`,
+    'entries at 4 spaces': `${head}packages:\n    evil@1.0.0:\n        resolution: {integrity: sha512-AAAA==}\n`,
+    'an entry at 4 spaces after a plain one': `${head}packages:\n${a}    evil@1.0.0:\n        resolution: {repo: x, commit: y}\n`,
+    'the whole file in flow form': `{lockfileVersion: '9.0', packages: {evil@1.0.0: {resolution: ${tgz}}}}\n`,
+    'packages in flow form': `${head}packages: {evil@1.0.0: {resolution: ${tgz}}}\n`,
+    'a carriage return': `${head}packages:\n  a@1.0.0:\n    cpu: [x]\r    resolution: ${tgz}\n`,
+    'a field a registry package has not': `${head}packages:\n${a}  b@1.0.0:\n    version: 1.0.0\n    resolution: {integrity: sha512-AA==}\n`,
+    'a package without a resolution': `${head}packages:\n${a}  b@1.0.0:\n    engines: {node: x}\n`,
+    'two resolutions': `${head}packages:\n${a}    resolution: {integrity: sha512-AAAA==}\n`,
+    'packages twice': `${head}packages:\n${a}packages:\n${a}`,
+    'a quoted field': `${head}packages:\n  a@1.0.0:\n    "resolution": ${tgz}\n`,
+    'a source outside packages': `${head}packages:\n${a}snapshots:\n  a@1.0.0: {resolution: ${tgz}}\n`,
+    'another lockfile version': `lockfileVersion: '6.0'\npackages:\n${a}`,
+    'a resolution on lines of its own': `${head}packages:\n  a@1.0.0:\n    resolution:\n      integrity: x\n`,
+    'a flow mapping for the fields': `${head}packages:\n  a@1.0.0:\n    {resolution: ${tgz}}\n`,
+  }))
+    assert.ok(fp(lockfile), name)
 })
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -446,6 +483,15 @@ test('removing a run: files the review user locked (modes, ACLs, flags) go too',
       `/bin/chmod +a ${quote(`${REVIEW_USER} deny delete`)} y/f`,
       '/usr/bin/chflags uchg a',
       '/bin/chmod 000 y b',
+      // a locked file in a closed folder (round 5)
+      'mkdir -p d/e && touch d/f d/e/g && /usr/bin/chflags uchg d/f d/e/g && /bin/chmod 000 d/e d',
+      // a closed folder in one an ACL closes, and nested deeper
+      'mkdir -p c/e/k/l && touch c/e/k/l/h && /bin/chmod 000 c/e/k/l c/e/k c/e',
+      `/bin/chmod +a ${quote('everyone deny list,search,delete_child')} c`,
+      // its own folders closed, locked and denied to us
+      `/bin/chmod +a ${quote('everyone deny delete,list')} ${quote(l.home)}`,
+      `/bin/chmod 700 ${quote(l.home)} && /bin/chmod 000 ${quote(l.wt)}`,
+      `/usr/bin/chflags uchg ${quote(l.home)}`,
     ].join(' && '),
     'locking',
   )

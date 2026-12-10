@@ -408,12 +408,13 @@ const SECRET_PATH = [
  * of it that exists, then the rest as written.
  */
 function real(p) {
-  let head = dataVolume(p)
+  // The data volume's spelling is mapped only after resolving (before, a `..` after it would climb from elsewhere).
+  let head = p
   let tail = ''
   for (;;) {
     try {
       const r = dataVolume(realpathSync.native(head))
-      return tail ? posix.join(r, tail) : r
+      return tail ? dataVolume(posix.join(r, tail)) : r
     } catch {
       if (head === '/' || !head.includes('/')) return dataVolume(posix.normalize(p))
       tail = tail ? posix.join(posix.basename(head), tail) : posix.basename(head)
@@ -1674,19 +1675,26 @@ export function decide(event) {
   }
   if (['Read', 'Grep', 'Glob'].includes(event.tool_name))
     return (
-      otherVolume(event.tool_name, input) ??
+      oddPath(event.tool_name, input) ??
       reviewFolder(event.tool_name, input) ??
       checkPath(event.tool_name, input)
     )
   return null
 }
 
-/** Read, Grep and Glob may not use another volume's path (/System/Volumes/…, /.vol/…): the checks can't place it. */
-function otherVolume(tool, input) {
+/**
+ * Read, Grep and Glob take plain paths only, as the checks place a path by its text: no `..` (after a spelling the
+ * checks map, such as /System/Volumes/Data/.., it climbs from somewhere else than the text says), no hidden top
+ * folder (/.vol, /.nofollow, /.resolve and the like: the kernel's own ways in, which realpath doesn't map back) and
+ * no other volume's path (/System/Volumes/…, the data volume's own spelling included).
+ */
+function oddPath(tool, input) {
   for (const value of [input.file_path, input.path, tool === 'Glob' ? input.pattern : input.glob]) {
     if (typeof value !== 'string' || !value) continue
-    const p = dataVolume(value.replace(/^~(?=\/|$)/, HOME))
-    if (/^\/+(system\/+volumes|\.vol)(\/|$)/i.test(p) || /^\/+\.vol(\/|$)/i.test(absolute(value) ?? ''))
+    if (value.split('/').includes('..')) return `${tool} with .. in its path (${value}): use the plain path`
+    const p = posix.normalize(value.replace(/^~(?=\/|$)/, HOME))
+    if (/^\/+\./.test(p)) return `${tool} on a hidden top folder's path (${value}): use the plain path`
+    if (/^\/+system\/+volumes(\/|$)/i.test(p))
       return `${tool} on another volume's path (${value}): use the plain path`
   }
   return null

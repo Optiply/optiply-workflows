@@ -37,7 +37,16 @@ export async function startEmbeddedPostgres(opts: {
     // 127.0.0.1 only and no Unix socket (it went to /tmp), so the tests also run in the review agents' OS sandbox
     // (writes only to its own folder). The URL below is 127.0.0.1; embedded-postgres's own createDatabase connects to
     // "localhost", which Node resolves from /etc/hosts and tries ::1 then 127.0.0.1. Connect with `psql -h 127.0.0.1`.
-    postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'unix_socket_directories='],
+    // Its dynamic shared memory is a file in the data folder (mmap): POSIX memory would outlive a killed server
+    // until reboot, and the sandbox can't list it to clean it up.
+    postgresFlags: [
+      '-c',
+      'listen_addresses=127.0.0.1',
+      '-c',
+      'unix_socket_directories=',
+      '-c',
+      'dynamic_shared_memory_type=mmap',
+    ],
   })
   if (!exists) await pg.initialise()
   // embedded-postgres rejects with no value when the server exits at once (the port in use, say).

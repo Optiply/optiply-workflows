@@ -46,6 +46,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -216,9 +217,9 @@ export function profile({ run = null, mode = 'agent', store = STORE }) {
     ')',
     // The copy's git data stays as the clone left it (a build-output name inside .git doesn't open it).
     `(deny file-write* (subpath ${sb(`${l.wt}/.git`)}))`,
-    // Postgres in the tests: its System V segment and its POSIX dynamic shared memory (named /PostgreSQL.<n>).
+    // Postgres in the tests: its System V segment and semaphores (removeIpc finds them after; its dynamic shared
+    // memory is a file in its data folder: dynamic_shared_memory_type=mmap, as POSIX memory can't be listed).
     '(allow ipc-sysv-shm ipc-sysv-sem)',
-    '(allow ipc-posix-shm (ipc-posix-name-regex #"^/PostgreSQL\\."))',
     // localhost only (the tests' Postgres and servers). Seatbelt ignores a port deny after a wildcard allow, so local
     // services are reachable: see the runbook.
     '(allow network-bind network-inbound (local ip "localhost:*"))',
@@ -472,25 +473,42 @@ export function removeRun(run) {
       return false
     }
   })
-  if (theirs.length)
+  const hint = () =>
+    reviewUserProblem() ?? `sudo .claude/tools/review-user-setup.sh --remove, or remove ${run} by hand`
+  if (theirs.length) {
+    const f = theirs.map(quote).join(' ')
     try {
       inSandbox(
         profile({ run, mode: 'own' }),
         { PATH: '/usr/bin:/bin' },
-        // Flags, modes and ACLs it may have set to keep its files are undone first (modes before ACLs: a closed
-        // folder can't be entered; links aren't followed).
+        // Flags, modes and ACLs it may have set to keep its files are undone first. The quick way, over the whole
+        // tree; when that can't delete everything (a locked file in a closed folder, a closed folder in one an ACL
+        // closes), item by item, top down: find unlocks each folder before it reads it (a link's own flags only;
+        // chmod -h can't open an item an ACL closes). Then the folders themselves are opened, so we can delete them.
         [
-          `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null`,
-          `/bin/chmod -R u+rwX ${theirs.map(quote).join(' ')} 2>/dev/null`,
-          `/bin/chmod -R -N ${theirs.map(quote).join(' ')} 2>/dev/null`,
-          `/usr/bin/find ${theirs.map(quote).join(' ')} -mindepth 1 -delete`,
-        ].join('; '),
+          `/usr/bin/chflags nouchg,nouappnd ${f}; /bin/chmod -N ${f}; /bin/chmod u+rwx ${f};`,
+          `/usr/bin/chflags -R nouchg,nouappnd ${f} 2>/dev/null;`,
+          `/bin/chmod -R u+rwX ${f} 2>/dev/null;`,
+          `/bin/chmod -R -N ${f} 2>/dev/null;`,
+          `/usr/bin/find ${f} -mindepth 1 -delete 2>/dev/null ||`,
+          `{ /usr/bin/find ${f} '(' -exec /usr/bin/chflags -h nouchg,nouappnd {} ';' -o -true ')' ! -type l`,
+          `'(' -exec /bin/chmod -N {} ';' -o -true ')' -exec /bin/chmod u+rwX {} ';' 2>/dev/null;`,
+          `/usr/bin/find ${f} -mindepth 1 -delete; };`,
+          `/usr/bin/chflags nouchg,nouappnd ${f} && /bin/chmod -N ${f} && /bin/chmod 755 ${f}`,
+          `&& out=$(/usr/bin/find ${f} -mindepth 1 -print -quit) && [[ -z $out ]]`,
+        ].join(' '),
         `deleting ${run}'s files as ${REVIEW_USER}`,
       )
     } catch (error) {
-      throw new Error(`${error.message}\n(${reviewUserProblem() ?? `remove ${run} by hand`})`)
+      throw new Error(`${error.message}\n(${hint()})`)
     }
-  rmSync(run, { recursive: true, force: true })
+  }
+  try {
+    for (const p of theirs) rmdirSync(p)
+    rmSync(run, { recursive: true, force: true })
+  } catch (error) {
+    throw new Error(`removing ${run}: ${error.message}\n(${hint()})`)
+  }
 }
 
 /** Where `remove` keeps the commit whose copy it removed (verify reads it after the copy is gone): in the private
@@ -594,16 +612,37 @@ const NOT_PLAIN = /\\|(^|[\s:,[{-])[&*!][^\s]|<<|^\s*[?:](\s|$)|^---|^\.\.\.|^%/
 /** A registry package's resolution, as pnpm writes it. */
 const REGISTRY_RESOLUTION = /^ {4}resolution: \{integrity: sha(512|1)-[A-Za-z0-9+/]+=*\}$/
 
+/** The fields pnpm writes for a registry package (a tarball or git one also has version, name or others). */
+const PACKAGE_FIELDS = new Set([
+  'resolution',
+  'engines',
+  'cpu',
+  'os',
+  'libc',
+  'hasBin',
+  'deprecated',
+  'peerDependencies',
+  'peerDependenciesMeta',
+  'bundledDependencies',
+])
+
+/** Line breaks YAML may see inside what JavaScript reads as one line. */
+const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/
+
+/** Words that only a source other than the registry needs (checked on every line, a backstop to the layout check). */
+const OTHER_SOURCE = /tarball|resolution|\b(repo|commit|directory|gitHosted)['"]?\s*:/i
+
 /**
  * Why the commit could make `pnpm fetch` (which has the network) run code or fetch from elsewhere, or null. Accepts
  * only the plain form pnpm writes, so YAML spellings can't hide a setting or a source from these checks: no escapes,
- * anchors, tags, explicit keys or extra documents (a deprecation note may say anything), and in the lockfile's
- * packages every entry is `  name@version:` with its fields at four spaces, its resolution a registry integrity.
+ * anchors, tags, explicit keys, other line breaks or extra documents. The lockfile is version 9.0, its top-level keys
+ * bare, and in its packages every entry is `  name@version:` with only the fields pnpm writes for a registry package,
+ * bare, at four spaces, and one resolution, a registry integrity. Any other line that names a source is refused too.
  */
 export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson = '{}' }) {
   if (npmrc) return 'the commit has an .npmrc (it can redirect the registry)'
-  if (NOT_PLAIN.test(workspace))
-    return 'pnpm-workspace.yaml has escapes, anchors, tags, explicit keys or several documents'
+  if (NOT_PLAIN.test(workspace) || OTHER_BREAKS.test(workspace))
+    return 'pnpm-workspace.yaml has escapes, anchors, tags, explicit keys, other line breaks or several documents'
   if (RISKY_SETTINGS.test(workspace))
     return 'pnpm-workspace.yaml has a setting that could run code or change the registry'
   let pkg
@@ -614,31 +653,68 @@ export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson
   }
   if (pkg?.pnpm && RISKY_SETTINGS.test(JSON.stringify(pkg.pnpm)))
     return "package.json's pnpm settings could run code or change the registry"
-  let section = null
-  let last = 0 // the indentation of the last line in packages
+  if (OTHER_BREAKS.test(lockfile)) return 'pnpm-lock.yaml has line breaks other than \\n'
   const bad = (why, line) => `pnpm-lock.yaml ${why}: ${line.trim().slice(0, 80)}`
+  let first = true
+  let section = null
+  const sections = new Set()
+  let entry = null // the package entry being read, and whether it had its resolution
+  let field = null // its field being read
+  const close = () =>
+    entry && !entry.resolved ? `has a package without a registry resolution (${entry.name})` : null
   for (const line of lockfile.split('\n')) {
-    if (!line.trim() || /^\s*#/.test(line)) continue
-    if (!/^ {4}deprecated: /.test(line) && NOT_PLAIN.test(line))
-      return bad('has escapes, anchors, tags, explicit keys or several documents', line)
+    if (!line.trim() || /^#/.test(line)) continue
     const indent = line.length - line.trimStart().length
+    const inDeprecated =
+      section === 'packages' && (field === 'deprecated' ? indent > 4 : /^ {4}deprecated: /.test(line))
+    if (!inDeprecated && NOT_PLAIN.test(line))
+      return bad('has escapes, anchors, tags, explicit keys or several documents', line)
+    if (!inDeprecated && OTHER_SOURCE.test(line) && !REGISTRY_RESOLUTION.test(line))
+      return bad('names a source other than the registry', line)
+    if (first) {
+      if (line !== "lockfileVersion: '9.0'") return bad("isn't a version 9.0 lockfile", line)
+      first = false
+    }
     if (indent === 0) {
-      section = /^([A-Za-z]+):/.exec(line)?.[1] ?? null
+      const why = section === 'packages' && close()
+      if (why) return bad(why, line)
+      // A top-level key is bare (no quotes, no space before its colon) and its value, if any, a plain scalar.
+      if (!/^[A-Za-z]+:( [^{[\s].*)?$/.test(line) || /[{[]/.test(line))
+        return bad("has a top-level line that isn't a plain key", line)
+      section = line.slice(0, line.indexOf(':'))
+      if (sections.has(section)) return bad('has a top-level key twice', line)
+      sections.add(section)
       if (section === 'packages' && line !== 'packages:')
         return bad("has a packages: that isn't a plain list", line)
+      entry = null
+      field = null
       continue
     }
     if (section !== 'packages') continue
     if (indent === 2) {
+      const why = close()
+      if (why) return bad(why, line)
       if (!/^ {2}\S.*:$/.test(line) || /[{[]/.test(line))
         return bad("has a package entry that isn't plain", line)
-    } else if (indent === 4) {
-      if (/^ {4}['"]?resolution['"]?\s*:/.test(line) && !REGISTRY_RESOLUTION.test(line))
-        return bad("has a dependency that isn't a registry package", line)
-    } else if (indent < 4 || last < 4) return bad('has a package laid out unlike pnpm writes it', line)
-    last = indent
+      entry = { name: line.trim().slice(0, -1), resolved: false }
+      field = null
+    } else if (indent === 4 && entry) {
+      const key = /^ {4}([A-Za-z]+):( |$)/.exec(line)?.[1]
+      if (!key || !PACKAGE_FIELDS.has(key))
+        return bad("has a field pnpm doesn't write for a registry package", line)
+      if (key === 'resolution') {
+        if (!REGISTRY_RESOLUTION.test(line) || entry.resolved)
+          return bad("has a dependency that isn't a registry package", line)
+        entry.resolved = true
+      }
+      field = key
+    } else if (indent > 4 && field && field !== 'resolution') {
+      // the value of the field above, on lines of its own
+    } else return bad('has a package laid out unlike pnpm writes it', line)
   }
-  return null
+  if (first) return 'pnpm-lock.yaml is empty'
+  const why = section === 'packages' && close()
+  return why ? `pnpm-lock.yaml ${why}` : null
 }
 
 function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
