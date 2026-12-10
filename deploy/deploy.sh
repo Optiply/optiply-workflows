@@ -26,7 +26,7 @@ TAG=${1:?usage: deploy.sh <image tag>}
 [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "Not a valid image tag: $TAG" >&2; exit 1; }
 PROJECT=optiply-workflows
 PREFIX=us-east1-docker.pkg.dev/$PROJECT/ow
-# The project folder is /opt/ow also when the compose file read is next/'s (same project name, same .env).
+# The project folder is /opt/ow also when the compose file read is the staging folder's (same project name, same .env).
 dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077

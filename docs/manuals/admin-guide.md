@@ -955,9 +955,10 @@ Then on the server:
 
 ```bash
 NEXT=$(sudo mktemp -d /opt/ow/next.XXXXXXXX)      # root's, mode 700, this deploy's own
-sudo sh -c "cp <that folder>/* $NEXT/ && chmod +x $NEXT/*.sh"
+echo "${NEXT:?mktemp failed: stop here}"          # must print /opt/ow/next.XXXXXXXX before you go on
+sudo sh -c "cp <that folder>/* '${NEXT:?}'/ && chmod +x '${NEXT:?}'/*.sh"
 rm -rf <that folder>
-sudo $NEXT/deploy.sh <tag>
+sudo "${NEXT:?}/deploy.sh" <tag>
 ```
 
 ### Changing a server setting
