@@ -1,19 +1,34 @@
 #!/usr/bin/env bash
-# Deploys a version on the VM (docs/runbooks/deploy.md). Run as root in /opt/ow:
+# Deploys a version on the VM (docs/runbooks/deploy.md). Run as root:
 #   sudo /opt/ow/deploy.sh <image tag>        # e.g. the commit's short hash Cloud Build tagged
+#   sudo /opt/ow/next/deploy.sh <image tag>   # the workflow: deploy/ staged in /opt/ow/next, installed by this script
 # Writes .env from Secret Manager (the secret `ow-env`: every setting and secret the stack reads), pulls the
 # images, runs the migrations and recreates what changed. The previous tag is kept in .previous-tag for a rollback
-# (`deploy.sh $(cat .previous-tag)`).
-# Nothing in /opt/ow changes until every image is pulled: a deploy cut off while pulling (it happened on 2026-11-20,
-# the 1 GB VM in swap) leaves .env, .current-tag and .previous-tag as they were.
+# (`sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.previous-tag)"'`: the tag files are root's).
+# Nothing in /opt/ow changes until ow-env passes its checks and every image is pulled: a deploy cut off while pulling
+# (it happened on 2026-11-20, the 1 GB VM in swap) leaves .env, the tag files and the deploy files as they were. Run
+# from /opt/ow/next, the new deploy files (compose file, Caddyfile, scripts) are installed only then, together with
+# the new .env, so the two always match (a compose file that needs a setting the old .env lacks would stop every
+# compose command on the VM, the nightly backup's included).
 set -euo pipefail
-cd "${OW_DIR:-/opt/ow}"
+OW=${OW_DIR:-/opt/ow}
+SRC=$(cd "$(dirname "$0")" && pwd -P)
+cd "$OW"
+OW=$(pwd -P)
+# Only two places: the installed copy, or the workflow's staged one (installed, then removed, below).
+case "$SRC" in "$OW" | "$OW/next") ;; *) echo "Run deploy.sh from $OW or $OW/next, not $SRC" >&2; exit 1 ;; esac
 
 TAG=${1:?usage: deploy.sh <image tag>}
+# Only a tag's characters (it comes from a file on a rollback).
+[[ "$TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "Not a valid image tag: $TAG" >&2; exit 1; }
 PROJECT=optiply-workflows
 PREFIX=us-east1-docker.pkg.dev/$PROJECT/ow
+# The project folder is /opt/ow also when the compose file read is next/'s (same project name, same .env).
+dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077
+# A deploy that stops before the move below leaves no half-made .env.new.
+trap 'rm -f "$OW/.env.new"' EXIT
 {
   gcloud secrets versions access latest --secret=ow-env --project="$PROJECT"
   echo
@@ -30,23 +45,50 @@ if [ "$(grep -c '^POSTGRES_PASSWORD=' .env.new)" != 1 ] || ! grep -Eq '^POSTGRES
   exit 1
 fi
 
-# One image at a time: pulling them all at once pushed the 1 GB VM deep into swap.
-COMPOSE_PARALLEL_LIMIT=1 docker compose -f docker-compose.prod.yml --env-file .env.new pull --quiet
+# One image at a time: pulling them all at once pushed the 1 GB VM deep into swap. With the compose file that will be
+# installed, which also checks that it reads with the new .env.
+COMPOSE_PARALLEL_LIMIT=1 dc -f "$SRC/docker-compose.prod.yml" --env-file .env.new pull --quiet
 
+# Everything checked: the new deploy files and the new .env go in together.
+if [ "$SRC" != "$OW" ]; then
+  for f in "$SRC"/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || { echo "Not a plain file in $SRC: $f" >&2; exit 1; }
+  done
+  cp "$SRC"/* "$OW"/
+  chmod +x "$OW"/*.sh
+fi
 mv .env.new .env
+[ "$SRC" = "$OW" ] || rm -rf "$SRC"
+PREV=""
+[ -f .current-tag ] && PREV=$(cat .current-tag)
 # Deploying the running version again keeps the version before it as the rollback.
-if [ -f .current-tag ] && [ "$(cat .current-tag)" != "$TAG" ]; then cp .current-tag .previous-tag; fi
+if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then cp .current-tag .previous-tag; fi
+
 # Postgres first, then the superuser gets ow-env's password: POSTGRES_PASSWORD only applies when the database is first
 # made, so an existing one keeps its old password until this. Every deploy sets it again (a change by hand is undone).
-# psql reads it from the container's environment (\getenv), so it never shows in a command line.
-docker compose -f docker-compose.prod.yml up -d --wait postgres
-docker compose -f docker-compose.prod.yml exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U ow -d optiply_workflows <<'SQL'
+# psql reads it from the container's environment (\getenv), so it never shows in a command line; the session logs no
+# failed statement, so a failed ALTER doesn't write the password to Postgres's log.
+dc -f docker-compose.prod.yml up -d --wait postgres
+dc -f docker-compose.prod.yml exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U ow -d optiply_workflows <<'SQL'
+SET log_min_error_statement = panic;
 \getenv pw POSTGRES_PASSWORD
 ALTER ROLE ow PASSWORD :'pw';
 SQL
-docker compose -f docker-compose.prod.yml up -d --remove-orphans
+# From here the app still running may hold the old password. If the rest fails (a migration, a pull, the VM in swap),
+# the version that was running comes back with the new .env, so a failed deploy leaves the old version serving, as
+# before the password was set here. Then the deploy still fails.
+if ! dc -f docker-compose.prod.yml up -d --remove-orphans; then
+  echo "deploy.sh: starting $TAG failed; bringing ${PREV:-the running version} back up" >&2
+  if [ -n "$PREV" ]; then
+    # Every service but migrate (the older image's migrations are already in), at the running version.
+    services=$(dc -f docker-compose.prod.yml config --services | grep -vx migrate) || true
+    # shellcheck disable=SC2086 # one service name per word
+    IMAGE_TAG=$PREV dc -f docker-compose.prod.yml up -d --no-deps $services || true
+  fi
+  exit 1
+fi
 echo "$TAG" >.current-tag
 
 # Old images go: the disk is small.
 docker image prune -af --filter "until=168h" >/dev/null || true
-docker compose -f docker-compose.prod.yml ps --format '{{.Service}}: {{.Status}}'
+dc -f docker-compose.prod.yml ps --format '{{.Service}}: {{.Status}}'

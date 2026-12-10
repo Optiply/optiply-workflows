@@ -78,7 +78,8 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ow -d optiply_workflows"]
+      # Over TCP: while the image first makes a database it runs a server on the socket only, which isn't ready yet.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ow -d optiply_workflows"]
       interval: 5s
       timeout: 3s
       retries: 60

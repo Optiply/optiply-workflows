@@ -144,12 +144,15 @@ jobs:
       - name: Copy deploy/ to the VM
         if: steps.version.outputs.deploy == 'true'
         run: |
+          # Staged in /opt/ow/next: deploy.sh (run from there) installs the files only once ow-env passes its checks and
+          # the images are pulled, with the new .env. Copied straight into /opt/ow, a compose file that needs a setting
+          # the old .env lacks stopped every compose command on the VM, the nightly backup's too.
           mkdir -p /tmp/ow && cp deploy/* apps/code-executor/seccomp.json /tmp/ow/
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
             --command 'rm -rf /tmp/ow-deploy && mkdir -p /tmp/ow-deploy'
           gcloud compute scp /tmp/ow/* "$VM":/tmp/ow-deploy/ --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command 'sudo cp /tmp/ow-deploy/* /opt/ow/ && sudo chmod +x /opt/ow/*.sh && rm -rf /tmp/ow-deploy'
+            --command 'sudo rm -rf /opt/ow/next && sudo mkdir -m 700 /opt/ow/next && sudo cp /tmp/ow-deploy/* /opt/ow/next/ && sudo chmod +x /opt/ow/next/*.sh && rm -rf /tmp/ow-deploy'
 
       - name: Deploy
         id: deploy
@@ -164,7 +167,7 @@ jobs:
             gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet --command "$1"
           }
           vm "sudo systemd-run --unit=$UNIT --remain-after-exit --property=StandardOutput=append:/var/log/$UNIT.log \
-            --property=StandardError=append:/var/log/$UNIT.log /opt/ow/deploy.sh $TAG"
+            --property=StandardError=append:/var/log/$UNIT.log /opt/ow/next/deploy.sh $TAG"
           echo "Started $UNIT on $VM (its log: /var/log/$UNIT.log)"
           deadline=$((SECONDS + 1500))
           state=""
@@ -217,5 +220,5 @@ jobs:
           done
           echo "::error::$SITE/api/health didn't answer 200 within 3 minutes: rolling back"
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command 'sudo /opt/ow/deploy.sh $(cat /opt/ow/.previous-tag)'
+            --command "sudo sh -c '/opt/ow/deploy.sh \"\$(cat /opt/ow/.previous-tag)\"'"
           exit 1

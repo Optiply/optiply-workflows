@@ -2,9 +2,17 @@
 # The nightly database backup (cron, deploy/vm-setup.sh; docs/runbooks/deploy.md and backup.md): a pg_dump to the
 # bucket gs://optiply-workflows-backups, which deletes dumps after 30 days. The encryption keys are NOT in it: they
 # live in Secret Manager (`ow-env`), apart from the backups on purpose.
+# The dump goes to a file first and is uploaded only if pg_dump succeeded and the file holds a readable archive: a
+# failed dump piped straight to the bucket left an empty object that looks like a backup in a listing.
 set -euo pipefail
 cd /opt/ow
 STAMP=$(date -u +%Y-%m-%dT%H%M)
-docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U ow -Fc optiply_workflows \
-  | gcloud storage cp - "gs://optiply-workflows-backups/ow-$STAMP.dump"
-echo "$(date -u) backup ow-$STAMP.dump done"
+umask 077
+DUMP=$(mktemp /var/tmp/ow-backup.XXXXXX)
+trap 'rm -f "$DUMP"' EXIT
+docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U ow -Fc optiply_workflows >"$DUMP"
+# A custom-format dump starts with PGDMP and lists its contents.
+[ "$(head -c 5 "$DUMP")" = PGDMP ] || { echo "$(date -u) backup FAILED: the dump is empty or not an archive" >&2; exit 1; }
+docker compose -f docker-compose.prod.yml exec -T postgres pg_restore --list <"$DUMP" >/dev/null
+gcloud storage cp "$DUMP" "gs://optiply-workflows-backups/ow-$STAMP.dump"
+echo "$(date -u) backup ow-$STAMP.dump done ($(wc -c <"$DUMP") bytes)"
