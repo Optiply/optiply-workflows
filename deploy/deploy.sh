@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Deploys a version on the VM (docs/runbooks/deploy.md). Run as root:
 #   sudo /opt/ow/deploy.sh <image tag>        # e.g. the commit's short hash Cloud Build tagged
-#   sudo /opt/ow/next/deploy.sh <image tag>   # the workflow: deploy/ staged in /opt/ow/next, installed by this script
+#   sudo /opt/ow/next.XXXXXXXX/deploy.sh <tag> # the workflow: deploy/ staged in its own folder, installed by this script
 # Writes .env from Secret Manager (the secret `ow-env`: every setting and secret the stack reads), pulls the
 # images, runs the migrations and recreates what changed. The previous tag is kept in .previous-tag for a rollback
 # (`sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.previous-tag)"'`: the tag files are root's).
 # Nothing in /opt/ow changes until ow-env passes its checks and every image is pulled: a deploy cut off while pulling
 # (it happened on 2026-11-20, the 1 GB VM in swap) leaves .env, the tag files and the deploy files as they were. Run
-# from /opt/ow/next, the new deploy files (compose file, Caddyfile, scripts) are installed only then, together with
+# from a staging folder (/opt/ow/next.XXXXXXXX), the new deploy files (compose file, Caddyfile, scripts) are installed only then, together with
 # the new .env, so the two always match (a compose file that needs a setting the old .env lacks would stop every
 # compose command on the VM, the nightly backup's included).
 set -euo pipefail
@@ -15,8 +15,11 @@ OW=${OW_DIR:-/opt/ow}
 SRC=$(cd "$(dirname "$0")" && pwd -P)
 cd "$OW"
 OW=$(pwd -P)
-# Only two places: the installed copy, or the workflow's staged one (installed, then removed, below).
-case "$SRC" in "$OW" | "$OW/next") ;; *) echo "Run deploy.sh from $OW or $OW/next, not $SRC" >&2; exit 1 ;; esac
+# Only from the installed copy, or from a staging folder of one deploy's own (installed, then removed, below).
+if [ "$SRC" != "$OW" ] && ! [[ "$SRC" =~ ^"$OW"/next\.[A-Za-z0-9]{8}$ ]]; then
+  echo "Run deploy.sh from $OW or a staging folder $OW/next.XXXXXXXX, not $SRC" >&2
+  exit 1
+fi
 
 TAG=${1:?usage: deploy.sh <image tag>}
 # Only a tag's characters (it comes from a file on a rollback).
@@ -28,9 +31,12 @@ dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077
 # One deploy at a time (a rollback started while a stuck deploy still runs, a deploy by hand near 18:00): the second
-# waits up to 15 minutes for the first, then gives up without touching anything.
+# waits up to 10 minutes for the first, then gives up without touching anything. Each staged deploy has its own folder,
+# so the waiting one's files are its own.
 exec 9>/run/ow-deploy.lock
-flock -w 900 9 || { echo "Another deploy.sh is still running after 15 minutes: not deploying $TAG" >&2; exit 1; }
+flock -w 600 9 || { echo "Another deploy.sh is still running after 10 minutes: not deploying $TAG" >&2; exit 1; }
+# Staging folders a failed deploy left behind (a day old: a waiting deploy's is minutes old).
+find "$OW" -maxdepth 1 -type d -name 'next.*' -mmin +1440 ! -path "$SRC" -exec rm -rf {} +
 # A deploy that stops before the moves below leaves no half-made .env.new, tag file or deploy file.
 trap 'rm -f "$OW/.env.new" "$OW/.current-tag.new" "$OW/.previous-tag.new" "$OW"/.new.*' EXIT
 {
@@ -98,6 +104,9 @@ SET log_duration = off;
 SET log_min_duration_statement = -1;
 SET log_min_duration_sample = -1;
 SET log_transaction_sample_rate = 0;
+SET debug_print_parse = off;
+SET debug_print_rewritten = off;
+SET debug_print_plan = off;
 \getenv pw POSTGRES_PASSWORD
 \if :{?pw}
 SELECT :'pw' ~ '^[A-Za-z0-9_-]{32,}$' AS pw_ok \gset

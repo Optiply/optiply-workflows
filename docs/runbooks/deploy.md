@@ -89,7 +89,7 @@ payloads and the run logs with it). Then `deploy.sh`. The encryption keys in `ow
 removed). **Once a day, weekdays at 18:00 Amsterdam time** (since 2026-11-19; before, every merge deployed),
 `.github/workflows/deploy.yml` deploys the latest commit on `main` that passed CI, unless production already runs it
 (`/opt/ow/.current-tag`): Cloud Build builds the images (tag = the commit's 7-character hash), `deploy/` is staged on
-the VM in `/opt/ow/next`, `next/deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
+the VM in a folder of its own (`/opt/ow/next.XXXXXXXX`), its `deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
 back and the run fails: to `.previous-tag` if the new version was installed (`.current-tag` = it), otherwise the
 version still running is deployed again (`deploy.sh` stopped before changing it; `.previous-tag` is then two back).
 With neither tag file readable it says so and doesn't roll back. Merging to `main` doesn't deploy: several merges a day go out together.
@@ -114,14 +114,14 @@ With neither tag file readable it says so and doesn't roll back. Merging to `mai
   the 1 GB VM went deep into swap pulling five images at once, the app restarted, and the SSH session running
   `deploy.sh` dropped after it had already rewritten `.env` and `.previous-tag`.
 - **Staged deploy files** (since 2026-12): the workflow uploads `deploy/` to a new, randomly named folder
-  (`/tmp/ow-deploy.XXXXXXXX`, the deploy user's, mode 700), moves it as root to `/opt/ow/next` (root's, mode 700) and
-  runs `next/deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
+  (`/tmp/ow-deploy.XXXXXXXX`, the deploy user's, mode 700), moves it as root to a staging folder of its own (`/opt/ow/next.XXXXXXXX`, root's, mode 700,
+  so two deploys, one by hand, can't swap each other's files) and runs that folder's `deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
   `/opt/ow` together with the new `.env` (each copied to `.new.<name>` first, then all renamed into place, `.env` first,
   so a full disk can't leave a cut-off file, and a deploy stopped between renames leaves the old compose file with the
-  new `.env`, which works; `next` is removed). One `deploy.sh` at a time (`flock` on `/run/ow-deploy.lock`; a second
-  waits up to 15 minutes). The tag files are written beside and renamed, so they're never left empty. Why: the files used to go straight into `/opt/ow`, so a
+  new `.env`, which works; the staging folder is removed). One `deploy.sh` at a time (`flock` on `/run/ow-deploy.lock`;
+  a second waits up to 10 minutes, which counts against the workflow's 25-minute deploy deadline). The tag files are written beside and renamed, so they're never left empty. Why: the files used to go straight into `/opt/ow`, so a
   compose file needing a setting the old `.env` lacked (a refused deploy) stopped every compose command on the VM, the
-  03:00 backup's too. A `next` left by a failed deploy is replaced by the next run; `/opt/ow/deploy.sh` by hand ignores it.
+  03:00 backup's too. A staging folder left by a failed deploy is removed by a deploy a day later; `/opt/ow/deploy.sh` by hand ignores it.
 - **A failure after the password is set:** `deploy.sh` sets `ow`'s password before starting the new version. If that
   start fails (a migration, a pull, swap), it brings the running version back up (every service but `migrate`) with the
   new `.env` and fails, so a failed deploy leaves the old version serving; the health check's rollback follows.

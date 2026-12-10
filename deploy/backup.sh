@@ -13,8 +13,9 @@ flock -w 1800 9 || { echo "$(date -u) backup FAILED: another backup still runnin
 # With the lock held, any dump here was left by a backup killed before its trap ran (the OOM killer, a reboot): a
 # full copy of the data, removed.
 find /var/tmp -maxdepth 1 -name 'ow-backup.*' -type f -user root -delete
-# The time once the lock is held: a backup that waited mustn't reuse the first one's name (the VM may not overwrite).
-STAMP=$(date -u +%Y-%m-%dT%H%M)
+# The time once the lock is held, to the second: a backup that waited mustn't reuse the first one's name (the VM may
+# not overwrite).
+STAMP=$(date -u +%Y-%m-%dT%H%M%S)
 DUMP=$(mktemp /var/tmp/ow-backup.XXXXXX)
 trap 'rm -f "$DUMP"' EXIT
 docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U ow -Fc optiply_workflows >"$DUMP"

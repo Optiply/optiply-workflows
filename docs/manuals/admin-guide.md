@@ -885,8 +885,8 @@ computer needs to be on: it all runs in GitHub and Google Cloud. The **Deploy** 
 1. takes the newest commit on `main` whose CI (the tests) passed. If production already runs it, it stops: nothing new
    to deploy. Changes to the documentation alone never run CI, so they never cause a deploy;
 2. builds the images on Cloud Build, tagged with the commit's 7-character hash (about 8 minutes);
-3. copies the deployment files to the VM, into `/opt/ow/next`;
-4. runs `/opt/ow/next/deploy.sh <tag>` there, which fetches the settings from Secret Manager and checks them, pulls the
+3. copies the deployment files to the VM, into a folder of that deploy's own (`/opt/ow/next.XXXXXXXX`);
+4. runs that folder's `deploy.sh <tag>`, which fetches the settings from Secret Manager and checks them, pulls the
    images, installs the new deployment files into `/opt/ow` together with the settings, runs the database migrations
    and restarts what changed;
 5. checks `https://104-196-197-26.sslip.io/api/health` for up to 3 minutes. If it doesn't answer 200, it **rolls back**
@@ -941,8 +941,8 @@ gcloud builds submit --project optiply-workflows --region us-east1 \
 ```
 
 Then on the server: `sudo /opt/ow/deploy.sh <tag>`. If files in `deploy/` changed in that commit, put them (with
-`apps/code-executor/seccomp.json`) in a fresh `/opt/ow/next` owned by root, mode 700, and run
-`sudo /opt/ow/next/deploy.sh <tag>` instead, as the Deploy workflow does: it installs them only once the settings and
+`apps/code-executor/seccomp.json`) in a staging folder of your own owned by root, mode 700, and run its `deploy.sh <tag>`
+instead, as the Deploy workflow does: it installs them only once the settings and
 images check out. Never copy them straight into `/opt/ow`. On the server, make a private upload folder:
 
 ```bash
@@ -950,13 +950,14 @@ mktemp -d /tmp/ow-deploy.XXXXXXXX        # prints its name, e.g. /tmp/ow-deploy.
 ```
 
 From your machine, `gcloud compute scp deploy/* apps/code-executor/seccomp.json ow-prod:<that folder>/ --zone
-us-east1-b --project optiply-workflows --tunnel-through-iap`. Then on the server (the `rm` clears a `next` a failed
-deploy left behind, so none of its files mix in):
+us-east1-b --project optiply-workflows --tunnel-through-iap` (from a clean checkout: `git status deploy/` shows nothing).
+Then on the server:
 
 ```bash
-sudo sh -c 'rm -rf /opt/ow/next && mkdir -m 700 /opt/ow/next && cp <that folder>/* /opt/ow/next/ && chmod +x /opt/ow/next/*.sh'
+NEXT=$(sudo mktemp -d /opt/ow/next.XXXXXXXX)      # root's, mode 700, this deploy's own
+sudo sh -c "cp <that folder>/* $NEXT/ && chmod +x $NEXT/*.sh"
 rm -rf <that folder>
-sudo /opt/ow/next/deploy.sh <tag>
+sudo $NEXT/deploy.sh <tag>
 ```
 
 ### Changing a server setting
