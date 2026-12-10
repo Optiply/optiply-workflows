@@ -692,6 +692,27 @@ test('as a hook: exit 2 with a reason, exit 0 when allowed, exit 2 on bad input'
   assert.ok(passes(run(JSON.stringify({ ...grep, cwd: join(dir, 'without') }))))
 })
 
+test("Read, Grep and Glob: the data volume's spelling reaches no more than the plain path, other volumes nothing", () => {
+  const home = homedir()
+  for (const event of [
+    { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data${home}/.zshrc` } },
+    { tool_name: 'Read', tool_input: { file_path: `/System/Volumes/Data${home}/Desktop/notes.txt` } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: `/System/Volumes/Data${home}` } },
+    { tool_name: 'Glob', tool_input: { pattern: `/System/Volumes/Data${home}/Documents/**` } },
+    { tool_name: 'Read', tool_input: { file_path: '/System/Volumes/Preboot/x' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/System/Volumes' } },
+    { tool_name: 'Read', tool_input: { file_path: '/.vol/16777234/2' } },
+  ])
+    assert.ok(decide(event), JSON.stringify(event.tool_input))
+  assert.equal(
+    decide({
+      tool_name: 'Read',
+      tool_input: { file_path: `/System/Volumes/Data${join(REPO, 'README.md')}` },
+    }),
+    null,
+  )
+})
+
 test('commands that need the network are refused with that reason', () => {
   const net = (command) => decide({ tool_name: 'Bash', tool_input: { command } })
   for (const command of [
@@ -748,6 +769,14 @@ test('Read, Grep and Glob may not open the review folder (sandboxed code writes 
     { tool_name: 'Grep', tool_input: { pattern: 'x', path: REPO, glob: '../../../../../../tmp/**' } },
     { tool_name: 'Glob', tool_input: { pattern: '{../../../../../../private/tmp/ow-review-501,x}/**' } },
     { tool_name: 'Glob', tool_input: { pattern: '~/../../private/tmp/**' } },
+    // The data volume's own spelling of the same places.
+    {
+      tool_name: 'Read',
+      tool_input: { file_path: `/System/Volumes/Data${root}/run-0123456789abcdef/home/x` },
+    },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/System/Volumes/Data/private/tmp' } },
+    { tool_name: 'Grep', tool_input: { pattern: 'x', path: '/system/volumes/data/PRIVATE/tmp' } },
+    { tool_name: 'Glob', tool_input: { pattern: '/System/Volumes/Data/private/tmp/**' } },
   ])
     assert.match(decide(event) ?? '', /review folder/, JSON.stringify(event.tool_input))
   for (const event of [

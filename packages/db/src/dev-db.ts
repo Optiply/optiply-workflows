@@ -56,7 +56,8 @@ if (password) {
     }
     await old.stop()
   } catch (error) {
-    await old?.stop().catch(() => {})
+    // stop() never settles when the server already exited: 5 seconds at most.
+    await Promise.race([old?.stop().catch(() => {}), new Promise((done) => setTimeout(done, 5000).unref())])
     // Changed already, by a try that stopped before saving it? Then the pending one opens it.
     try {
       await (await start(password)).stop()

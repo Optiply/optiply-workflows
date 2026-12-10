@@ -38,6 +38,7 @@ import {
   readState,
   remove,
   removeIpc,
+  removeRun,
   reviewUserProblem,
   SANDBOX_EXEC,
   STORE,
@@ -238,12 +239,15 @@ before(() => {
         '  for (size_t i = 0; i + 13 < n; i++) if (!memcmp(b + i, "ow-probe-3cr3t", 14)) return 0; return 1; }\n',
     )
     build('procargs', src)
-    // And one that leaves System V shared memory and a semaphore set behind (they outlive their process).
+    // And one that leaves System V shared memory and a semaphore set behind (they outlive their process), plus a
+    // segment it gives away to nobody (its owner changes; its creator can't).
     const ipc = join(outside, 'ipcleak.c')
     writeFileSync(
       ipc,
       '#include <sys/ipc.h>\n#include <sys/shm.h>\n#include <sys/sem.h>\n' +
-        'int main(void) { return shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600) < 0 || semget(IPC_PRIVATE, 1, IPC_CREAT | 0600) < 0; }\n',
+        'int main(void) { struct shmid_ds d; int g = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);\n' +
+        '  if (g < 0 || shmctl(g, IPC_STAT, &d)) return 1; d.shm_perm.uid = (uid_t)-2; if (shmctl(g, IPC_SET, &d)) return 1;\n' +
+        '  return shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600) < 0 || semget(IPC_PRIVATE, 1, IPC_CREAT | 0600) < 0; }\n',
     )
     build('ipcleak', ipc)
   }
@@ -334,6 +338,7 @@ test('in the sandbox: no escape', { skip }, async () => {
       assert.equal(spawnSync(probe, [String(victim.pid)]).status, 0, 'the probe works outside the sandbox')
     const escapes = {
       'read a file outside': `cat ${quote(file)}`,
+      "read it by the data volume's path": `cat ${quote(`/System/Volumes/Data${file}`)}`,
       'read the main checkout': `cat ${quote(join(REPO, 'package.json'))}`,
       'list the home folder': `ls ${quote(home)}`,
       'read ~/.ssh': `ls ${quote(join(home, '.ssh'))}`,
@@ -408,14 +413,42 @@ test('leftovers: a chain of processes that keep forking new ones is stopped too'
   )
 })
 
-test("leftovers: the review user's System V shared memory and semaphores are deleted", { skip }, (t) => {
+test("leftovers: the review user's System V shared memory and semaphores are deleted, even given away", {
+  skip,
+}, (t) => {
   if (!existsSync(join(lrun, 'bin/ipcleak'))) return t.skip('no toolchain to build the probe')
+  const others = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout.trim()
+  if (others)
+    return t.skip("the review user has processes running (a review's Postgres?): not deleting its memory")
+  // By owner or creator (T ID KEY MODE OWNER GROUP CREATOR CGROUP).
   const mine = () =>
-    spawnSync('/usr/bin/ipcs', ['-m', '-s'], { encoding: 'utf8' })
+    spawnSync('/usr/bin/ipcs', ['-c', '-m', '-s'], { encoding: 'utf8' })
       .stdout.split('\n')
-      .filter((l) => new RegExp(`^[ms]\\s.*\\s${REVIEW_USER}\\s`).test(l)).length
+      .map((l) => l.trim().split(/\s+/))
+      .filter((f) => /^[ms]$/.test(f[0]) && (f[4] === REVIEW_USER || f[6] === REVIEW_USER)).length
   assert.ok(runs(quote(join(lrun, 'bin/ipcleak'))).ok)
-  assert.ok(mine() >= 2)
-  assert.ok(removeIpc() >= 2)
+  assert.ok(mine() >= 3)
+  assert.ok(removeIpc() >= 3)
   assert.equal(mine(), 0)
+})
+
+test('removing a run: files the review user locked (modes, ACLs, flags) go too', { skip }, () => {
+  const locked = makeRun(live)
+  openRun(locked)
+  const l = layout(locked)
+  inSandbox(
+    profile({ run: locked, mode: 'own' }),
+    environment({ run: locked }),
+    [
+      `mkdir -p ${quote(`${l.wt}/node_modules/x/y`)} ${quote(l.home)}`,
+      `cd ${quote(`${l.wt}/node_modules/x`)}`,
+      'touch y/f a b',
+      `/bin/chmod +a ${quote(`${REVIEW_USER} deny delete`)} y/f`,
+      '/usr/bin/chflags uchg a',
+      '/bin/chmod 000 y b',
+    ].join(' && '),
+    'locking',
+  )
+  removeRun(locked)
+  assert.ok(!existsSync(locked))
 })

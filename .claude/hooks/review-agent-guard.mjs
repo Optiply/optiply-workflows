@@ -408,18 +408,28 @@ const SECRET_PATH = [
  * of it that exists, then the rest as written.
  */
 function real(p) {
-  let head = p
+  let head = dataVolume(p)
   let tail = ''
   for (;;) {
     try {
-      const r = realpathSync.native(head)
+      const r = dataVolume(realpathSync.native(head))
       return tail ? posix.join(r, tail) : r
     } catch {
-      if (head === '/' || !head.includes('/')) return posix.normalize(p)
+      if (head === '/' || !head.includes('/')) return dataVolume(posix.normalize(p))
       tail = tail ? posix.join(posix.basename(head), tail) : posix.basename(head)
       head = posix.dirname(head)
     }
   }
+}
+
+/**
+ * `p` without the data volume's own spelling: macOS reaches /Users, /private and the rest of the data volume through
+ * /System/Volumes/Data too, and realpath leaves that spelling as it is, so every check would miss it.
+ */
+function dataVolume(p) {
+  return /^\/+system\/+volumes\/+data(\/|$)/i.test(p)
+    ? `/${p.replace(/^\/+system\/+volumes\/+data\/*/i, '')}`
+    : p
 }
 
 /** True when `p` is `root` or under it, ignoring letter case (the Mac's disk does: /users/x is /Users/x). */
@@ -1083,7 +1093,7 @@ function checkWords(words) {
       const plain = rest.filter((t) => !t.startsWith('-'))
       const targets = rest.includes('-e') || rest.includes('-f') ? plain : plain.slice(1)
       return (targets.length ? targets : ['.']).some(holdsEnvFile)
-        ? "a recursive grep over a folder with a .env file (add --exclude='.env*', or use rg, which skips it)"
+        ? "a recursive grep over a folder with a .env file (add --exclude='.env*', or use git grep -n, which reads only tracked files)"
         : null
     }
     case 'uniq': {
@@ -1663,7 +1673,22 @@ export function decide(event) {
     return check(command) ?? needsNetwork(command)
   }
   if (['Read', 'Grep', 'Glob'].includes(event.tool_name))
-    return reviewFolder(event.tool_name, input) ?? checkPath(event.tool_name, input)
+    return (
+      otherVolume(event.tool_name, input) ??
+      reviewFolder(event.tool_name, input) ??
+      checkPath(event.tool_name, input)
+    )
+  return null
+}
+
+/** Read, Grep and Glob may not use another volume's path (/System/Volumes/…, /.vol/…): the checks can't place it. */
+function otherVolume(tool, input) {
+  for (const value of [input.file_path, input.path, tool === 'Glob' ? input.pattern : input.glob]) {
+    if (typeof value !== 'string' || !value) continue
+    const p = dataVolume(value.replace(/^~(?=\/|$)/, HOME))
+    if (/^\/+(system\/+volumes|\.vol)(\/|$)/i.test(p) || /^\/+\.vol(\/|$)/i.test(absolute(value) ?? ''))
+      return `${tool} on another volume's path (${value}): use the plain path`
+  }
   return null
 }
 
@@ -1676,7 +1701,7 @@ const REVIEW_ROOTS = [REVIEW_ROOT, REVIEW_ROOT.replace(/^\/private/, '')]
  * wildcard), resolved against the path it searches.
  */
 function reviewFolder(tool, input) {
-  const reason = `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, rg, git show)`
+  const reason = `${tool} in the review folder (sandboxed code writes there): read the copy with Bash (cat -n, sed -n, git grep -n, git show)`
   const reaches = (p, recursive) =>
     p &&
     REVIEW_ROOTS.some((root) => inside(p, root) || (recursive && inside(root, p.replace(/\/+$/, '') || '/')))

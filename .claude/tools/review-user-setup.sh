@@ -29,13 +29,28 @@ if [ -z "$OWNER" ] || [ "$OWNER" = root ]; then
 fi
 
 if [ "${1:-}" = --remove ]; then
-  pkill -9 -U "$NAME" 2>/dev/null || true
-  # What it left: its folders in review copies (you can't delete them without it), its System V shared memory.
-  shopt -s nullglob
-  for d in /private/tmp/ow-review-*/run-*/{wt,home,fetch}; do
-    if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %Su "$d")" = "$NAME" ]; then rm -rf "$d"; fi
+  # Every process of it, even ones that keep forking: freeze, then kill, until none is left.
+  for _ in $(seq 1 20); do
+    pgrep -U "$NAME" >/dev/null || break
+    pkill -STOP -U "$NAME" 2>/dev/null || true
+    pkill -9 -U "$NAME" 2>/dev/null || true
+    sleep 0.2
   done
-  ipcs -m -s | awk -v u="$NAME" '($1 == "m" || $1 == "s") && $5 == u { print "-" $1, $2 }' | xargs -n 2 ipcrm 2>/dev/null || true
+  # What it left in your review folder (you can't delete it without it): only in yours, private and not a link, so
+  # nobody can swap a folder in between the check and the delete.
+  ROOT=/private/tmp/ow-review-$(id -u "$OWNER")
+  if [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ "$(stat -f %Su "$ROOT")" = "$OWNER" ]; then
+    shopt -s nullglob
+    for run in "$ROOT"/run-*; do
+      [ -d "$run" ] && [ ! -L "$run" ] && [ "$(stat -f %Su "$run")" = "$OWNER" ] || continue
+      for d in "$run"/wt "$run"/home "$run"/fetch; do
+        if [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -f %Su "$d")" = "$NAME" ]; then rm -rf "$d"; fi
+      done
+    done
+  fi
+  # Its System V shared memory and semaphores, by owner or creator.
+  ipcs -c -m -s | awk -v u="$NAME" '($1 == "m" || $1 == "s") && ($5 == u || $7 == u) { print "-" $1, $2 }' |
+    xargs -n 2 ipcrm 2>/dev/null || true
   rm -f "$RULE_FILE"
   rm -rf "$HOME_DIR"
   dscl . -delete "/Users/$NAME" 2>/dev/null || true

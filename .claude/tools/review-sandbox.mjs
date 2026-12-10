@@ -391,12 +391,14 @@ export function makeRun(root) {
 /** Lets the review user into a run made by makeRun, once the main session's own files are in it. */
 export const openRun = (run) => grant(run, 'list,search,add_subdirectory')
 
-/** The review user's processes (pids). */
-const reviewPids = () =>
-  (spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' }).stdout ?? '')
-    .split('\n')
-    .map(Number)
-    .filter(Boolean)
+/** The review user's processes (pids); throws when ps fails (an empty list must mean none). */
+function reviewPids() {
+  const ps = spawnSync('/bin/ps', ['-U', REVIEW_USER, '-o', 'pid='], { encoding: 'utf8' })
+  // ps exits 1 when it lists nothing; anything else, or no output to read, is a failure.
+  if (ps.error || ps.status > 1 || typeof ps.stdout !== 'string')
+    throw new Error(`can't list ${REVIEW_USER}'s processes (ps: ${ps.error?.message ?? ps.status})`)
+  return ps.stdout.split('\n').map(Number).filter(Boolean)
+}
 
 /** Sends `signal` as the review user: to `pids`, or to every process of its own (kill -1; that kill gets it too). */
 function signal(sig, pids = null) {
@@ -441,12 +443,15 @@ export function killLeftovers() {
  * few of them (32 shared memory segments), so leftovers could keep the user's own Postgres from starting.
  */
 export function removeIpc() {
-  const ipcs = spawnSync('/usr/bin/ipcs', ['-m', '-s'], { encoding: 'utf8' })
+  const ipcs = spawnSync('/usr/bin/ipcs', ['-c', '-m', '-s'], { encoding: 'utf8' })
+  if (ipcs.status !== 0)
+    throw new Error(`can't list shared memory (ipcs: ${ipcs.error?.message ?? ipcs.status})`)
   const args = []
-  for (const line of (ipcs.stdout ?? '').split('\n')) {
-    // T ID KEY MODE OWNER GROUP
-    const m = /^([ms])\s+(\d+)\s+\S+\s+\S+\s+(\S+)\s/.exec(line)
-    if (m && m[3] === REVIEW_USER) args.push(`-${m[1]}`, m[2])
+  for (const line of ipcs.stdout.split('\n')) {
+    // T ID KEY MODE OWNER GROUP CREATOR CGROUP: by owner or creator (the owner can be given away; the creator can't,
+    // and the creator may still delete it).
+    const m = /^([ms])\s+(\d+)\s+\S+\s+\S+\s+(\S+)\s+\S+\s+(\S+)\s/.exec(line)
+    if (m && (m[3] === REVIEW_USER || m[4] === REVIEW_USER)) args.push(`-${m[1]}`, m[2])
   }
   if (args.length)
     inSandbox(profile({ mode: 'ipc' }), {}, `/usr/bin/ipcrm ${args.join(' ')}`, 'deleting shared memory')
@@ -472,7 +477,14 @@ export function removeRun(run) {
       inSandbox(
         profile({ run, mode: 'own' }),
         { PATH: '/usr/bin:/bin' },
-        `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null; /usr/bin/find ${theirs.map(quote).join(' ')} -mindepth 1 -delete`,
+        // Flags, modes and ACLs it may have set to keep its files are undone first (modes before ACLs: a closed
+        // folder can't be entered; links aren't followed).
+        [
+          `/usr/bin/chflags -R nouchg,nouappnd ${theirs.map(quote).join(' ')} 2>/dev/null`,
+          `/bin/chmod -R u+rwX ${theirs.map(quote).join(' ')} 2>/dev/null`,
+          `/bin/chmod -R -N ${theirs.map(quote).join(' ')} 2>/dev/null`,
+          `/usr/bin/find ${theirs.map(quote).join(' ')} -mindepth 1 -delete`,
+        ].join('; '),
         `deleting ${run}'s files as ${REVIEW_USER}`,
       )
     } catch (error) {
@@ -481,8 +493,9 @@ export function removeRun(run) {
   rmSync(run, { recursive: true, force: true })
 }
 
-/** Where `remove` keeps the commit whose copy it removed (verify reads it after the copy is gone). */
-export const reviewedFile = (root) => `${root}.reviewed`
+/** Where `remove` keeps the commit whose copy it removed (verify reads it after the copy is gone): in the private
+ * review folder, which `remove` then keeps. */
+export const reviewedFile = (root) => `${root}/reviewed.json`
 
 /** The last removed copy's { sha, ref } when the file is ours, plain and private; else null. */
 function readReviewed(root) {
@@ -499,7 +512,8 @@ function readReviewed(root) {
 
 /**
  * Deletes the review folder: its state first (the guard then blocks Bash), then every process of the review user, its
- * shared memory, and the runs. `record`: keep the copy's commit for verify (the command line's remove does).
+ * shared memory, and the runs. `record`: keep the copy's commit for verify in the (then otherwise empty) folder; the
+ * command line's remove does.
  */
 export function remove(root = REVIEW_ROOT, { kill = true, record = false } = {}) {
   let killed = []
@@ -524,7 +538,7 @@ export function remove(root = REVIEW_ROOT, { kill = true, record = false } = {})
   }
   if (existsSync(root)) {
     for (const name of readdirSync(root)) if (/^run-/.test(name)) removeRun(`${root}/${name}`)
-    rmSync(root, { recursive: true, force: true })
+    if (!record) rmSync(root, { recursive: true, force: true })
   }
   return killed
 }
@@ -574,15 +588,22 @@ function reviewFilesChanged() {
 /** pnpm settings that could make the fetch run code or fetch from elsewhere (any spelling: no escapes are allowed). */
 const RISKY_SETTINGS = /configDependencies|pnpmfile|registr|packageManager|nodeVersion|executionEnv|\.npmrc/i
 
+/** YAML that can hide what a line seems to say: escapes, anchors and aliases, tags, merges, explicit keys, documents. */
+const NOT_PLAIN = /\\|(^|[\s:,[{-])[&*!][^\s]|<<|^\s*[?:](\s|$)|^---|^\.\.\.|^%/m
+
+/** A registry package's resolution, as pnpm writes it. */
+const REGISTRY_RESOLUTION = /^ {4}resolution: \{integrity: sha(512|1)-[A-Za-z0-9+/]+=*\}$/
+
 /**
  * Why the commit could make `pnpm fetch` (which has the network) run code or fetch from elsewhere, or null. Accepts
- * only the plain form pnpm writes; anything else (escapes, anchors, tags, a resolution other than a registry
- * integrity) is refused, so YAML spellings can't hide a setting from these checks.
+ * only the plain form pnpm writes, so YAML spellings can't hide a setting or a source from these checks: no escapes,
+ * anchors, tags, explicit keys or extra documents (a deprecation note may say anything), and in the lockfile's
+ * packages every entry is `  name@version:` with its fields at four spaces, its resolution a registry integrity.
  */
 export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson = '{}' }) {
   if (npmrc) return 'the commit has an .npmrc (it can redirect the registry)'
-  const plain = (text) => !/\\|(^|[\s:,[{-])[&*!][^\s]|<<|^---|^%/m.test(text)
-  if (!plain(workspace)) return 'pnpm-workspace.yaml has escapes, anchors, tags or several documents'
+  if (NOT_PLAIN.test(workspace))
+    return 'pnpm-workspace.yaml has escapes, anchors, tags, explicit keys or several documents'
   if (RISKY_SETTINGS.test(workspace))
     return 'pnpm-workspace.yaml has a setting that could run code or change the registry'
   let pkg
@@ -593,13 +614,30 @@ export function fetchProblem({ npmrc, workspace = '', lockfile = '', packageJson
   }
   if (pkg?.pnpm && RISKY_SETTINGS.test(JSON.stringify(pkg.pnpm)))
     return "package.json's pnpm settings could run code or change the registry"
-  if (!plain(lockfile)) return 'pnpm-lock.yaml has escapes, anchors, tags or several documents'
-  for (const line of lockfile.split('\n'))
-    if (
-      /(^|[\s{,'"])(resolution|tarball|repo|commit|type)['"]?\s*:/i.test(line) &&
-      !/^ {4}resolution: \{integrity: sha512-[A-Za-z0-9+/]+=*\}$/.test(line)
-    )
-      return `pnpm-lock.yaml has a dependency that isn't a registry package: ${line.trim().slice(0, 80)}`
+  let section = null
+  let last = 0 // the indentation of the last line in packages
+  const bad = (why, line) => `pnpm-lock.yaml ${why}: ${line.trim().slice(0, 80)}`
+  for (const line of lockfile.split('\n')) {
+    if (!line.trim() || /^\s*#/.test(line)) continue
+    if (!/^ {4}deprecated: /.test(line) && NOT_PLAIN.test(line))
+      return bad('has escapes, anchors, tags, explicit keys or several documents', line)
+    const indent = line.length - line.trimStart().length
+    if (indent === 0) {
+      section = /^([A-Za-z]+):/.exec(line)?.[1] ?? null
+      if (section === 'packages' && line !== 'packages:')
+        return bad("has a packages: that isn't a plain list", line)
+      continue
+    }
+    if (section !== 'packages') continue
+    if (indent === 2) {
+      if (!/^ {2}\S.*:$/.test(line) || /[{[]/.test(line))
+        return bad("has a package entry that isn't plain", line)
+    } else if (indent === 4) {
+      if (/^ {4}['"]?resolution['"]?\s*:/.test(line) && !REGISTRY_RESOLUTION.test(line))
+        return bad("has a dependency that isn't a registry package", line)
+    } else if (indent < 4 || last < 4) return bad('has a package laid out unlike pnpm writes it', line)
+    last = indent
+  }
   return null
 }
 
@@ -613,15 +651,28 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
   const sha = git(['rev-parse', '--verify', `${ref}^{commit}`])
   const originMain = git(['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'])
   // From git, not the copy's files (a link there could point anywhere).
-  const show = (path) => spawnSync('git', ['show', `${sha}:${path}`], { cwd: REPO, encoding: 'utf8' })
+  // The whole file or an error (git show's output cut at Node's 1 MiB default would hide the rest); null: no file.
+  const show = (path) => {
+    const r = spawnSync('git', ['show', `${sha}:${path}`], {
+      cwd: REPO,
+      encoding: 'utf8',
+      maxBuffer: 256 * 2 ** 20,
+    })
+    if (r.error) throw new Error(`git show ${path}: ${r.error.message}`)
+    if (r.status !== 0) {
+      if (spawnSync('git', ['cat-file', '-e', `${sha}:${path}`], { cwd: REPO }).status !== 0) return null
+      throw new Error(`git show ${path} failed (${r.status})`)
+    }
+    return r.stdout
+  }
   const branchPnpm = pnpmVersion(git(['show', `${sha}:package.json`]), ref)
   const mainPnpm = pnpmVersion(git(['show', `${originMain}:package.json`]), 'origin/main')
   if (fetch) {
     const problem = fetchProblem({
-      npmrc: show('.npmrc').status === 0,
-      workspace: show('pnpm-workspace.yaml').stdout,
-      lockfile: show('pnpm-lock.yaml').stdout,
-      packageJson: show('package.json').stdout,
+      npmrc: show('.npmrc') !== null,
+      workspace: show('pnpm-workspace.yaml') ?? '',
+      lockfile: show('pnpm-lock.yaml') ?? '',
+      packageJson: show('package.json') ?? '{}',
     })
     if (problem) throw new Error(`--fetch refused: ${problem}`)
   }
@@ -694,6 +745,9 @@ function prepare(ref, { fetch = false, root = REVIEW_ROOT } = {}) {
     `cd ${quote(l.wt)} && pnpm install --offline --frozen-lockfile ${pnpmFlags} && ${quote(NODE)} -e ${quote(pendingCheck)}`,
     'the install in the sandbox (missing packages? prepare again with --fetch)',
   )
+  // Install scripts are the branch's code: nothing they started lives on into the review.
+  killLeftovers()
+  removeIpc()
   // Only now is the copy usable: the guard refuses Bash until the state says the install finished.
   writeFileSync(
     `${root}/state.json`,
