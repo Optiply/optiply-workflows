@@ -50,6 +50,10 @@ docker compose exec -T postgres pg_restore --list < backups/ow-2026-10-14.dump |
    docker compose exec -T postgres pg_restore -U ow -d ow_restored --no-owner --exit-on-error < backups/ow-2026-10-14.dump
    ```
 
+   (These commands are for the Compose stack, whose `ow` has the password `ow`. On production the same steps run in
+   `/opt/ow` with `-f docker-compose.prod.yml`, and a `DATABASE_URL` takes `ow:$POSTGRES_PASSWORD` from `/opt/ow/.env`
+   instead of `ow:ow`: `docker-compose.prod.yml` and `deploy.sh`.)
+
 3. **Check the keys belong to it.** Every stored secret must decrypt with the configured `ENCRYPTION_KEYS`:
 
    ```bash

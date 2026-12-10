@@ -10,7 +10,9 @@ x-app: &app
   image: ${IMAGE_PREFIX:?}/app:${IMAGE_TAG:?}
   restart: unless-stopped
   environment: &app-env
-    DATABASE_URL: postgres://ow:ow@postgres:5432/optiply_workflows
+    # The superuser's password is ow-env's POSTGRES_PASSWORD (random, URL-safe: deploy.sh checks it and sets it on the
+    # database at each deploy).
+    DATABASE_URL: postgres://ow:${POSTGRES_PASSWORD:?}@postgres:5432/optiply_workflows
     PUBLIC_URL: ${PUBLIC_URL:?}
     SESSION_SECRET: ${SESSION_SECRET:?}
     ENCRYPTION_KEYS: ${ENCRYPTION_KEYS:?}
@@ -63,7 +65,8 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ow
-      POSTGRES_PASSWORD: ow
+      # Used when the database is first made; deploy.sh sets it on an existing one (it had the fixed `ow`).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: optiply_workflows
     command:
       [postgres, -c, shared_buffers=48MB, -c, max_connections=40, -c, work_mem=2MB, -c, maintenance_work_mem=32MB,

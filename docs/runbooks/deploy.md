@@ -50,7 +50,7 @@ Run from the repo on a machine with `gcloud` signed in as a project owner. `P=op
    are matched by email, so existing accounts carry over. (Before: Google: Google Cloud console → APIs & Services →
    OAuth consent screen **Internal**; an OAuth client ID, Web application, redirect URI
    `https://<SITE_ADDRESS>/api/auth/oidc/callback`; `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, issuer the default.)
-10. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
+10. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `POSTGRES_PASSWORD` (new, random, URL-safe: `openssl rand -base64 33 | tr '+/' '-_'`; the database superuser `ow`'s password, which `deploy.sh` checks and sets), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
 11. **On the VM:** copy `deploy/*` and `apps/code-executor/seccomp.json` to `/opt/ow`, then `sudo bash /opt/ow/vm-setup.sh`.
 12. **The data:** see "Moving the data" below. Then `sudo /opt/ow/deploy.sh <tag>`.
 13. **Check:** `https://<SITE_ADDRESS>/api/health` gives 200; sign in (straight to Auth0); approve colleagues in Settings → Users.
@@ -153,6 +153,14 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   the audit log, sizes); all read-only, tested as `ow_readonly`.
 - **SQL in a terminal (as the owner, can write: careful):**
   `gcloud compute ssh ow-prod --zone us-east1-b --tunnel-through-iap --project optiply-workflows -- sudo docker compose -f /opt/ow/docker-compose.prod.yml exec postgres psql -U ow optiply_workflows`
+  (inside the container, no password asked). Through a tunnel, `ow` needs `POSTGRES_PASSWORD` from `ow-env`; it was the
+  fixed `ow` until 2026-12 (a superuser login, which can run programs in the container, for anything that reached the
+  tunnel). Use `ow_readonly` for looking.
+- **The superuser's password:** `POSTGRES_PASSWORD` in `ow-env`. `deploy.sh` refuses a deploy without one (32 or more
+  of `A-Z a-z 0-9 _ -`), and sets it on the database at every deploy (`ALTER ROLE ow`), so changing it is a new
+  version of `ow-env` and a deploy. Rolling back the images keeps it (the compose file on the VM stays). Going back to
+  a compose file without it would leave the app with the old `ow:ow` URL and the database with the new password: set
+  it back by hand first (`ALTER ROLE ow PASSWORD 'ow'`, inside the container), or don't.
 
 ## Backups and restore
 
