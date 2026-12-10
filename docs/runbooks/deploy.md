@@ -50,7 +50,7 @@ Run from the repo on a machine with `gcloud` signed in as a project owner. `P=op
    are matched by email, so existing accounts carry over. (Before: Google: Google Cloud console → APIs & Services →
    OAuth consent screen **Internal**; an OAuth client ID, Web application, redirect URI
    `https://<SITE_ADDRESS>/api/auth/oidc/callback`; `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, issuer the default.)
-10. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
+10. **The secret `ow-env`:** a `.env` with `PUBLIC_URL=https://<SITE_ADDRESS>`, `SITE_ADDRESS`, `SESSION_SECRET` (new), `ENCRYPTION_KEYS` and `ENCRYPTION_KEY_CURRENT` (**the same as the data's**: the resources' credentials are encrypted with them), the sign-in's `OIDC_*` (step 8), `OIDC_ALLOWED_DOMAIN=optiply.nl`, the four runner tokens and `METRICS_TOKEN` (new, random; without it `/metrics` is public), `POSTGRES_PASSWORD` (new, random, URL-safe: `openssl rand -base64 33 | tr '+/' '-_'`; the database superuser `ow`'s password, which `deploy.sh` checks and sets), `GOOGLE_SERVER_IDENTITY` if used. `gcloud secrets create ow-env --data-file=… --replication-policy=user-managed --locations=us-east1`; delete the local file after.
 11. **On the VM:** copy `deploy/*` and `apps/code-executor/seccomp.json` to `/opt/ow`, then `sudo bash /opt/ow/vm-setup.sh`.
 12. **The data:** see "Moving the data" below. Then `sudo /opt/ow/deploy.sh <tag>`.
 13. **Check:** `https://<SITE_ADDRESS>/api/health` gives 200; sign in (straight to Auth0); approve colleagues in Settings → Users.
@@ -69,7 +69,8 @@ payloads and the run logs with it). Then `deploy.sh`. The encryption keys in `ow
 
 - **Deploy a version:** build it (step 5, tag = the commit's short hash), then on the VM `sudo /opt/ow/deploy.sh <tag>`.
   Migrations run by themselves (`migrate`).
-- **Roll back:** `sudo /opt/ow/deploy.sh $(cat /opt/ow/.previous-tag)`. Migrations only add things, so an older image
+- **Roll back:** `sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.previous-tag)"'` (the tag files are root's: a
+  `$(cat …)` outside `sudo` reads nothing, and the workflow's automatic rollback did that until 2026-12). Migrations only add things, so an older image
   runs on the newer schema; for a migration that doesn't, restore the backup taken before.
 - **After a deploy, keep only two versions** (the current tag and `.previous-tag`, for a rollback), in both places:
   - **The registry** (each version ~0.8 GB, billed past 0.5 GB): for each image (`app`, `code-executor`,
@@ -87,9 +88,11 @@ payloads and the run logs with it). Then `deploy.sh`. The encryption keys in `ow
 **From `github.com/Optiply/optiply-workflows`** (since 2026-11-18; before, the personal repo, whose trust was
 removed). **Once a day, weekdays at 18:00 Amsterdam time** (since 2026-11-19; before, every merge deployed),
 `.github/workflows/deploy.yml` deploys the latest commit on `main` that passed CI, unless production already runs it
-(`/opt/ow/.current-tag`): Cloud Build builds the images (tag = the commit's 7-character hash), `deploy/` is copied to
-the VM, `deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
-back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: several merges a day go out together.
+(`/opt/ow/.current-tag`): Cloud Build builds the images (tag = the commit's 7-character hash), `deploy/` is staged on
+the VM in a folder of its own (`/opt/ow/next.XXXXXXXX`), its `deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
+back and the run fails: to `.previous-tag` if the new version was installed (`.current-tag` = it), otherwise the
+version still running is deployed again (`deploy.sh` stopped before changing it; `.previous-tag` is then two back).
+With neither tag file readable it says so and doesn't roll back. Merging to `main` doesn't deploy: several merges a day go out together.
 
 - **The schedule:** GitHub's cron is UTC, so it fires at 16:00 and 17:00 UTC; the run that isn't 18:00 in Amsterdam
   (summer +0200, winter +0100) stops at "Pick the commit". GitHub can start scheduled runs some minutes late. In a public
@@ -110,6 +113,18 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   while pulling leaves the server as it was. Deploying the running tag again keeps `.previous-tag`. Why: on 2026-11-20
   the 1 GB VM went deep into swap pulling five images at once, the app restarted, and the SSH session running
   `deploy.sh` dropped after it had already rewritten `.env` and `.previous-tag`.
+- **Staged deploy files** (since 2026-12): the workflow uploads `deploy/` to a new, randomly named folder
+  (`/tmp/ow-deploy.XXXXXXXX`, the deploy user's, mode 700), moves it as root to a staging folder of its own (`/opt/ow/next.XXXXXXXX`, root's, mode 700,
+  so two deploys, one by hand, can't swap each other's files) and runs that folder's `deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
+  `/opt/ow` together with the new `.env` (each copied to `.new.<name>` first, then all renamed into place, `.env` first,
+  so a full disk can't leave a cut-off file, and a deploy stopped between renames leaves the old compose file with the
+  new `.env`, which works; the staging folder is removed). One `deploy.sh` at a time (`flock` on `/run/ow-deploy.lock`;
+  a second waits up to 10 minutes, which counts against the workflow's 25-minute deploy deadline). The tag files are written beside and renamed, so they're never left empty. Why: the files used to go straight into `/opt/ow`, so a
+  compose file needing a setting the old `.env` lacked (a refused deploy) stopped every compose command on the VM, the
+  03:00 backup's too. A staging folder left by a failed deploy is removed by a deploy a day later; `/opt/ow/deploy.sh` by hand ignores it.
+- **A failure after the password is set:** `deploy.sh` sets `ow`'s password before starting the new version. If that
+  start fails (a migration, a pull, swap), it brings the running version back up (every service but `migrate`) with the
+  new `.env` and fails, so a failed deploy leaves the old version serving; the health check's rollback follows.
 - **Old images:** the workflow doesn't remove them: keep two versions (see "Everyday").
 - **Sign-in without a key:** Workload Identity pool `github`, provider `github-actions` (condition, since
   2026-12-07: the repository's numeric ID `1463075571`, ref `refs/heads/main` and the workflow `deploy.yml`), service account `gh-deployer` (workloadIdentityUser for that
@@ -153,10 +168,29 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   the audit log, sizes); all read-only, tested as `ow_readonly`.
 - **SQL in a terminal (as the owner, can write: careful):**
   `gcloud compute ssh ow-prod --zone us-east1-b --tunnel-through-iap --project optiply-workflows -- sudo docker compose -f /opt/ow/docker-compose.prod.yml exec postgres psql -U ow optiply_workflows`
+  (inside the container, no password asked). Through a tunnel, `ow` needs `POSTGRES_PASSWORD` from `ow-env`; it was the
+  fixed `ow` until 2026-12 (a superuser login, which can run programs in the container, for anything that reached the
+  tunnel). Use `ow_readonly` for looking.
+- **The superuser's password:** `POSTGRES_PASSWORD` in `ow-env`. `deploy.sh` refuses a deploy without one (32 or more
+  of `A-Z a-z 0-9 _ -`, on the only line of `ow-env` that names it), and sets it on the database at every deploy
+  (`ALTER ROLE ow`, in a session with every kind of statement logging turned off, so the value can't reach Postgres's
+  log whatever the server's settings; the value is checked inside the container first), so changing
+  it is a new version of `ow-env` and a deploy. Add it to `ow-env` before the change that needs it is deployed. Rolling
+  back the images keeps it (the compose file on the VM stays). **Never set `ow`'s password back to `ow`** (or anything
+  weak): it is a superuser login, which can run programs in the container, for anything that reaches the database. If
+  a compose file without `POSTGRES_PASSWORD` ever has to run again, put `ow-env`'s value into that file's
+  `DATABASE_URL` **and** its postgres `POSTGRES_PASSWORD` (as root, on the VM only) instead: `deploy.sh` checks the
+  value inside the postgres container too, and stops rather than set a weak one.
+- **Re-running an old Deploy run:** GitHub's "Re-run jobs" on a run from before this change (2026-12) uses that run's
+  commit, whose workflow copies the old `deploy/` (the fixed `ow:ow`) straight into `/opt/ow`. Don't: deploy or roll
+  back with **Run workflow** and a tag.
 
 ## Backups and restore
 
-Nightly at 03:00 UTC to `gs://optiply-workflows-backups` (`deploy/backup.sh`; log `/var/log/ow-backup.log`). Restore:
+Nightly at 03:00 UTC to `gs://optiply-workflows-backups` (`deploy/backup.sh`; log `/var/log/ow-backup.log`). The dump
+goes to a file first (`/var/tmp/ow-backup.*`, root's, mode 600, removed after; one left by a killed backup is removed by
+the next; one backup at a time, `flock` on `/run/ow-backup.lock`) and is uploaded only if `pg_dump` succeeded and `pg_restore --list` reads it (since 2026-12; before, a failed
+dump could upload an empty object that looked like a backup). Restore:
 `gcloud storage cp gs://optiply-workflows-backups/<file> -` into `pg_restore` as in "Moving the data". A dump is
 useless without `ENCRYPTION_KEYS` (in `ow-env`), which is why they're kept apart. More: `backup.md`.
 

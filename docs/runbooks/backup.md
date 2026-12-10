@@ -50,6 +50,9 @@ docker compose exec -T postgres pg_restore --list < backups/ow-2026-10-14.dump |
    docker compose exec -T postgres pg_restore -U ow -d ow_restored --no-owner --exit-on-error < backups/ow-2026-10-14.dump
    ```
 
+   (These commands are for the Compose stack, whose `ow` has the password `ow`. For production, see "On production"
+   below.)
+
 3. **Check the keys belong to it.** Every stored secret must decrypt with the configured `ENCRYPTION_KEYS`:
 
    ```bash
@@ -66,6 +69,23 @@ docker compose exec -T postgres pg_restore --list < backups/ow-2026-10-14.dump |
    ```
 
 5. **Point the app at it** (`DATABASE_URL`, or rename the databases: `alter database optiply_workflows rename to optiply_workflows_broken; alter database ow_restored rename to optiply_workflows;` with nothing connected) and start everything: `docker compose up -d`.
+
+### On production
+
+The same steps, in a root shell on the VM (`sudo -i`, then `cd /opt/ow`), with `-f docker-compose.prod.yml` on every
+`docker compose`. Its services are `app` and `migrate`, not `api` and `worker` (step 1: `stop app`; steps 3 and 4 run
+`app`). `ow`'s password is `ow-env`'s `POSTGRES_PASSWORD` (`docs/runbooks/deploy.md`), so a `DATABASE_URL` is built from
+root's `/opt/ow/.env` and passed **by name**: the value never shows in a command line, the shell history or `ps`.
+
+```bash
+export DATABASE_URL="postgres://ow:$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)@postgres:5432/ow_restored"
+docker compose -f docker-compose.prod.yml run --rm --no-deps -e DATABASE_URL app node --no-node-snapshot dist/cli/verify-secrets.js
+docker compose -f docker-compose.prod.yml run --rm --no-deps -e DATABASE_URL -e ROLE=migrate app
+unset DATABASE_URL
+```
+
+The `createdb` and `pg_restore` lines need no password (inside the container). Then `deploy.sh <current tag>` starts
+everything again with production's own settings.
 
 ### The managed database (M7)
 
