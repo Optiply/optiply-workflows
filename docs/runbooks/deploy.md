@@ -91,7 +91,8 @@ removed). **Once a day, weekdays at 18:00 Amsterdam time** (since 2026-11-19; be
 (`/opt/ow/.current-tag`): Cloud Build builds the images (tag = the commit's 7-character hash), `deploy/` is staged on
 the VM in `/opt/ow/next`, `next/deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
 back and the run fails: to `.previous-tag` if the new version was installed (`.current-tag` = it), otherwise the
-version still running is deployed again (`deploy.sh` stopped before changing it; `.previous-tag` is then two back). Merging to `main` doesn't deploy: several merges a day go out together.
+version still running is deployed again (`deploy.sh` stopped before changing it; `.previous-tag` is then two back).
+With neither tag file readable it says so and doesn't roll back. Merging to `main` doesn't deploy: several merges a day go out together.
 
 - **The schedule:** GitHub's cron is UTC, so it fires at 16:00 and 17:00 UTC; the run that isn't 18:00 in Amsterdam
   (summer +0200, winter +0100) stops at "Pick the commit". GitHub can start scheduled runs some minutes late. In a public
@@ -175,13 +176,17 @@ version still running is deployed again (`deploy.sh` stopped before changing it;
   back the images keeps it (the compose file on the VM stays). **Never set `ow`'s password back to `ow`** (or anything
   weak): it is a superuser login, which can run programs in the container, for anything that reaches the database. If
   a compose file without `POSTGRES_PASSWORD` ever has to run again, put `ow-env`'s value into that file's
-  `DATABASE_URL` (as root, on the VM only) instead.
+  `DATABASE_URL` **and** its postgres `POSTGRES_PASSWORD` (as root, on the VM only) instead: `deploy.sh` checks the
+  value inside the postgres container too, and stops rather than set a weak one.
+- **Re-running an old Deploy run:** GitHub's "Re-run jobs" on a run from before this change (2026-12) uses that run's
+  commit, whose workflow copies the old `deploy/` (the fixed `ow:ow`) straight into `/opt/ow`. Don't: deploy or roll
+  back with **Run workflow** and a tag.
 
 ## Backups and restore
 
 Nightly at 03:00 UTC to `gs://optiply-workflows-backups` (`deploy/backup.sh`; log `/var/log/ow-backup.log`). The dump
 goes to a file first (`/var/tmp/ow-backup.*`, root's, mode 600, removed after; one left by a killed backup is removed by
-the next) and is uploaded only if `pg_dump` succeeded and `pg_restore --list` reads it (since 2026-12; before, a failed
+the next; one backup at a time, `flock` on `/run/ow-backup.lock`) and is uploaded only if `pg_dump` succeeded and `pg_restore --list` reads it (since 2026-12; before, a failed
 dump could upload an empty object that looked like a backup). Restore:
 `gcloud storage cp gs://optiply-workflows-backups/<file> -` into `pg_restore` as in "Moving the data". A dump is
 useless without `ENCRYPTION_KEYS` (in `ow-env`), which is why they're kept apart. More: `backup.md`.

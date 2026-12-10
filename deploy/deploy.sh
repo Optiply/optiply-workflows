@@ -28,7 +28,7 @@ dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077
 # A deploy that stops before the moves below leaves no half-made .env.new or half-copied deploy file.
-trap 'rm -f "$OW/.env.new" "$OW"/.new.*' EXIT
+trap 'rm -f "$OW/.env.new" "$OW/.current-tag.new" "$OW"/.new.*' EXIT
 {
   gcloud secrets versions access latest --secret=ow-env --project="$PROJECT"
   echo
@@ -42,7 +42,8 @@ trap 'rm -f "$OW/.env.new" "$OW"/.new.*' EXIT
 # reader also takes `export POSTGRES_PASSWORD=…`, `POSTGRES_PASSWORD: …` or an indented line, and the last one wins,
 # so a second, weak definition in another form would pass a check of the strict line alone.
 if [ "$(grep -c 'POSTGRES_PASSWORD' .env.new)" != 1 ] || ! grep -Eq '^POSTGRES_PASSWORD=[A-Za-z0-9_-]{32,}$' .env.new; then
-  echo "ow-env needs one POSTGRES_PASSWORD: 32 or more characters of A-Z a-z 0-9 _ - (docs/runbooks/deploy.md)" >&2
+  echo "ow-env needs exactly one line naming POSTGRES_PASSWORD (comments and other names containing it count too):" \
+    "POSTGRES_PASSWORD=<32 or more of A-Z a-z 0-9 _ ->, see docs/runbooks/deploy.md" >&2
   exit 1
 fi
 
@@ -52,7 +53,8 @@ COMPOSE_PARALLEL_LIMIT=1 dc -f "$SRC/docker-compose.prod.yml" --env-file .env.ne
 
 # Everything checked: the new deploy files and the new .env go in together. Each file is first copied next to its
 # place (.new.<name>; a full disk stops the deploy here and leaves the old files whole), then all are renamed into
-# place, .env last: a rename doesn't write, so it can't be cut off half way.
+# place, .env first: a rename doesn't write, so it can't be cut off half way, and if the deploy stops between renames
+# the old compose file with the new .env still works (extra settings are ignored), not the other way round.
 if [ "$SRC" != "$OW" ]; then
   names=()
   for f in "$SRC"/*; do
@@ -62,9 +64,11 @@ if [ "$SRC" != "$OW" ]; then
     case "$n" in *.sh) chmod +x "$OW/.new.$n" ;; esac
     names+=("$n")
   done
+  mv .env.new .env
   for n in "${names[@]}"; do mv -f "$OW/.new.$n" "$OW/$n"; done
+else
+  mv .env.new .env
 fi
-mv .env.new .env
 [ "$SRC" = "$OW" ] || rm -rf "$SRC"
 PREV=""
 [ -f .current-tag ] && PREV=$(cat .current-tag)
@@ -76,10 +80,17 @@ if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then cp .current-tag .previous-tag; 
 # psql reads it from the container's environment (\getenv), so it never shows in a command line; the session logs no
 # failed statement, so a failed ALTER doesn't write the password to Postgres's log.
 dc -f docker-compose.prod.yml up -d --wait postgres
+# The value is checked again inside the container: it comes from the compose file in use, so a compose file that
+# hard-codes a weak one (an old one put back) stops the deploy here instead of setting it.
 dc -f docker-compose.prod.yml exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U ow -d optiply_workflows <<'SQL'
 SET log_min_error_statement = panic;
 \getenv pw POSTGRES_PASSWORD
+SELECT :'pw' ~ '^[A-Za-z0-9_-]{32,}$' AS pw_ok \gset
+\if :pw_ok
 ALTER ROLE ow PASSWORD :'pw';
+\else
+DO $$ BEGIN RAISE EXCEPTION 'the postgres container has no strong POSTGRES_PASSWORD (check the compose file): ow keeps its password'; END $$;
+\endif
 SQL
 # From here the app still running may hold the old password. If the rest fails (a migration, a pull, the VM in swap),
 # the version that was running comes back with the new .env, so a failed deploy leaves the old version serving, as
@@ -94,7 +105,8 @@ if ! dc -f docker-compose.prod.yml up -d --remove-orphans; then
   fi
   exit 1
 fi
-echo "$TAG" >.current-tag
+# Written beside it and renamed: a full disk can't leave it empty (the rollback reads it).
+echo "$TAG" >.current-tag.new && mv .current-tag.new .current-tag
 
 # Old images go: the disk is small.
 docker image prune -af --filter "until=168h" >/dev/null || true

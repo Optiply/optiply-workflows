@@ -228,10 +228,10 @@ jobs:
             sleep 5
           done
           echo "::error::$SITE/api/health didn't answer 200 within 3 minutes: rolling back"
-          # As root (the tag files are root's 0600). Back to .previous-tag only if this deploy's version was installed
-          # (.current-tag = it); otherwise deploy.sh stopped before that, and the version still running is redeployed:
-          # .previous-tag then names the one before it, two versions back.
+          # As root (the tag files are root's 0600). Back to .previous-tag if this deploy's version was installed
+          # (.current-tag = it) or .current-tag is missing or empty; otherwise deploy.sh stopped before that, and the
+          # version still running is redeployed (.previous-tag then names the one before it, two versions back).
           [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "::error::Not a valid image tag: $TAG"; exit 1; }
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command "sudo sh -c 'cd /opt/ow && t=\$(cat .current-tag) && if [ \"\$t\" = $TAG ]; then t=\$(cat .previous-tag); fi && ./deploy.sh \"\$t\"'"
+            --command "sudo sh -c 'cd /opt/ow && t=\$(cat .current-tag 2>/dev/null); if [ -z \"\$t\" ] || [ \"\$t\" = $TAG ]; then t=\$(cat .previous-tag 2>/dev/null); fi; if [ -z \"\$t\" ]; then echo \"No rollback: no version to go back to in .current-tag or .previous-tag\" >&2; exit 1; fi; echo \"Rolling back to \$t\"; ./deploy.sh \"\$t\"'"
           exit 1

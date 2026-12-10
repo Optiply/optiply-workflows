@@ -885,9 +885,10 @@ computer needs to be on: it all runs in GitHub and Google Cloud. The **Deploy** 
 1. takes the newest commit on `main` whose CI (the tests) passed. If production already runs it, it stops: nothing new
    to deploy. Changes to the documentation alone never run CI, so they never cause a deploy;
 2. builds the images on Cloud Build, tagged with the commit's 7-character hash (about 8 minutes);
-3. copies the deployment files to the VM;
-4. runs `/opt/ow/deploy.sh <tag>` there, which fetches the settings from Secret Manager, pulls the images, runs the
-   database migrations and restarts what changed;
+3. copies the deployment files to the VM, into `/opt/ow/next`;
+4. runs `/opt/ow/next/deploy.sh <tag>` there, which fetches the settings from Secret Manager and checks them, pulls the
+   images, installs the new deployment files into `/opt/ow` together with the settings, runs the database migrations
+   and restarts what changed;
 5. checks `https://104-196-197-26.sslip.io/api/health` for up to 3 minutes. If it doesn't answer 200, it **rolls back**
    to the previous version and the run fails.
 
@@ -915,14 +916,16 @@ For an urgent fix that can't wait for 18:00, or to roll back. In GitHub: the rep
 On the server, the version running and the one before it are in two files:
 
 ```bash
-cat /opt/ow/.current-tag /opt/ow/.previous-tag
+sudo cat /opt/ow/.current-tag /opt/ow/.previous-tag
 ```
 
 To roll back from the server itself:
 
 ```bash
-sudo /opt/ow/deploy.sh $(cat /opt/ow/.previous-tag)
+sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.previous-tag)"'
 ```
+
+(The tag files are root's: a `$(cat …)` outside `sudo` reads nothing.)
 
 Migrations only ever add to the database, so an older version runs on a newer database. If a migration ever doesn't
 work that way, restore the backup taken before it (below).
@@ -937,8 +940,11 @@ gcloud builds submit --project optiply-workflows --region us-east1 \
   --config deploy/cloudbuild.yaml --substitutions _TAG=$TAG .
 ```
 
-Then on the server: `sudo /opt/ow/deploy.sh <tag>`. If files in `deploy/` changed in that commit, copy them to
-`/opt/ow` first (with `gcloud compute scp … --tunnel-through-iap`, then `sudo cp`), as the Deploy workflow does.
+Then on the server: `sudo /opt/ow/deploy.sh <tag>`. If files in `deploy/` changed in that commit, put them (with
+`apps/code-executor/seccomp.json`) in a new `/opt/ow/next` owned by root, mode 700 (`gcloud compute scp …
+--tunnel-through-iap` to a folder of your own, then `sudo mkdir -m 700 /opt/ow/next` and `sudo cp`), and run
+`sudo /opt/ow/next/deploy.sh <tag>` instead, as the Deploy workflow does: it installs them only once the settings and
+images check out. Never copy them straight into `/opt/ow`.
 
 ### Changing a server setting
 
@@ -961,7 +967,7 @@ Every setting (the address, sign-in, encryption keys, runner tokens, `REST_API_P
    ```
 
 4. Apply it: deploy the current version again (**Run workflow** with the current tag, or on the server
-   `sudo /opt/ow/deploy.sh $(cat /opt/ow/.current-tag)`).
+   `sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.current-tag)"'`).
 5. When it works, destroy old versions you no longer need (Secret Manager is free for up to 6 active versions):
 
    ```bash
@@ -1014,7 +1020,7 @@ now (before a risky change, say): `sudo /opt/ow/backup.sh` on the server.
 5. Start everything again (this also brings the database up to date with migrations):
 
    ```bash
-   sudo /opt/ow/deploy.sh $(cat /opt/ow/.current-tag)
+   sudo sh -c '/opt/ow/deploy.sh "$(cat /opt/ow/.current-tag)"'
    ```
 
 6. Check `https://104-196-197-26.sslip.io/api/health`, sign in, and open a resource's **Test connection** to confirm

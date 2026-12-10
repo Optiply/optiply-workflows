@@ -8,7 +8,11 @@ set -euo pipefail
 cd /opt/ow
 STAMP=$(date -u +%Y-%m-%dT%H%M)
 umask 077
-# A backup killed before its trap ran (the OOM killer, a reboot) left its dump here: a full copy of the data.
+# One backup at a time (cron at 03:00, or by hand before a risky change): a second one waits up to 30 minutes.
+exec 9>/run/ow-backup.lock
+flock -w 1800 9 || { echo "$(date -u) backup FAILED: another backup still running after 30 minutes" >&2; exit 1; }
+# With the lock held, any dump here was left by a backup killed before its trap ran (the OOM killer, a reboot): a
+# full copy of the data, removed.
 find /var/tmp -maxdepth 1 -name 'ow-backup.*' -type f -user root -delete
 DUMP=$(mktemp /var/tmp/ow-backup.XXXXXX)
 trap 'rm -f "$DUMP"' EXIT
