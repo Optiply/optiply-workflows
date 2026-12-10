@@ -941,10 +941,23 @@ gcloud builds submit --project optiply-workflows --region us-east1 \
 ```
 
 Then on the server: `sudo /opt/ow/deploy.sh <tag>`. If files in `deploy/` changed in that commit, put them (with
-`apps/code-executor/seccomp.json`) in a new `/opt/ow/next` owned by root, mode 700 (`gcloud compute scp …
---tunnel-through-iap` to a folder of your own, then `sudo mkdir -m 700 /opt/ow/next` and `sudo cp`), and run
+`apps/code-executor/seccomp.json`) in a fresh `/opt/ow/next` owned by root, mode 700, and run
 `sudo /opt/ow/next/deploy.sh <tag>` instead, as the Deploy workflow does: it installs them only once the settings and
-images check out. Never copy them straight into `/opt/ow`.
+images check out. Never copy them straight into `/opt/ow`. On the server, make a private upload folder:
+
+```bash
+mktemp -d /tmp/ow-deploy.XXXXXXXX        # prints its name, e.g. /tmp/ow-deploy.Ab3dEf9h (yours, mode 700)
+```
+
+From your machine, `gcloud compute scp deploy/* apps/code-executor/seccomp.json ow-prod:<that folder>/ --zone
+us-east1-b --project optiply-workflows --tunnel-through-iap`. Then on the server (the `rm` clears a `next` a failed
+deploy left behind, so none of its files mix in):
+
+```bash
+sudo sh -c 'rm -rf /opt/ow/next && mkdir -m 700 /opt/ow/next && cp <that folder>/* /opt/ow/next/ && chmod +x /opt/ow/next/*.sh'
+rm -rf <that folder>
+sudo /opt/ow/next/deploy.sh <tag>
+```
 
 ### Changing a server setting
 

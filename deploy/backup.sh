@@ -6,7 +6,6 @@
 # failed dump piped straight to the bucket left an empty object that looks like a backup in a listing.
 set -euo pipefail
 cd /opt/ow
-STAMP=$(date -u +%Y-%m-%dT%H%M)
 umask 077
 # One backup at a time (cron at 03:00, or by hand before a risky change): a second one waits up to 30 minutes.
 exec 9>/run/ow-backup.lock
@@ -14,6 +13,8 @@ flock -w 1800 9 || { echo "$(date -u) backup FAILED: another backup still runnin
 # With the lock held, any dump here was left by a backup killed before its trap ran (the OOM killer, a reboot): a
 # full copy of the data, removed.
 find /var/tmp -maxdepth 1 -name 'ow-backup.*' -type f -user root -delete
+# The time once the lock is held: a backup that waited mustn't reuse the first one's name (the VM may not overwrite).
+STAMP=$(date -u +%Y-%m-%dT%H%M)
 DUMP=$(mktemp /var/tmp/ow-backup.XXXXXX)
 trap 'rm -f "$DUMP"' EXIT
 docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U ow -Fc optiply_workflows >"$DUMP"

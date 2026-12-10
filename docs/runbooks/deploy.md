@@ -116,8 +116,10 @@ With neither tag file readable it says so and doesn't roll back. Merging to `mai
 - **Staged deploy files** (since 2026-12): the workflow uploads `deploy/` to a new, randomly named folder
   (`/tmp/ow-deploy.XXXXXXXX`, the deploy user's, mode 700), moves it as root to `/opt/ow/next` (root's, mode 700) and
   runs `next/deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
-  `/opt/ow` together with the new `.env` (each copied to `.new.<name>` first, then all renamed into place, `.env` last,
-  so a full disk can't leave a cut-off file; `next` is removed). Why: the files used to go straight into `/opt/ow`, so a
+  `/opt/ow` together with the new `.env` (each copied to `.new.<name>` first, then all renamed into place, `.env` first,
+  so a full disk can't leave a cut-off file, and a deploy stopped between renames leaves the old compose file with the
+  new `.env`, which works; `next` is removed). One `deploy.sh` at a time (`flock` on `/run/ow-deploy.lock`; a second
+  waits up to 15 minutes). The tag files are written beside and renamed, so they're never left empty. Why: the files used to go straight into `/opt/ow`, so a
   compose file needing a setting the old `.env` lacked (a refused deploy) stopped every compose command on the VM, the
   03:00 backup's too. A `next` left by a failed deploy is replaced by the next run; `/opt/ow/deploy.sh` by hand ignores it.
 - **A failure after the password is set:** `deploy.sh` sets `ow`'s password before starting the new version. If that
@@ -171,7 +173,8 @@ With neither tag file readable it says so and doesn't roll back. Merging to `mai
   tunnel). Use `ow_readonly` for looking.
 - **The superuser's password:** `POSTGRES_PASSWORD` in `ow-env`. `deploy.sh` refuses a deploy without one (32 or more
   of `A-Z a-z 0-9 _ -`, on the only line of `ow-env` that names it), and sets it on the database at every deploy
-  (`ALTER ROLE ow`, in a session that logs no failed statement, so the value can't reach Postgres's log), so changing
+  (`ALTER ROLE ow`, in a session with every kind of statement logging turned off, so the value can't reach Postgres's
+  log whatever the server's settings; the value is checked inside the container first), so changing
   it is a new version of `ow-env` and a deploy. Add it to `ow-env` before the change that needs it is deployed. Rolling
   back the images keeps it (the compose file on the VM stays). **Never set `ow`'s password back to `ow`** (or anything
   weak): it is a superuser login, which can run programs in the container, for anything that reaches the database. If

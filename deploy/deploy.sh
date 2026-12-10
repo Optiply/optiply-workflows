@@ -27,8 +27,12 @@ PREFIX=us-east1-docker.pkg.dev/$PROJECT/ow
 dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077
-# A deploy that stops before the moves below leaves no half-made .env.new or half-copied deploy file.
-trap 'rm -f "$OW/.env.new" "$OW/.current-tag.new" "$OW"/.new.*' EXIT
+# One deploy at a time (a rollback started while a stuck deploy still runs, a deploy by hand near 18:00): the second
+# waits up to 15 minutes for the first, then gives up without touching anything.
+exec 9>/run/ow-deploy.lock
+flock -w 900 9 || { echo "Another deploy.sh is still running after 15 minutes: not deploying $TAG" >&2; exit 1; }
+# A deploy that stops before the moves below leaves no half-made .env.new, tag file or deploy file.
+trap 'rm -f "$OW/.env.new" "$OW/.current-tag.new" "$OW/.previous-tag.new" "$OW"/.new.*' EXIT
 {
   gcloud secrets versions access latest --secret=ow-env --project="$PROJECT"
   echo
@@ -73,19 +77,33 @@ fi
 PREV=""
 [ -f .current-tag ] && PREV=$(cat .current-tag)
 # Deploying the running version again keeps the version before it as the rollback.
-if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then cp .current-tag .previous-tag; fi
+# Copied beside it and renamed, like .current-tag below: a full disk can't leave it empty.
+if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then
+  cp .current-tag .previous-tag.new
+  mv .previous-tag.new .previous-tag
+fi
 
 # Postgres first, then the superuser gets ow-env's password: POSTGRES_PASSWORD only applies when the database is first
 # made, so an existing one keeps its old password until this. Every deploy sets it again (a change by hand is undone).
-# psql reads it from the container's environment (\getenv), so it never shows in a command line; the session logs no
-# failed statement, so a failed ALTER doesn't write the password to Postgres's log.
+# psql reads it from the container's environment (\getenv), so it never shows in a command line. The session turns off
+# every kind of statement logging (failed, all or DDL, slow, sampled), whatever the server's settings, so the statements
+# that carry the value can't reach Postgres's log.
 dc -f docker-compose.prod.yml up -d --wait postgres
 # The value is checked again inside the container: it comes from the compose file in use, so a compose file that
 # hard-codes a weak one (an old one put back) stops the deploy here instead of setting it.
 dc -f docker-compose.prod.yml exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U ow -d optiply_workflows <<'SQL'
 SET log_min_error_statement = panic;
+SET log_statement = 'none';
+SET log_duration = off;
+SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_transaction_sample_rate = 0;
 \getenv pw POSTGRES_PASSWORD
+\if :{?pw}
 SELECT :'pw' ~ '^[A-Za-z0-9_-]{32,}$' AS pw_ok \gset
+\else
+\set pw_ok f
+\endif
 \if :pw_ok
 ALTER ROLE ow PASSWORD :'pw';
 \else
@@ -105,8 +123,10 @@ if ! dc -f docker-compose.prod.yml up -d --remove-orphans; then
   fi
   exit 1
 fi
-# Written beside it and renamed: a full disk can't leave it empty (the rollback reads it).
-echo "$TAG" >.current-tag.new && mv .current-tag.new .current-tag
+# Written beside it and renamed: a full disk can't leave it empty (the rollback reads it). Two commands, not an &&
+# list: set -e then stops the deploy, failed, if the write fails, instead of going on with a stale tag.
+echo "$TAG" >.current-tag.new
+mv .current-tag.new .current-tag
 
 # Old images go: the disk is small.
 docker image prune -af --filter "until=168h" >/dev/null || true
