@@ -90,7 +90,8 @@ removed). **Once a day, weekdays at 18:00 Amsterdam time** (since 2026-11-19; be
 `.github/workflows/deploy.yml` deploys the latest commit on `main` that passed CI, unless production already runs it
 (`/opt/ow/.current-tag`): Cloud Build builds the images (tag = the commit's 7-character hash), `deploy/` is staged on
 the VM in `/opt/ow/next`, `next/deploy.sh <tag>` runs (migrations included), then `/api/health` must answer 200 within 3 minutes, or it rolls
-back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: several merges a day go out together.
+back and the run fails: to `.previous-tag` if the new version was installed (`.current-tag` = it), otherwise the
+version still running is deployed again (`deploy.sh` stopped before changing it; `.previous-tag` is then two back). Merging to `main` doesn't deploy: several merges a day go out together.
 
 - **The schedule:** GitHub's cron is UTC, so it fires at 16:00 and 17:00 UTC; the run that isn't 18:00 in Amsterdam
   (summer +0200, winter +0100) stops at "Pick the commit". GitHub can start scheduled runs some minutes late. In a public
@@ -111,9 +112,11 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   while pulling leaves the server as it was. Deploying the running tag again keeps `.previous-tag`. Why: on 2026-11-20
   the 1 GB VM went deep into swap pulling five images at once, the app restarted, and the SSH session running
   `deploy.sh` dropped after it had already rewritten `.env` and `.previous-tag`.
-- **Staged deploy files** (since 2026-12): the workflow copies `deploy/` to `/opt/ow/next` (root's, mode 700) and runs
-  `next/deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
-  `/opt/ow` together with the new `.env` (and removes `next`). Why: the files used to go straight into `/opt/ow`, so a
+- **Staged deploy files** (since 2026-12): the workflow uploads `deploy/` to a new, randomly named folder
+  (`/tmp/ow-deploy.XXXXXXXX`, the deploy user's, mode 700), moves it as root to `/opt/ow/next` (root's, mode 700) and
+  runs `next/deploy.sh`, which checks `ow-env`, pulls with the new compose file, and only then installs the files into
+  `/opt/ow` together with the new `.env` (each copied to `.new.<name>` first, then all renamed into place, `.env` last,
+  so a full disk can't leave a cut-off file; `next` is removed). Why: the files used to go straight into `/opt/ow`, so a
   compose file needing a setting the old `.env` lacked (a refused deploy) stopped every compose command on the VM, the
   03:00 backup's too. A `next` left by a failed deploy is replaced by the next run; `/opt/ow/deploy.sh` by hand ignores it.
 - **A failure after the password is set:** `deploy.sh` sets `ow`'s password before starting the new version. If that
@@ -166,17 +169,20 @@ back to `.previous-tag` and the run fails. Merging to `main` doesn't deploy: sev
   fixed `ow` until 2026-12 (a superuser login, which can run programs in the container, for anything that reached the
   tunnel). Use `ow_readonly` for looking.
 - **The superuser's password:** `POSTGRES_PASSWORD` in `ow-env`. `deploy.sh` refuses a deploy without one (32 or more
-  of `A-Z a-z 0-9 _ -`), and sets it on the database at every deploy (`ALTER ROLE ow`, in a session that logs no failed
-  statement, so the value can't reach Postgres's log), so changing it is a new version of `ow-env` and a deploy. Add it
-  to `ow-env` before the change that needs it is deployed. Rolling back the images keeps it (the compose file on the VM stays). Going back to
-  a compose file without it would leave the app with the old `ow:ow` URL and the database with the new password: set
-  it back by hand first (`ALTER ROLE ow PASSWORD 'ow'`, inside the container), or don't.
+  of `A-Z a-z 0-9 _ -`, on the only line of `ow-env` that names it), and sets it on the database at every deploy
+  (`ALTER ROLE ow`, in a session that logs no failed statement, so the value can't reach Postgres's log), so changing
+  it is a new version of `ow-env` and a deploy. Add it to `ow-env` before the change that needs it is deployed. Rolling
+  back the images keeps it (the compose file on the VM stays). **Never set `ow`'s password back to `ow`** (or anything
+  weak): it is a superuser login, which can run programs in the container, for anything that reaches the database. If
+  a compose file without `POSTGRES_PASSWORD` ever has to run again, put `ow-env`'s value into that file's
+  `DATABASE_URL` (as root, on the VM only) instead.
 
 ## Backups and restore
 
 Nightly at 03:00 UTC to `gs://optiply-workflows-backups` (`deploy/backup.sh`; log `/var/log/ow-backup.log`). The dump
-goes to a file first and is uploaded only if `pg_dump` succeeded and `pg_restore --list` reads it (since 2026-12; before,
-a failed dump could upload an empty object that looked like a backup). Restore:
+goes to a file first (`/var/tmp/ow-backup.*`, root's, mode 600, removed after; one left by a killed backup is removed by
+the next) and is uploaded only if `pg_dump` succeeded and `pg_restore --list` reads it (since 2026-12; before, a failed
+dump could upload an empty object that looked like a backup). Restore:
 `gcloud storage cp gs://optiply-workflows-backups/<file> -` into `pg_restore` as in "Moving the data". A dump is
 useless without `ENCRYPTION_KEYS` (in `ow-env`), which is why they're kept apart. More: `backup.md`.
 

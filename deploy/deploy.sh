@@ -27,8 +27,8 @@ PREFIX=us-east1-docker.pkg.dev/$PROJECT/ow
 dc() { docker compose --project-directory "$OW" "$@"; }
 
 umask 077
-# A deploy that stops before the move below leaves no half-made .env.new.
-trap 'rm -f "$OW/.env.new"' EXIT
+# A deploy that stops before the moves below leaves no half-made .env.new or half-copied deploy file.
+trap 'rm -f "$OW/.env.new" "$OW"/.new.*' EXIT
 {
   gcloud secrets versions access latest --secret=ow-env --project="$PROJECT"
   echo
@@ -38,9 +38,10 @@ trap 'rm -f "$OW/.env.new"' EXIT
 
 # The database superuser's password: ow-env's POSTGRES_PASSWORD, random and URL-safe (it goes into DATABASE_URL). A
 # missing or weak one stops the deploy here, before anything changes. (`ow`, the old fixed password, was a superuser
-# login for anyone with a tunnel to the database.)
-if [ "$(grep -c '^POSTGRES_PASSWORD=' .env.new)" != 1 ] || ! grep -Eq '^POSTGRES_PASSWORD=[A-Za-z0-9_-]{32,}$' .env.new; then
-  rm -f .env.new
+# login for anyone with a tunnel to the database.) Exactly one line may name it, the strict one: Compose's .env
+# reader also takes `export POSTGRES_PASSWORD=…`, `POSTGRES_PASSWORD: …` or an indented line, and the last one wins,
+# so a second, weak definition in another form would pass a check of the strict line alone.
+if [ "$(grep -c 'POSTGRES_PASSWORD' .env.new)" != 1 ] || ! grep -Eq '^POSTGRES_PASSWORD=[A-Za-z0-9_-]{32,}$' .env.new; then
   echo "ow-env needs one POSTGRES_PASSWORD: 32 or more characters of A-Z a-z 0-9 _ - (docs/runbooks/deploy.md)" >&2
   exit 1
 fi
@@ -49,13 +50,19 @@ fi
 # installed, which also checks that it reads with the new .env.
 COMPOSE_PARALLEL_LIMIT=1 dc -f "$SRC/docker-compose.prod.yml" --env-file .env.new pull --quiet
 
-# Everything checked: the new deploy files and the new .env go in together.
+# Everything checked: the new deploy files and the new .env go in together. Each file is first copied next to its
+# place (.new.<name>; a full disk stops the deploy here and leaves the old files whole), then all are renamed into
+# place, .env last: a rename doesn't write, so it can't be cut off half way.
 if [ "$SRC" != "$OW" ]; then
+  names=()
   for f in "$SRC"/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || { echo "Not a plain file in $SRC: $f" >&2; exit 1; }
+    n=$(basename "$f")
+    cp "$f" "$OW/.new.$n"
+    case "$n" in *.sh) chmod +x "$OW/.new.$n" ;; esac
+    names+=("$n")
   done
-  cp "$SRC"/* "$OW"/
-  chmod +x "$OW"/*.sh
+  for n in "${names[@]}"; do mv -f "$OW/.new.$n" "$OW/$n"; done
 fi
 mv .env.new .env
 [ "$SRC" = "$OW" ] || rm -rf "$SRC"

@@ -8,6 +8,8 @@ set -euo pipefail
 cd /opt/ow
 STAMP=$(date -u +%Y-%m-%dT%H%M)
 umask 077
+# A backup killed before its trap ran (the OOM killer, a reboot) left its dump here: a full copy of the data.
+find /var/tmp -maxdepth 1 -name 'ow-backup.*' -type f -user root -delete
 DUMP=$(mktemp /var/tmp/ow-backup.XXXXXX)
 trap 'rm -f "$DUMP"' EXIT
 docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U ow -Fc optiply_workflows >"$DUMP"

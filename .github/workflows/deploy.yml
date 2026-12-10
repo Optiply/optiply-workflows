@@ -148,11 +148,18 @@ jobs:
           # the images are pulled, with the new .env. Copied straight into /opt/ow, a compose file that needs a setting
           # the old .env lacks stopped every compose command on the VM, the nightly backup's too.
           mkdir -p /tmp/ow && cp deploy/* apps/code-executor/seccomp.json /tmp/ow/
+          # The upload folder: new and randomly named each run (mktemp: the deploy user's, mode 700), so no other
+          # account on the VM can make it first or put files in it. Behind a marker: the first SSH call may print its
+          # new key's text too.
+          stage=$(gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
+            --command 'echo "stage-dir=$(mktemp -d /tmp/ow-deploy.XXXXXXXX)"' | sed -n 's/^stage-dir=//p' | tail -n 1 \
+            | tr -d '[:space:]')
+          [[ "$stage" =~ ^/tmp/ow-deploy\.[A-Za-z0-9]{8}$ ]] || { echo "::error::No upload folder on the VM: '$stage'"; exit 1; }
+          gcloud compute scp /tmp/ow/* "$VM":"$stage"/ --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet
+          # One root shell for the whole move: root's /opt/ow/next (mode 700) can't be listed by the deploy user, so a
+          # `*` in it has to be expanded by root, not by the SSH user's shell.
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command 'rm -rf /tmp/ow-deploy && mkdir -p /tmp/ow-deploy'
-          gcloud compute scp /tmp/ow/* "$VM":/tmp/ow-deploy/ --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet
-          gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command 'sudo rm -rf /opt/ow/next && sudo mkdir -m 700 /opt/ow/next && sudo cp /tmp/ow-deploy/* /opt/ow/next/ && sudo chmod +x /opt/ow/next/*.sh && rm -rf /tmp/ow-deploy'
+            --command "sudo sh -c 'rm -rf /opt/ow/next && mkdir -m 700 /opt/ow/next && cp $stage/* /opt/ow/next/ && chmod +x /opt/ow/next/*.sh' && rm -rf $stage"
 
       - name: Deploy
         id: deploy
@@ -211,6 +218,8 @@ jobs:
       - name: Check health, roll back if it fails
         # Also after a failed deploy step: whatever it left half done is checked, and rolled back when unhealthy.
         if: always() && steps.deploy.outcome != 'skipped'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           for _ in $(seq 1 36); do
             if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$SITE/api/health")" = 200 ]; then
@@ -219,6 +228,10 @@ jobs:
             sleep 5
           done
           echo "::error::$SITE/api/health didn't answer 200 within 3 minutes: rolling back"
+          # As root (the tag files are root's 0600). Back to .previous-tag only if this deploy's version was installed
+          # (.current-tag = it); otherwise deploy.sh stopped before that, and the version still running is redeployed:
+          # .previous-tag then names the one before it, two versions back.
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "::error::Not a valid image tag: $TAG"; exit 1; }
           gcloud compute ssh "$VM" --zone "$ZONE" --project "$PROJECT" --tunnel-through-iap --quiet \
-            --command "sudo sh -c '/opt/ow/deploy.sh \"\$(cat /opt/ow/.previous-tag)\"'"
+            --command "sudo sh -c 'cd /opt/ow && t=\$(cat .current-tag) && if [ \"\$t\" = $TAG ]; then t=\$(cat .previous-tag); fi && ./deploy.sh \"\$t\"'"
           exit 1
