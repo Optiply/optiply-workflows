@@ -2009,6 +2009,48 @@ All eight fixed in session 40 (2026-11-05), one commit each on `feat/m35-ai-acti
 ### Tests not written
 - The OIDC callback logic (extract the claim checks into a pure function).
 
+## 14. Session 77 (2026-12-17): `ftp` in JavaScript code blocks (PR #42, open)
+
+1. **Why:** nine corpus-migration workflows were parked because they open FTP/SFTP connections from code (Retool:
+   `basic-ftp` in JS, `ftplib`/`paramiko` in Python): stock of quantore, pbs benelux, gembird (alleeninkt) and x-tend
+   craft (all4running); order uploads of quantore and pbs benelux; thermopreen and unipharma (plein); philips ×2.
+2. **What (branch `feat/code-ftp`, PR #42, two commits):** `73848f49` the feature, `beb7e23a` the review fixes.
+   JavaScript code blocks get an `ftp` global (`ftp.connect({...})` → `list`, `download`, `upload`, `cd`, `pwd`,
+   `close`), built like `fetch`: host side `CodeFtp` / `CodeFtpSessions` in `packages/connectors/src/code-ftp.ts`
+   (FTP/FTPS through `basic-ftp` 6.2.6, new; SFTP through `ssh2` and `readPrivateKey`), the `__owHost` bridge's
+   `ftp` kind and the prelude's frozen connection object (`packages/sandbox`), `EngineServices.ftp` /
+   `RunExecutorOptions.ftp` and `runCode` closing everything in `finally` (`packages/engine`), a `CodeFtp` next to the
+   `CodeFetcher` in the API and the worker (`basic-ftp` declared in `apps/server/package.json` for `build.mjs`),
+   `ftp` code-only in `packages/definition` (a block can't be named `ftp`; Python gets "has no network"; Python's own
+   `ftp = FTP(...)` is left alone), editor typings, README.
+3. **Decided with the user (don't re-ask):** logins come from the code (secret config vars), not a resource; plain
+   FTP allowed (`secure` defaults to false); SFTP accepts any host key unless `hostFingerprint` is given (`connect`
+   returns the one it saw). I had recommended resource-held logins and FTPS-first.
+4. **Guards and limits:** the same private-address rule and flag as `fetch` (`CODE_FETCH_ALLOW_PRIVATE_NETWORK`); the
+   host is checked once and every socket goes to that address (FTP data connections pinned to the control address;
+   TLS gets only `servername` and a lookup pinned to the address: `tls.connect` lets `options.host` override the
+   address and look the name up again). Files 20 MB, listings 4 MB / 20,000 entries, 4 connections per run of code
+   (including ones still opening) and 16 per process, 40 MB of file bytes in flight per process, 30 s without
+   progress; control characters in paths and content an encoding would change are refused; no delete/rename.
+5. **Review:** the sandboxed `security-auditor` / `bug-hunter` could not run (three tries): under auto mode the
+   classifier reviews each Bash call before the sandbox hook rewrites it and gives no verdict, and resending the
+   wrapper is blocked by the review guard. Switching the session out of auto mode did not reach the agents. The user
+   waived them for this PR; a diff-only, read-only review of `73848f49` found 3 medium + 9 low + 3 weak tests, fixed
+   in `beb7e23a` (the TLS rebinding fix has a test that fails on the old code with `ENOTFOUND ftps.test`). `beb7e23a`
+   itself had no agent review. Production check (read-only, Chrome): no block or function named `ftp` in any of the
+   174 drafts or 5 live releases. The tunnel to the bastion (clear-veld-186016, port 2222) was stopped on the user's
+   word for the review runs.
+6. **Gotchas:** biome's `useSimpleNumberKeys` fix rewrote octal object keys (`0o100000`) into wrong decimals: never
+   use octal literals as object keys. `tls.createServer` wants `key`/`cert` (not `secureContext`). New test-only
+   certificate `packages/connectors/test/fixtures/tls/ftps.test.*` (self-signed, documented there).
+7. **Checks:** connectors 474 (code-ftp 29), sandbox 39, engine 173, definition 203, web 167, server 804; typecheck
+   18/18; biome no new warnings; server bundle builds. CI on PR #42 was running at the end of the session.
+8. **Next:** the user merges PR #42 (planned 2026-12-18); it deploys at the next weekday 18:00 run. Then build the
+   nine FTP workflows as drafts in Chrome (Python ones: a JS block for the transfer, the parsing as it is; uploads
+   built, never run; logins into secret config vars). Rotate the FTP passwords and the philips SSH key (hardcoded in
+   the Retool exports). Left open: self-signed FTPS certificates (when a supplier needs one); a fix so the review
+   agents work under auto mode (`.claude/` work, its own PR, on the user's word).
+
 ## 14. Session 73 (2026-12-09/10): the review agents' OS sandbox (PR #38) and production Postgres's password (PR #39)
 
 1. **PR #38 merged as `2d9adbb4`** (merge commit): the review agents' Bash runs in a macOS Seatbelt sandbox as the
