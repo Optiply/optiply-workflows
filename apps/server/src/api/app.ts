@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
 import fastifyWebsocket from '@fastify/websocket'
-import { CodeFetcher, PoolManager } from '@ow/connectors'
+import { CodeFetcher, CodeFtp, PoolManager } from '@ow/connectors'
 import type { Db } from '@ow/db'
 import { InlineRunner } from '@ow/engine'
 import { IvmRuntime } from '@ow/sandbox'
@@ -92,6 +92,8 @@ export async function buildApp(deps: {
   const services: Services = { pool: new PoolManager(), sandbox: new IvmRuntime() }
   // Sync webhooks execute here when a slot is free (see webhooks.ts); on shutdown their runs go back to the queue.
   const fetcher = new CodeFetcher({ allowPrivateNetwork: config.CODE_FETCH_ALLOW_PRIVATE_NETWORK })
+  // FTP in code follows fetch's network rule (CODE_FETCH_ALLOW_PRIVATE_NETWORK).
+  const ftp = new CodeFtp({ allowPrivateNetwork: config.CODE_FETCH_ALLOW_PRIVATE_NETWORK })
   const pythonWarning = pythonConfigWarning(config)
   if (pythonWarning) app.log.warn(pythonWarning)
   configureGoogle(config)
@@ -105,6 +107,7 @@ export async function buildApp(deps: {
     db,
     pool: services.pool,
     fetcher,
+    ftp,
     resources: dbResourceProvider(db, config.keyring, services.sandbox),
     context: dbRunContext(db, config.keyring),
     concurrency: config.WEBHOOK_INLINE_CONCURRENCY,

@@ -44,6 +44,7 @@
     "acorn": "8.19.0",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
+    "basic-ftp": "6.2.6",
     "busboy": "1.6.0",
     "drizzle-orm": "0.45.4",
     "esbuild": "0.28.2",

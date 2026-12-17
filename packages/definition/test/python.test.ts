@@ -140,6 +140,23 @@ describe('Python code', () => {
     expect(calledFunctions(parse(def).blocks[1]!, new Set(['notify']))).toEqual(new Set())
   })
 
+  it("can't use ftp, but a local variable named ftp is Python's own (Retool's ftplib code)", () => {
+    const def = wf(
+      [
+        start,
+        python('own', 'from ftplib import FTP\nftp = FTP("ftp.example.com")\nftp.login("u", "p")\nreturn 1'),
+        python('remote', 'return ftp.connect({})'),
+      ],
+      [
+        ['startTrigger', 'own'],
+        ['startTrigger', 'remote'],
+      ],
+    )
+    expect(diagnostics(def).map((d) => [d.code, d.block, d.message])).toEqual([
+      ['python_unsupported', 'remote', "Python code can't use ftp: it has no network"],
+    ])
+  })
+
   it("reads params in a function's Python blocks", () => {
     const def = wf([start], [], {
       functions: [

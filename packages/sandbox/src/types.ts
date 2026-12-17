@@ -13,6 +13,11 @@ export interface RunOptions {
   /** Backs the global `fetch`. Without it, `fetch` rejects with "fetch isn't available here". */
   fetch?: (request: SandboxFetchRequest) => Promise<SandboxFetchResponse>
   /**
+   * Backs the global `ftp` (FTP, FTPS and SFTP): a method (`connect`, `list`, `download`, `upload`, `cd`, `pwd`,
+   * `close`) and its arguments, as JSON copies. Without it, `ftp.connect` rejects with "ftp isn't available here".
+   */
+  ftp?: (method: string, args: unknown[]) => Promise<unknown>
+  /**
    * The workflow's JavaScript packages: a bundle setting `globalThis.__owModules`, run in the context before the
    * code (`import` lines, rewritten, read it through `__owImport`). `hash` identifies it, so it's compiled once.
    */

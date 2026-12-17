@@ -30,10 +30,17 @@ export const SANDBOX_GLOBALS: ReadonlySet<string> = new Set([
   'sql',
   'console',
   'fetch',
+  'ftp',
 ])
 
 /** Globals that return promises: usable in code (which can `await`), not in `{{ }}` or conditions. */
-export const CODE_ONLY_GLOBALS: ReadonlySet<string> = new Set(['fetch'])
+export const CODE_ONLY_GLOBALS: ReadonlySet<string> = new Set(['fetch', 'ftp'])
+
+/** How code calls each of {@link CODE_ONLY_GLOBALS}, for messages. */
+export const CODE_ONLY_USAGE: Readonly<Record<string, string>> = {
+  fetch: 'await fetch(...)',
+  ftp: 'await ftp.connect(...)',
+}
 
 /** Added by the engine to every evaluation in a run. */
 export const RUN_GLOBALS: ReadonlySet<string> = new Set(['configVars', 'workflowContext', 'idempotencyKey'])
