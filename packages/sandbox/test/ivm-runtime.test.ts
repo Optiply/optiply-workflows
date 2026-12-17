@@ -320,6 +320,7 @@ describe('IvmRuntime: host calls', () => {
         'const c = await ftp.connect({ protocol: "sftp", host: "h", password: configVars.pw })',
         'const files = await c.list()',
         'const text = await c.download("/out/a.xml", { encoding: "latin1" })',
+        'await c.download("/out/b.bin", "base64")',
         'await c.upload("/in/b.xml", "<b/>")',
         'await c.close()',
         'await c.close()',
@@ -341,6 +342,7 @@ describe('IvmRuntime: host calls', () => {
       ['connect', [{ protocol: 'sftp', host: 'h', password: 'secret' }]],
       ['list', ['1', '']],
       ['download', ['1', '/out/a.xml', 'latin1']],
+      ['download', ['1', '/out/b.bin', 'base64']],
       ['upload', ['1', '/in/b.xml', '<b/>', null]],
       ['close', ['1']],
     ])

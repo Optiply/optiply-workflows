@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
+import type { LookupAddress, LookupOptions } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { posix } from 'node:path'
-import { Readable, Writable } from 'node:stream'
+import { PassThrough, Readable, Writable } from 'node:stream'
 import { FileType, Client as FtpClient } from 'basic-ftp'
 import ssh2 from 'ssh2'
 import { isPrivateAddress } from './net-guard'
@@ -49,52 +50,132 @@ export interface CodeFtpOptions {
   allowPrivateNetwork?: boolean
   /** The largest file `download` reads and `upload` sends. Default 20 MB (the file crosses into the sandbox whole). */
   maxFileBytes?: number
-  /** Connections one piece of code may have open at once. Default 4. */
+  /** Connections one run of code may have open (or opening) at once. Default 4. */
   maxConnections?: number
+  /** Connections the whole process may have open at once, over every run. Default 16. */
+  maxProcessConnections?: number
+  /**
+   * File bytes the whole process may hold in transfers at once (downloads as they arrive, uploads as they're sent).
+   * Default 40 MB: a file is copied a few times on its way into the sandbox, and the VM is small.
+   */
+  maxBytesInFlight?: number
+  /** The largest folder listing, in bytes as the server sends it. Default 4 MB. */
+  maxListingBytes?: number
+  /** The most entries one listing returns. Default 20,000. */
+  maxListEntries?: number
   /** Connecting, and any single operation going quiet for this long, fails. Default 30 s. */
   timeoutMs?: number
+  /** How host names are looked up (tests). Default: the system resolver, every address. */
+  resolveHost?: (host: string) => Promise<{ address: string; family: number }[]>
 }
 
 /**
  * FTP, FTPS and SFTP for workflow code (`ftp.connect(...)` in JavaScript code blocks), the way `fetch` is: the
  * server holds the connections and code calls them through the sandbox's host bridge. As with `fetch`, there's no
  * host allowlist, but private, loopback, link-local (cloud metadata) and other internal addresses are refused: the
- * host is resolved and checked here, and the connection goes to the checked address (no second lookup to rebind).
+ * host is resolved and checked here, and every socket goes to the checked address (TLS is given only the name to check
+ * the certificate against, and a lookup pinned to that address, so nothing looks the name up again to rebind).
  * FTP's data connections go to that same address too (basic-ftp refuses a PASV answer naming another host, and EPSV
- * names none). Files are capped both ways. One per process; each run of code gets its own {@link CodeFtpSessions}.
+ * names none). Files, listings, connections and the bytes in flight are capped, per run of code and per process.
+ * One per process; each run of code gets its own {@link CodeFtpSessions}.
  */
 export class CodeFtp {
   readonly allowPrivate: boolean
   readonly maxFileBytes: number
   readonly maxConnections: number
+  readonly maxProcessConnections: number
+  readonly maxBytesInFlight: number
+  readonly maxListingBytes: number
+  readonly maxListEntries: number
   readonly timeoutMs: number
+  readonly resolveHost: (host: string) => Promise<{ address: string; family: number }[]>
+  private connections = 0
+  private bytes = 0
 
   constructor(opts: CodeFtpOptions = {}) {
     this.allowPrivate = opts.allowPrivateNetwork ?? false
     this.maxFileBytes = opts.maxFileBytes ?? 20 * 1024 * 1024
     this.maxConnections = opts.maxConnections ?? 4
+    this.maxProcessConnections = opts.maxProcessConnections ?? 16
+    this.maxBytesInFlight = opts.maxBytesInFlight ?? 40 * 1024 * 1024
+    this.maxListingBytes = opts.maxListingBytes ?? 4 * 1024 * 1024
+    this.maxListEntries = opts.maxListEntries ?? 20_000
     this.timeoutMs = opts.timeoutMs ?? 30_000
+    this.resolveHost = opts.resolveHost ?? ((host) => lookup(host, { all: true }))
   }
 
   /** The connections of one run of code: `closeAll()` when it finishes, and on `signal` they're closed at once. */
   sessions(signal: AbortSignal): CodeFtpSessions {
     return new CodeFtpSessions(this, signal)
   }
+
+  /** What the process holds now (tests, metrics). */
+  get inUse(): { connections: number; bytesInFlight: number } {
+    return { connections: this.connections, bytesInFlight: this.bytes }
+  }
+
+  /** Takes one of the process's connections; the returned function gives it back (once, however often called). */
+  acquireConnection(): () => void {
+    if (this.connections >= this.maxProcessConnections) {
+      throw new ConnectorError(
+        'connection',
+        `The server has ${this.maxProcessConnections} FTP connections open, its limit: try again later`,
+      )
+    }
+    this.connections++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.connections--
+    }
+  }
+
+  /** A share of the process's bytes in flight: `take(n)` throws past the limit, `release()` gives it all back. */
+  budget(): ByteBudget {
+    let held = 0
+    return {
+      take: (n) => {
+        if (this.bytes + n > this.maxBytesInFlight) {
+          throw new ConnectorError(
+            'too_large',
+            `FTP transfers on this server hold at most ${mb(this.maxBytesInFlight)} MB at once: try again later`,
+          )
+        }
+        this.bytes += n
+        held += n
+      },
+      release: () => {
+        this.bytes -= held
+        held = 0
+      },
+    }
+  }
+}
+
+export interface ByteBudget {
+  take(n: number): void
+  release(): void
 }
 
 interface Session {
   protocol: 'ftp' | 'sftp'
+  hostFingerprint?: string
   list(path: string): Promise<CodeFtpEntry[]>
-  download(path: string): Promise<Buffer>
+  download(path: string, budget: ByteBudget): Promise<Buffer>
   upload(path: string, data: Buffer): Promise<void>
   cd(path: string): Promise<void>
   pwd(): Promise<string>
+  /** The connection is gone (closed after an error or a timeout, or by the server). */
+  isClosed(): boolean
   close(): void
 }
 
 /** The open connections of one run of code, by id. The sandbox calls {@link call} with a method name and arguments. */
 export class CodeFtpSessions {
-  private readonly open = new Map<string, Session>()
+  private readonly open = new Map<string, { session: Session; release: () => void }>()
+  /** Connections being opened: they count toward the limit from the start, so parallel connects can't pass it. */
+  private pending = 0
   private nextId = 1
   private closed = false
 
@@ -108,35 +189,48 @@ export class CodeFtpSessions {
 
   /** `connect(options)`, `list(id, path)`, `download(id, path, encoding)`, `upload(id, path, content, encoding)`, `cd(id, path)`, `pwd(id)`, `close(id)`. */
   async call(method: string, args: unknown[]): Promise<unknown> {
-    if (this.closed || this.signal.aborted) throw new ConnectorError('aborted', 'The code has finished')
+    if (this.closed || this.signal.aborted) throw aborted()
     if (method === 'connect') return this.connect(args[0])
     const id = String(args[0])
-    const session = this.open.get(id)
-    if (!session) throw new ConnectorError('invalid_query', 'This connection is closed')
+    if (method === 'close') {
+      this.drop(id)
+      return null
+    }
+    const session = this.live(id)
     switch (method) {
       case 'list':
         return session.list(remotePath(args[1], ''))
       case 'download': {
-        const data = await session.download(remotePath(args[1]))
-        return data.toString(encoding(args[2]))
+        // Checked before anything is transferred.
+        const enc = encoding(args[2])
+        const path = remotePath(args[1])
+        const budget = this.ftp.budget()
+        try {
+          const data = await this.settle(id, session.download(path, budget))
+          return data.toString(enc)
+        } finally {
+          budget.release()
+        }
       }
       case 'upload': {
-        if (typeof args[2] !== 'string')
-          throw new ConnectorError('invalid_query', 'upload takes the file content as a string')
-        const data = Buffer.from(args[2], encoding(args[3]))
+        const enc = encoding(args[3])
+        const path = remotePath(args[1])
+        const data = encodeContent(args[2], enc)
         if (data.length > this.ftp.maxFileBytes) throw tooLarge(this.ftp.maxFileBytes)
-        await session.upload(remotePath(args[1]), data)
-        return { size: data.length }
+        const budget = this.ftp.budget()
+        budget.take(data.length)
+        try {
+          await this.settle(id, session.upload(path, data))
+          return { size: data.length }
+        } finally {
+          budget.release()
+        }
       }
       case 'cd':
-        await session.cd(remotePath(args[1]))
+        await this.settle(id, session.cd(remotePath(args[1])))
         return null
       case 'pwd':
-        return session.pwd()
-      case 'close':
-        this.open.delete(id)
-        session.close()
-        return null
+        return this.settle(id, session.pwd())
       default:
         throw new ConnectorError('invalid_query', `Unknown FTP method ${method}`)
     }
@@ -144,45 +238,86 @@ export class CodeFtpSessions {
 
   closeAll(): void {
     this.closed = true
-    for (const session of this.open.values()) session.close()
-    this.open.clear()
+    for (const id of [...this.open.keys()]) this.drop(id)
+  }
+
+  /** An open connection, or an error saying it's closed (a dead one is dropped, freeing its place). */
+  private live(id: string): Session {
+    const entry = this.open.get(id)
+    if (entry?.session.isClosed()) this.drop(id)
+    const session = this.open.get(id)?.session
+    if (!session) throw new ConnectorError('invalid_query', 'This connection is closed')
+    return session
+  }
+
+  /** Waits for an operation; if it left the connection dead (a timeout, a cut-off transfer), drops it. */
+  private async settle<T>(id: string, op: Promise<T>): Promise<T> {
+    try {
+      return await op
+    } finally {
+      if (this.open.get(id)?.session.isClosed()) this.drop(id)
+    }
+  }
+
+  private drop(id: string): void {
+    const entry = this.open.get(id)
+    if (!entry) return
+    this.open.delete(id)
+    entry.session.close()
+    entry.release()
   }
 
   private async connect(
     raw: unknown,
   ): Promise<{ id: string; protocol: string; hostFingerprint: string | null }> {
     const options = connectOptions(raw)
-    if (this.open.size >= this.ftp.maxConnections) {
+    for (const [id, entry] of this.open) if (entry.session.isClosed()) this.drop(id)
+    if (this.open.size + this.pending >= this.ftp.maxConnections) {
       throw new ConnectorError(
         'invalid_query',
         `At most ${this.ftp.maxConnections} FTP connections can be open at once: close one first`,
       )
     }
-    const address = await this.resolve(options.host)
-    let session: Session & { hostFingerprint?: string }
-    if (options.protocol === 'sftp') session = await openSftp(options, address, this.ftp, this.signal)
-    else session = await openFtp(options, address, this.ftp, this.signal)
+    const release = this.ftp.acquireConnection()
+    const id = String(this.nextId++)
+    let session: Session
+    this.pending++
+    try {
+      const address = await this.resolve(options.host)
+      // A cancel during the lookup: don't connect (or send the login) at all.
+      if (this.closed || this.signal.aborted) throw aborted()
+      const gone = () => this.drop(id)
+      session =
+        options.protocol === 'sftp'
+          ? await openSftp(options, address, this.ftp, this.signal, gone)
+          : await openFtp(options, address, this.ftp, this.signal)
+    } catch (err) {
+      release()
+      throw err
+    } finally {
+      this.pending--
+    }
     if (this.closed || this.signal.aborted) {
       session.close()
-      throw new ConnectorError('aborted', 'The code has finished')
+      release()
+      throw aborted()
     }
-    const id = String(this.nextId++)
-    this.open.set(id, session)
+    this.open.set(id, { session, release })
+    if (session.isClosed()) this.drop(id)
     return { id, protocol: session.protocol, hostFingerprint: session.hostFingerprint ?? null }
   }
 
   /** The address to connect to: checked here, and used as it is (no second lookup that could rebind). */
   private async resolve(host: string): Promise<string> {
-    const literal = host.replace(/^\[|\]$/g, '')
-    if (isIP(literal)) {
-      if (!this.ftp.allowPrivate && isPrivateAddress(literal)) {
+    if (isIP(host)) {
+      if (!this.ftp.allowPrivate && isPrivateAddress(host)) {
         throw new ConnectorError('blocked', `${host} is a private address`)
       }
-      return literal
+      return host
     }
     let addresses: { address: string }[]
     try {
-      addresses = await lookup(host, { all: true })
+      addresses = await this.ftp.resolveHost(host)
     } catch (err) {
       throw new ConnectorError('connection', `Can't find ${host}: ${(err as Error).message}`)
     }
@@ -194,6 +329,10 @@ export class CodeFtpSessions {
     if (!first) throw new ConnectorError('connection', `Can't find ${host}`)
     return first.address
   }
+}
+
+function aborted(): ConnectorError {
+  return new ConnectorError('aborted', 'The code has finished')
 }
 
 function connectOptions(raw: unknown): CodeFtpConnectOptions & { protocol: 'ftp' | 'sftp'; port: number } {
@@ -208,6 +347,10 @@ function connectOptions(raw: unknown): CodeFtpConnectOptions & { protocol: 'ftp'
   if (typeof o.host !== 'string' || !o.host.trim() || /[\s/]/.test(o.host.trim())) {
     throw new ConnectorError('invalid_query', 'host must be a host name or address, like ftp.example.com')
   }
+  // An IPv6 address may come in brackets ([2001:db8::1]); everything below wants it bare.
+  const trimmed = o.host.trim()
+  const unbracketed = trimmed.replace(/^\[(.*)\]$/, '$1')
+  const host = isIP(unbracketed) ? unbracketed : trimmed
   const port = o.port === undefined || o.port === null ? (protocol === 'sftp' ? 22 : 21) : Number(o.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ConnectorError('invalid_query', `port must be a number from 1 to 65535 (got ${String(o.port)})`)
@@ -235,7 +378,7 @@ function connectOptions(raw: unknown): CodeFtpConnectOptions & { protocol: 'ftp'
   }
   return {
     protocol,
-    host: o.host.trim(),
+    host,
     port,
     user: (o.user ?? o.username ?? undefined) as string | undefined,
     password: (o.password ?? undefined) as string | undefined,
@@ -268,25 +411,73 @@ function encoding(value: unknown): CodeFtpEncoding {
   )
 }
 
-function tooLarge(max: number): ConnectorError {
-  return new ConnectorError('too_large', `The file is larger than ${Math.round(max / 1024 / 1024)} MB`)
+/**
+ * Upload content as bytes, refusing what the encoding would silently change: Node drops characters that aren't
+ * base64, cuts characters past U+00FF in latin1, and replaces lone surrogates in utf8.
+ */
+function encodeContent(content: unknown, enc: CodeFtpEncoding): Buffer {
+  if (typeof content !== 'string') {
+    throw new ConnectorError('invalid_query', 'upload takes the file content as a string')
+  }
+  if (enc === 'base64') {
+    const compact = content.replace(/\s+/g, '')
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 === 1) {
+      throw new ConnectorError('invalid_query', "The content isn't valid base64")
+    }
+    return Buffer.from(compact, 'base64')
+  }
+  if (enc === 'latin1') {
+    const bad = /[\u0100-\uffff]/.exec(content) // past latin1 (astral characters' surrogates too)
+    if (bad) {
+      throw new ConnectorError(
+        'invalid_query',
+        `The content has a character latin1 can't hold (${JSON.stringify(bad[0])}): use utf8, or replace it`,
+      )
+    }
+    return Buffer.from(content, 'latin1')
+  }
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(content)) {
+    throw new ConnectorError('invalid_query', 'The content has a broken character (a lone UTF-16 surrogate)')
+  }
+  return Buffer.from(content, 'utf8')
 }
 
-/** Collects a download, failing once it passes `max` bytes. */
+function mb(bytes: number): number {
+  return Math.round(bytes / 1024 / 1024)
+}
+
+function tooLarge(max: number): ConnectorError {
+  return new ConnectorError('too_large', `The file is larger than ${mb(max)} MB`)
+}
+
+function listingTooLarge(what: string): ConnectorError {
+  return new ConnectorError('too_large', `The folder listing is too large (${what}): list a smaller folder`)
+}
+
+/** Collects a download, failing once it passes `max` bytes or the process's budget. */
 class Collector extends Writable {
   private readonly chunks: Buffer[] = []
   private size = 0
-  exceeded = false
+  /** Why it stopped taking bytes: the transfer was cut off (the connection's state is unknown). */
+  failure: Error | undefined
 
-  constructor(private readonly max: number) {
+  constructor(
+    private readonly max: number,
+    private readonly budget: ByteBudget,
+    private readonly onChunk?: () => void,
+  ) {
     super()
   }
 
   override _write(chunk: Buffer, _enc: BufferEncoding, done: (err?: Error) => void): void {
+    this.onChunk?.()
     this.size += chunk.length
-    if (this.size > this.max) {
-      this.exceeded = true
-      done(tooLarge(this.max))
+    try {
+      if (this.size > this.max) throw tooLarge(this.max)
+      this.budget.take(chunk.length)
+    } catch (err) {
+      this.failure = err as Error
+      done(this.failure)
       return
     }
     this.chunks.push(chunk)
@@ -295,6 +486,22 @@ class Collector extends Writable {
 
   data(): Buffer {
     return Buffer.concat(this.chunks)
+  }
+}
+
+/**
+ * A `dns.lookup` that answers with the already checked address, whatever it's asked: given to TLS, so that if anything
+ * there connects by name, it still reaches that address.
+ */
+function pinnedLookup(address: string) {
+  const family = isIP(address)
+  return (
+    _hostname: string,
+    options: LookupOptions,
+    callback: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    if (options?.all) callback(null, [{ address, family }])
+    else callback(null, address, family)
   }
 }
 
@@ -313,11 +520,20 @@ async function openFtp(
   signal: AbortSignal,
 ): Promise<Session> {
   // allowSeparateTransferHost stays false (the default): a PASV answer naming another host than `address` fails.
-  const client = new FtpClient(ftp.timeoutMs, { allowSeparateTransferHost: false })
+  const client = new FtpClient(ftp.timeoutMs, {
+    allowSeparateTransferHost: false,
+    maxListingBytes: ftp.maxListingBytes,
+  })
   const onAbort = () => client.close()
   signal.addEventListener('abort', onAbort, { once: true })
-  // TLS checks the certificate against the name the code gave, while the socket goes to the checked address.
-  const servername = isIP(options.host.replace(/^\[|\]$/g, '')) ? undefined : options.host
+  if (signal.aborted) {
+    signal.removeEventListener('abort', onAbort)
+    throw aborted()
+  }
+  // TLS checks the certificate against the name the code gave (servername), while the socket goes to the checked
+  // address. Not `host`: tls.connect lets options.host override the address basic-ftp passes, and would then look the
+  // name up again (DNS rebinding past the check). The pinned lookup is a second lock on the same door.
+  const servername = isIP(options.host) ? undefined : options.host
   try {
     await client.access({
       host: address,
@@ -325,7 +541,7 @@ async function openFtp(
       user: options.user,
       password: options.password,
       secure: options.secure,
-      secureOptions: { host: options.host, ...(servername && { servername }) },
+      secureOptions: { ...(servername && { servername }), lookup: pinnedLookup(address) },
     })
   } catch (err) {
     signal.removeEventListener('abort', onAbort)
@@ -344,24 +560,34 @@ async function openFtp(
   return {
     protocol: 'ftp',
     list: (path) =>
-      run(async () =>
-        (await client.list(path)).map((f) => ({
+      run(async () => {
+        let files: Awaited<ReturnType<FtpClient['list']>>
+        try {
+          files = await client.list(path)
+        } catch (err) {
+          if (/Maximum bytes exceeded/.test((err as Error).message)) {
+            client.close() // cut off mid-transfer: the control connection's state is unknown
+            throw listingTooLarge(`over ${mb(ftp.maxListingBytes)} MB`)
+          }
+          throw err
+        }
+        if (files.length > ftp.maxListEntries) throw listingTooLarge(`over ${ftp.maxListEntries} entries`)
+        return files.map((f) => ({
           name: f.name,
           type: FTP_TYPES[f.type] ?? 'unknown',
           size: f.size,
           modifiedAt: f.modifiedAt ? f.modifiedAt.toISOString() : null,
-        })),
-      ),
-    download: (path) =>
+        }))
+      }),
+    download: (path, budget) =>
       run(async () => {
-        const sink = new Collector(ftp.maxFileBytes)
+        const sink = new Collector(ftp.maxFileBytes, budget)
         try {
           await client.downloadTo(sink, path)
         } catch (err) {
-          // The transfer was cut off mid-way: the control connection's state is unknown, so it's closed.
-          if (sink.exceeded) {
-            client.close()
-            throw tooLarge(ftp.maxFileBytes)
+          if (sink.failure) {
+            client.close() // cut off mid-transfer: the control connection's state is unknown
+            throw sink.failure
           }
           throw err
         }
@@ -376,6 +602,7 @@ async function openFtp(
         await client.cd(path)
       }),
     pwd: () => run(() => client.pwd()),
+    isClosed: () => client.closed,
     close: () => {
       signal.removeEventListener('abort', onAbort)
       client.close()
@@ -416,12 +643,35 @@ function normalizeFingerprint(value: string): string {
   return trimmed.startsWith('SHA256:') ? trimmed : `SHA256:${trimmed}`
 }
 
+/**
+ * A remote SFTP path from the connection's folder and the path code gave, without ever involving this process's own
+ * folder (path.resolve would, when the server's home isn't a `/` path, like `C:/Users/shop` on some Windows servers).
+ */
+export function sftpPath(cwd: string, path: string): string {
+  const target = path || '.'
+  if (target.startsWith('/') || /^[A-Za-z]:\//.test(target)) return posix.normalize(target)
+  return posix.normalize(posix.join(cwd, target))
+}
+
+/** A timer that fails a transfer once nothing has moved for `ms`; `touch()` on every chunk. */
+function idleTimer(ms: number, onIdle: () => void): { touch(): void; stop(): void } {
+  let timer = setTimeout(onIdle, ms)
+  return {
+    touch: () => {
+      clearTimeout(timer)
+      timer = setTimeout(onIdle, ms)
+    },
+    stop: () => clearTimeout(timer),
+  }
+}
+
 async function openSftp(
   options: ReturnType<typeof connectOptions>,
   address: string,
   ftp: CodeFtp,
   signal: AbortSignal,
-): Promise<Session & { hostFingerprint: string }> {
+  onGone: () => void,
+): Promise<Session> {
   let privateKey: string | undefined
   if (options.privateKey) {
     try {
@@ -436,31 +686,69 @@ async function openSftp(
   }
   const expected = options.hostFingerprint ? normalizeFingerprint(options.hostFingerprint) : undefined
   let seen = ''
+  let closed = false
+  let ready = false
   const conn = new ssh2.Client()
+  conn.on('close', () => {
+    closed = true
+    if (ready) onGone()
+  })
   const onAbort = () => conn.end()
   signal.addEventListener('abort', onAbort, { once: true })
+  if (signal.aborted) {
+    signal.removeEventListener('abort', onAbort)
+    throw aborted()
+  }
+  const seconds = Math.round(ftp.timeoutMs / 1000)
+  const timedOut = (what: string) => {
+    conn.end()
+    return new ConnectorError(
+      'timeout',
+      `SFTP ${what} got no answer in ${seconds} s: the connection was closed`,
+    )
+  }
+  /** An SFTP request that fails (and closes the connection) when the server doesn't answer in time. */
+  const timed = <T>(
+    what: string,
+    op: (done: (err: Error | null | undefined, value?: T) => void) => void,
+  ): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(timedOut(what)), ftp.timeoutMs)
+      op((err, value) => {
+        clearTimeout(timer)
+        if (err) reject(ftpError(err, signal))
+        else resolve(value as T)
+      })
+    })
+
   let sftp: ssh2.SFTPWrapper
+  let cwd: string
   try {
     await new Promise<void>((resolve, reject) => {
       conn.once('ready', () => resolve())
       conn.once('error', reject)
       conn.once('close', () => reject(new Error('The connection closed')))
+      // Servers that take the password only through keyboard-interactive (paramiko falls back to it too).
+      conn.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) =>
+        finish(prompts.map(() => options.password ?? '')),
+      )
       conn.connect({
         host: address,
         port: options.port,
         username: options.user ?? '',
-        ...(options.password !== undefined && { password: options.password }),
+        ...(options.password !== undefined && { password: options.password, tryKeyboard: true }),
         ...(privateKey && { privateKey }),
         readyTimeout: ftp.timeoutMs,
+        keepaliveInterval: 10_000,
+        keepaliveCountMax: 3,
         hostVerifier: (key: Buffer) => {
           seen = fingerprintOf(key)
           return !expected || seen === expected
         },
       })
     })
-    sftp = await new Promise<ssh2.SFTPWrapper>((resolve, reject) =>
-      conn.sftp((err, s) => (err ? reject(err) : resolve(s))),
-    )
+    sftp = await timed<ssh2.SFTPWrapper>('session', (done) => conn.sftp(done))
+    cwd = await timed<string>('realpath', (done) => sftp.realpath('.', done))
   } catch (err) {
     signal.removeEventListener('abort', onAbort)
     conn.end()
@@ -470,65 +758,118 @@ async function openSftp(
         `${options.host}'s host key is ${seen}, not the hostFingerprint given (${expected})`,
       )
     }
+    // Setup steps' own errors (already ConnectorErrors) still say which connection failed.
+    if (err instanceof ConnectorError && err.code === 'connection') {
+      throw new ConnectorError('connection', `Can't connect to ${options.host}: ${err.message}`)
+    }
     throw ftpError(err, signal, `Can't connect to ${options.host}`)
   }
   conn.on('error', () => {}) // later errors fail the operation that meets them
+  ready = true
 
-  const call = <T>(op: (done: (err: Error | null | undefined, value?: T) => void) => void): Promise<T> =>
-    new Promise<T>((resolve, reject) =>
-      op((err, value) => (err ? reject(ftpError(err, signal)) : resolve(value as T))),
-    )
-  let cwd = await call<string>((done) => sftp.realpath('.', done))
-  const resolvePath = (path: string) => posix.resolve(cwd, path || '.')
-
+  const { STATUS_CODE } = ssh2.utils.sftp
   return {
     protocol: 'sftp',
     hostFingerprint: seen,
     list: async (path) => {
-      const entries = await call<ssh2.FileEntryWithStats[]>((done) => sftp.readdir(resolvePath(path), done))
-      return entries.map((e) => ({
-        name: e.filename,
-        type: sftpType(e.attrs.mode),
-        size: e.attrs.size,
-        modifiedAt: e.attrs.mtime ? new Date(e.attrs.mtime * 1000).toISOString() : null,
-      }))
+      const handle = await timed<Buffer>('opendir', (done) => sftp.opendir(sftpPath(cwd, path), done))
+      const entries: CodeFtpEntry[] = []
+      let bytes = 0
+      try {
+        for (;;) {
+          const batch = await timed<ssh2.FileEntryWithStats[] | null>('readdir', (done) =>
+            sftp.readdir(handle, (err, list) =>
+              (err as { code?: number } | undefined)?.code === STATUS_CODE.EOF
+                ? done(null, null)
+                : done(err, list),
+            ),
+          )
+          if (!batch) break
+          for (const e of batch) {
+            if (e.filename === '.' || e.filename === '..') continue
+            bytes += e.filename.length + e.longname.length
+            if (bytes > ftp.maxListingBytes) throw listingTooLarge(`over ${mb(ftp.maxListingBytes)} MB`)
+            if (entries.length >= ftp.maxListEntries)
+              throw listingTooLarge(`over ${ftp.maxListEntries} entries`)
+            entries.push({
+              name: e.filename,
+              type: sftpType(e.attrs.mode),
+              size: e.attrs.size,
+              modifiedAt: e.attrs.mtime ? new Date(e.attrs.mtime * 1000).toISOString() : null,
+            })
+          }
+        }
+      } finally {
+        if (!closed) sftp.close(handle, () => {})
+      }
+      return entries
     },
-    download: async (path) => {
-      const full = resolvePath(path)
-      const stats = await call<ssh2.Stats>((done) => sftp.stat(full, done))
+    download: async (path, budget) => {
+      const full = sftpPath(cwd, path)
+      const stats = await timed<ssh2.Stats>('stat', (done) => sftp.stat(full, done))
       if (stats.size > ftp.maxFileBytes) throw tooLarge(ftp.maxFileBytes)
-      const sink = new Collector(ftp.maxFileBytes)
-      await new Promise<void>((resolve, reject) => {
+      return new Promise<Buffer>((resolve, reject) => {
         const source = sftp.createReadStream(full)
-        source.on('error', (err: Error) => reject(ftpError(err, signal)))
+        const idle = idleTimer(ftp.timeoutMs, () => {
+          source.destroy()
+          reject(timedOut('download'))
+        })
+        const sink = new Collector(ftp.maxFileBytes, budget, idle.touch)
+        source.on('error', (err: Error) => {
+          idle.stop()
+          reject(ftpError(err, signal))
+        })
         sink.on('error', (err) => {
+          idle.stop()
           source.destroy()
           reject(err)
         })
-        sink.on('finish', () => resolve())
+        sink.on('finish', () => {
+          idle.stop()
+          resolve(sink.data())
+        })
         source.pipe(sink)
       })
-      return sink.data()
     },
     upload: async (path, data) => {
-      const full = resolvePath(path)
+      const full = sftpPath(cwd, path)
       await new Promise<void>((resolve, reject) => {
         const target = sftp.createWriteStream(full)
-        target.on('error', (err: Error) => reject(ftpError(err, signal)))
-        target.on('close', () => resolve())
-        target.end(data)
+        const counter = new PassThrough()
+        const idle = idleTimer(ftp.timeoutMs, () => {
+          counter.destroy()
+          target.destroy()
+          reject(timedOut('upload'))
+        })
+        counter.on('data', idle.touch)
+        target.on('error', (err: Error) => {
+          idle.stop()
+          reject(ftpError(err, signal))
+        })
+        target.on('close', () => {
+          idle.stop()
+          resolve()
+        })
+        Readable.from(chunks(data, 64 * 1024))
+          .pipe(counter)
+          .pipe(target)
       })
     },
     cd: async (path) => {
-      const full = await call<string>((done) => sftp.realpath(resolvePath(path), done))
-      const stats = await call<ssh2.Stats>((done) => sftp.stat(full, done))
+      const full = await timed<string>('realpath', (done) => sftp.realpath(sftpPath(cwd, path), done))
+      const stats = await timed<ssh2.Stats>('stat', (done) => sftp.stat(full, done))
       if (!stats.isDirectory()) throw new ConnectorError('invalid_query', `${path} isn't a folder`)
       cwd = full
     },
     pwd: async () => cwd,
+    isClosed: () => closed,
     close: () => {
       signal.removeEventListener('abort', onAbort)
       conn.end()
     },
   }
+}
+
+function* chunks(data: Buffer, size: number): Generator<Buffer> {
+  for (let at = 0; at < data.length; at += size) yield data.subarray(at, at + size)
 }

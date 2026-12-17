@@ -283,8 +283,9 @@ interface OwFtpConnection {
   hostFingerprint: string | null
   list(path?: string): Promise<OwFtpEntry[]>
   /** The file's content (default utf8; base64 for binary files). At most 20 MB. */
-  download(path: string, options?: { encoding?: OwFtpEncoding }): Promise<string>
-  upload(path: string, content: string, options?: { encoding?: OwFtpEncoding }): Promise<{ size: number }>
+  download(path: string, options?: { encoding?: OwFtpEncoding } | OwFtpEncoding): Promise<string>
+  /** Refuses content the encoding can't hold as it is (invalid base64, characters past latin1). */
+  upload(path: string, content: string, options?: { encoding?: OwFtpEncoding } | OwFtpEncoding): Promise<{ size: number }>
   cd(path: string): Promise<void>
   pwd(): Promise<string>
   close(): Promise<void>

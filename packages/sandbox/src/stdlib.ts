@@ -165,12 +165,14 @@ const PRELUDE = `
       if (!open) return Promise.reject(new Error('This connection is closed'))
       return host('ftp', method, [id, ...args])
     }
+    // The encoding as an option, { encoding: 'base64' }, or as Node's fs takes it, 'base64'.
+    const enc = (options) => (typeof options === 'string' ? options : options && options.encoding)
     return Object.freeze({
       protocol,
       hostFingerprint,
       list: (path) => call('list', [path == null ? '' : path]),
-      download: (path, options) => call('download', [path, options && options.encoding]),
-      upload: (path, content, options) => call('upload', [path, content, options && options.encoding]),
+      download: (path, options) => call('download', [path, enc(options)]),
+      upload: (path, content, options) => call('upload', [path, content, enc(options)]),
       cd: (path) => call('cd', [path]),
       pwd: () => call('pwd', []),
       close: async () => {

@@ -10,10 +10,24 @@ afterAll(() => t.close())
 
 /** A CodeFtp stand-in: records calls, answers like the real one, and counts what's closed. */
 function fakeFtp(opts: { slowDownload?: boolean } = {}) {
-  const state = { calls: [] as [string, unknown[]][], closedAll: 0, aborted: 0 }
+  const state = {
+    calls: [] as [string, unknown[]][],
+    closedAll: 0,
+    aborted: 0,
+    /** Aborts that came while a download was still running (a timeout), not after the code returned. */
+    abortedMidDownload: 0,
+  }
+  let downloading = false
   const ftp: Pick<CodeFtp, 'sessions'> = {
     sessions(signal) {
-      signal.addEventListener('abort', () => state.aborted++, { once: true })
+      signal.addEventListener(
+        'abort',
+        () => {
+          state.aborted++
+          if (downloading) state.abortedMidDownload++
+        },
+        { once: true },
+      )
       return {
         async call(method: string, args: unknown[]) {
           state.calls.push([method, args])
@@ -24,7 +38,12 @@ function fakeFtp(opts: { slowDownload?: boolean } = {}) {
             return { id: '1', protocol: 'ftp', hostFingerprint: null }
           }
           if (method === 'download') {
-            if (opts.slowDownload) await new Promise((r) => setTimeout(r, 10_000))
+            downloading = true
+            try {
+              if (opts.slowDownload) await new Promise((r) => setTimeout(r, 10_000))
+            } finally {
+              downloading = false
+            }
             return '<stock/>'
           }
           return null
@@ -54,6 +73,7 @@ describe('ftp in code blocks', () => {
     expect(data('get')).toBe('<stock/>')
     expect(state.calls.map(([m]) => m)).toEqual(['connect', 'download'])
     expect(state.closedAll).toBe(1)
+    expect(state.abortedMidDownload).toBe(0)
   })
 
   it('reports a failure as an error that code can catch', async () => {
@@ -88,7 +108,8 @@ describe('ftp in code blocks', () => {
       ),
     )
     expect(outcome.error).toMatchObject({ code: 'timeout', block: 'get' })
-    // The real CodeFtpSessions closes everything on this signal (connectors' code-ftp tests).
-    await expect.poll(() => state.aborted).toBe(1)
+    // The signal fired while the download was still running: the timeout, not the code's normal end. The real
+    // CodeFtpSessions closes everything on it (connectors' code-ftp tests).
+    await expect.poll(() => state.abortedMidDownload).toBe(1)
   })
 })

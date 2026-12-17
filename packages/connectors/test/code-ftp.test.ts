@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { type AddressInfo, createServer, type Server, type Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
+import tls from 'node:tls'
 import ssh2 from 'ssh2'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { CodeFtp, type CodeFtpSessions } from '../src'
+import { CodeFtp, type CodeFtpOptions, type CodeFtpSessions } from '../src'
+import { sftpPath } from '../src/code-ftp'
 
 async function failure(p: Promise<unknown>) {
   const err = await p.then(
@@ -14,19 +17,36 @@ async function failure(p: Promise<unknown>) {
   return err as Error & { code?: string }
 }
 
-// A small FTP server: one account, an in-memory folder tree, EPSV (or PASV announcing `pasvHost`), LIST, RETR, STOR.
+const tlsFixture = (name: string) => readFileSync(new URL(`./fixtures/tls/${name}`, import.meta.url), 'utf8')
+const FTPS_CERT = tlsFixture('ftps.test.crt')
+const FTPS_KEY = tlsFixture('ftps.test.key')
+const ftpsContext = tls.createSecureContext({ key: FTPS_KEY, cert: FTPS_CERT })
+/** Names only these tests resolve; anything else looking them up (the system resolver) fails. */
+const TEST_HOSTS: Record<string, string> = { 'ftps.test': '127.0.0.1', 'other.test': '127.0.0.1' }
+const resolveHost: CodeFtpOptions['resolveHost'] = async (host) => {
+  const address = TEST_HOSTS[host]
+  if (!address) throw new Error(`getaddrinfo ENOTFOUND ${host}`)
+  return [{ address, family: 4 }]
+}
+
+// A small FTP server: one account, an in-memory folder tree, EPSV (or PASV announcing `pasvHost`), LIST, RETR, STOR,
+// and FTPS (AUTH TLS, or implicit TLS from the first byte) with TLS on the data connections after PROT P.
 
 interface FakeFtp {
   port: number
   files: Map<string, Buffer>
-  /** Control connections open now. */
+  /** Control connections open now, and accepted in all. */
   readonly clients: number
+  readonly accepted: number
   /** Every command received (PASS's argument hidden). */
   commands: string[]
   close(): Promise<void>
 }
 
-async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): Promise<FakeFtp> {
+async function startFakeFtp(
+  opts: { epsv?: boolean; pasvHost?: string; tls?: 'explicit' | 'implicit'; host?: string } = {},
+): Promise<FakeFtp> {
+  const host = opts.host ?? '127.0.0.1'
   const files = new Map<string, Buffer>([
     ['/out/stock.xml', Buffer.from('<stock><item sku="A1" qty="5"/></stock>')],
     ['/out/latin.csv', Buffer.from('caf\xe9;1\n', 'latin1')],
@@ -34,23 +54,27 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
   ])
   const dirs = new Set(['/', '/out', '/in'])
   const commands: string[] = []
-  const sockets = new Set<Socket>()
+  const sockets = new Set<Duplex>()
   const servers = new Set<Server>()
   let clients = 0
+  let accepted = 0
 
-  const server = createServer((control) => {
-    sockets.add(control)
+  const onControl = (raw: Socket) => {
+    sockets.add(raw)
     clients++
-    control.on('close', () => {
+    accepted++
+    raw.on('close', () => {
       clients--
-      sockets.delete(control)
+      sockets.delete(raw)
     })
-    control.on('error', () => {})
+    raw.on('error', () => {})
+    let io: Duplex = raw
     let cwd = '/'
     let user = ''
     let loggedIn = false
-    let data: Promise<Socket> | undefined
-    const reply = (line: string) => control.write(`${line}\r\n`)
+    let protectData = opts.tls === 'implicit'
+    let data: Promise<Duplex> | undefined
+    const reply = (line: string) => io.write(`${line}\r\n`)
     const abs = (p: string) => {
       const joined = p.startsWith('/') ? p : `${cwd === '/' ? '' : cwd}/${p}`
       const parts: string[] = []
@@ -65,20 +89,22 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
       new Promise((resolve) => {
         const listener = createServer()
         servers.add(listener)
-        data = new Promise<Socket>((accept) =>
+        data = new Promise<Duplex>((accept) =>
           listener.once('connection', (s) => {
             s.on('error', () => {})
             listener.close()
             servers.delete(listener)
-            accept(s)
+            if (!protectData) return accept(s)
+            const secure = new tls.TLSSocket(s, { isServer: true, secureContext: ftpsContext })
+            secure.on('error', () => {})
+            accept(secure)
           }),
         )
-        listener.listen(0, '127.0.0.1', () => resolve((listener.address() as AddressInfo).port))
+        listener.listen(0, host, () => resolve((listener.address() as AddressInfo).port))
       })
 
-    reply('220 fake ftp')
     let buffer = ''
-    control.on('data', async (chunk) => {
+    const onData = async (chunk: Buffer) => {
       buffer += chunk.toString('utf8')
       let at = buffer.indexOf('\r\n')
       while (at >= 0) {
@@ -90,9 +116,25 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
         commands.push(cmd.toUpperCase() === 'PASS' ? 'PASS ***' : line)
         await handle(cmd.toUpperCase(), arg)
       }
-    })
+    }
+    io.on('data', onData)
+    reply('220 fake ftp')
 
     async function handle(cmd: string, arg: string) {
+      if (cmd === 'AUTH' && opts.tls === 'explicit') {
+        reply('234 go ahead')
+        io.removeListener('data', onData)
+        const secure = new tls.TLSSocket(raw, { isServer: true, secureContext: ftpsContext })
+        secure.on('error', () => {})
+        secure.on('data', onData)
+        io = secure
+        return
+      }
+      if (cmd === 'PBSZ') return reply('200 ok')
+      if (cmd === 'PROT') {
+        protectData = arg === 'P'
+        return reply('200 ok')
+      }
       if (cmd === 'USER') {
         user = arg
         return reply('331 password please')
@@ -108,7 +150,7 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
       if (cmd === 'FEAT') return reply('211 End')
       if (cmd === 'QUIT') {
         reply('221 bye')
-        return control.end()
+        return io.end()
       }
       if (!loggedIn) return reply('530 Please login')
       switch (cmd) {
@@ -127,8 +169,8 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
         }
         case 'PASV': {
           const port = await openData()
-          const host = (opts.pasvHost ?? '127.0.0.1').replaceAll('.', ',')
-          return reply(`227 Entering Passive Mode (${host},${port >> 8},${port & 255})`)
+          const pasv = (opts.pasvHost ?? '127.0.0.1').replaceAll('.', ',')
+          return reply(`227 Entering Passive Mode (${pasv},${port >> 8},${port & 255})`)
         }
         case 'LIST': {
           const path = abs(arg.replace(/^-a\s*/, ''))
@@ -146,8 +188,8 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
               lines.push(`-rw-r--r-- 1 owner group ${content.length} Dec 17 10:00 ${name.split('/').pop()}`)
             }
           }
-          socket?.end(lines.map((l) => `${l}\r\n`).join(''))
           socket?.once('close', () => reply('226 done'))
+          socket?.end(lines.map((l) => `${l}\r\n`).join(''))
           return
         }
         case 'RETR': {
@@ -158,8 +200,8 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
             return reply('550 No such file')
           }
           reply('150 sending')
-          socket?.end(content)
           socket?.once('close', () => reply('226 done'))
+          socket?.end(content)
           return
         }
         case 'STOR': {
@@ -178,13 +220,21 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
           return reply('502 not implemented')
       }
     }
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  }
+
+  const server: Server =
+    opts.tls === 'implicit'
+      ? tls.createServer({ key: FTPS_KEY, cert: FTPS_CERT }, (s) => onControl(s as unknown as Socket))
+      : createServer(onControl)
+  await new Promise<void>((resolve) => server.listen(0, host, resolve))
   return {
     port: (server.address() as AddressInfo).port,
     files,
     get clients() {
       return clients
+    },
+    get accepted() {
+      return accepted
     },
     commands,
     close: () =>
@@ -196,7 +246,7 @@ async function startFakeFtp(opts: { epsv?: boolean; pasvHost?: string } = {}): P
   }
 }
 
-// A small SFTP server (ssh2): a password account and a key account, an in-memory folder tree.
+// A small SFTP server (ssh2): password, keyboard-interactive and key accounts, an in-memory folder tree.
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/ssh/${name}`, import.meta.url), 'utf8')
 const KEY_PASS = 'fixture pass'
@@ -205,10 +255,14 @@ interface FakeSftp {
   port: number
   fingerprint: string
   files: Map<string, Buffer>
+  dirs: Set<string>
+  readonly clients: number
+  /** Ends every connection from the server's side. */
+  dropAll(): void
   close(): Promise<void>
 }
 
-async function startFakeSftp(): Promise<FakeSftp> {
+async function startFakeSftp(opts: { failRealpath?: boolean } = {}): Promise<FakeSftp> {
   const { STATUS_CODE, OPEN_MODE } = ssh2.utils.sftp
   let hostKey = ''
   for (let i = 0; i < 20; i++) {
@@ -220,6 +274,8 @@ async function startFakeSftp(): Promise<FakeSftp> {
   const files = new Map<string, Buffer>([
     ['/home/shop/out/avail.xml', Buffer.from('<avail><sku id="P1">12</sku></avail>')],
     ['/home/shop/out/big.bin', Buffer.alloc(4096, 1)],
+    // stat says 10 bytes; it holds 4096 (the cap must hold while reading, not only on stat).
+    ['/home/shop/liar.bin', Buffer.alloc(4096, 2)],
   ])
   const dirs = new Set(['/', '/home', '/home/shop', '/home/shop/out', '/home/shop/in'])
   const connections = new Set<ssh2.Connection>()
@@ -232,6 +288,13 @@ async function startFakeSftp(): Promise<FakeSftp> {
     client.on('error', () => {})
     client.on('authentication', (ctx) => {
       if (ctx.username === 'shop' && ctx.method === 'password' && ctx.password === 'pw') return ctx.accept()
+      if (ctx.username === 'kbd') {
+        // Only keyboard-interactive, as some servers have it.
+        if (ctx.method !== 'keyboard-interactive') return ctx.reject(['keyboard-interactive'])
+        return ctx.prompt([{ prompt: 'Password: ', echo: false }], (answers) =>
+          answers[0] === 'pw' ? ctx.accept() : ctx.reject(),
+        )
+      }
       if (
         ctx.username === 'keyed' &&
         ctx.method === 'publickey' &&
@@ -249,7 +312,7 @@ async function startFakeSftp(): Promise<FakeSftp> {
           const sftp = acceptSftp()
           const handles = new Map<
             string,
-            { path: string; dir?: boolean; listed?: boolean; write?: Buffer[] }
+            { path: string; dir?: boolean; names?: ReturnType<typeof listing>; write?: Buffer[] }
           >()
           let next = 0
           const handle = (state: { path: string; dir?: boolean; write?: Buffer[] }) => {
@@ -263,12 +326,18 @@ async function startFakeSftp(): Promise<FakeSftp> {
               ? { mode: MODE_DIR, size: 0, uid: 0, gid: 0, atime: 0, mtime: 1765965600 }
               : {
                   mode: MODE_FILE,
-                  size: files.get(path)?.length ?? 0,
+                  size: path.endsWith('liar.bin') ? 10 : (files.get(path)?.length ?? 0),
                   uid: 0,
                   gid: 0,
                   atime: 0,
                   mtime: 1765965600,
                 }
+          const listing = (dir: string) => {
+            const prefix = dir === '/' ? '/' : `${dir}/`
+            return [...dirs, ...files.keys()]
+              .filter((p) => p !== dir && p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
+              .map((p) => ({ filename: p.slice(prefix.length), longname: '', attrs: attrs(p) }))
+          }
           const norm = (p: string) => {
             const parts: string[] = []
             for (const part of (p.startsWith('/') ? p : `/home/shop/${p}`).split('/')) {
@@ -279,9 +348,11 @@ async function startFakeSftp(): Promise<FakeSftp> {
             return `/${parts.join('/')}`
           }
           sftp.on('REALPATH', (id, path) => {
+            if (opts.failRealpath) return sftp.status(id, STATUS_CODE.FAILURE)
             sftp.name(id, [{ filename: norm(path), longname: '', attrs: attrs(norm(path)) }])
           })
           const stat = (id: number, path: string) => {
+            if (path === '/home/shop/hang') return // never answers
             if (!dirs.has(path) && !files.has(path)) return sftp.status(id, STATUS_CODE.NO_SUCH_FILE)
             sftp.attrs(id, attrs(path))
           }
@@ -294,15 +365,11 @@ async function startFakeSftp(): Promise<FakeSftp> {
           sftp.on('READDIR', (id, h) => {
             const state = handles.get(h.toString('hex'))
             if (!state?.dir) return sftp.status(id, STATUS_CODE.FAILURE)
-            if (state.listed) return sftp.status(id, STATUS_CODE.EOF)
-            state.listed = true
-            const prefix = state.path === '/' ? '/' : `${state.path}/`
-            const names = [...dirs, ...files.keys()]
-              .filter(
-                (p) => p !== state.path && p.startsWith(prefix) && !p.slice(prefix.length).includes('/'),
-              )
-              .map((p) => ({ filename: p.slice(prefix.length), longname: '', attrs: attrs(p) }))
-            sftp.name(id, names)
+            state.names ??= listing(state.path)
+            // Batches of 50, as real servers page large folders.
+            const batch = state.names.splice(0, 50)
+            if (!batch.length) return sftp.status(id, STATUS_CODE.EOF)
+            sftp.name(id, batch)
           })
           sftp.on('OPEN', (id, path, flags) => {
             if (flags & OPEN_MODE.WRITE) return sftp.handle(id, handle({ path, write: [] }))
@@ -341,6 +408,13 @@ async function startFakeSftp(): Promise<FakeSftp> {
     port: (server.address() as AddressInfo).port,
     fingerprint: `SHA256:${createHash('sha256').update(parsedHost.getPublicSSH()).digest('base64').replace(/=+$/, '')}`,
     files,
+    dirs,
+    get clients() {
+      return connections.size
+    },
+    dropAll: () => {
+      for (const c of connections) c.end()
+    },
     close: () =>
       new Promise<void>((resolve) => {
         for (const c of connections) c.end()
@@ -349,7 +423,7 @@ async function startFakeSftp(): Promise<FakeSftp> {
   }
 }
 
-const local = new CodeFtp({ allowPrivateNetwork: true, maxFileBytes: 1024, timeoutMs: 5000 })
+const local = new CodeFtp({ allowPrivateNetwork: true, maxFileBytes: 1024, timeoutMs: 5000, resolveHost })
 const guarded = new CodeFtp({ timeoutMs: 5000 })
 let sessions: CodeFtpSessions[] = []
 const open = (ftp = local, signal = new AbortController().signal) => {
@@ -404,6 +478,8 @@ describe('CodeFtp: FTP', () => {
     expect(both[0]).toContain('<stock>')
     await s.call('close', [conn.id])
     await expect(s.call('pwd', [conn.id])).rejects.toThrow('This connection is closed')
+    // Closing twice is fine.
+    await s.call('close', [conn.id])
   })
 
   it('says why a login fails', async () => {
@@ -419,23 +495,39 @@ describe('CodeFtp: FTP', () => {
     expect(named.message).toMatch(/localhost resolves to a private address/)
     const meta = await failure(open(guarded).call('connect', [{ ...login(), host: '169.254.169.254' }]))
     expect(meta).toMatchObject({ code: 'blocked' })
+    const v6 = await failure(open(guarded).call('connect', [{ ...login(), host: '[::ffff:127.0.0.1]' }]))
+    expect(v6).toMatchObject({ code: 'blocked' })
   })
 
-  it('caps downloads and uploads', async () => {
-    const s = open()
+  it('caps downloads and uploads, and a cut-off download frees its connection', async () => {
+    const ftp = new CodeFtp({
+      allowPrivateNetwork: true,
+      maxFileBytes: 1024,
+      maxConnections: 1,
+      timeoutMs: 5000,
+    })
+    const s = open(ftp)
     const { id } = (await s.call('connect', [login()])) as { id: string }
     const err = await failure(s.call('download', [id, '/out/big.bin']))
-    expect(err).toMatchObject({ code: 'too_large' })
-    const up = await failure(s.call('upload', [id, '/in/x.bin', 'x'.repeat(2000)]))
+    expect(err).toMatchObject({ code: 'too_large', message: 'The file is larger than 0 MB' })
+    // The transfer was cut off, so the connection was closed: its place is free again.
+    await expect(s.call('pwd', [id])).rejects.toThrow('This connection is closed')
+    const again = (await s.call('connect', [login()])) as { id: string }
+    const up = await failure(s.call('upload', [again.id, '/in/x.bin', 'x'.repeat(2000)]))
     expect(up).toMatchObject({ code: 'too_large' })
+    expect(ftp.inUse).toEqual({ connections: 1, bytesInFlight: 0 })
+    s.closeAll()
+    expect(ftp.inUse).toEqual({ connections: 0, bytesInFlight: 0 })
   })
 
-  it('refuses paths with line breaks (a second FTP command)', async () => {
+  it('refuses paths with line breaks itself, before anything is sent', async () => {
     const s = open()
     const { id } = (await s.call('connect', [login()])) as { id: string }
+    const sent = server.commands.length
     const err = await failure(s.call('download', [id, 'stock.xml\r\nDELE /out/stock.xml']))
-    expect(err.message).toMatch(/control characters/)
-    expect(server.files.has('/out/stock.xml')).toBe(true)
+    expect(err).toMatchObject({ code: 'invalid_query' })
+    expect(err.message).toMatch(/can't hold control characters/)
+    expect(server.commands.length).toBe(sent)
   })
 
   it('checks connect options', async () => {
@@ -447,20 +539,104 @@ describe('CodeFtp: FTP', () => {
     await expect(s.call('connect', [{ host: 'x', privateKey: 'k' }])).rejects.toThrow(/for protocol: 'sftp'/)
   })
 
-  it('limits open connections, and closes them all when the code ends', async () => {
+  it('refuses content the encoding would change, and checks the encoding before transferring', async () => {
+    const s = open()
+    const { id } = (await s.call('connect', [login()])) as { id: string }
+    await expect(s.call('upload', [id, '/in/a.bin', 'not base64!', 'base64'])).rejects.toThrow(
+      "The content isn't valid base64",
+    )
+    await expect(s.call('upload', [id, '/in/a.csv', 'price;€5', 'latin1'])).rejects.toThrow(
+      /character latin1 can't hold \("€"\)/,
+    )
+    await expect(s.call('upload', [id, '/in/a.txt', 'bad \uD800 text'])).rejects.toThrow(
+      /lone UTF-16 surrogate/,
+    )
+    // Base64 with line breaks (as mail and many tools write it) is fine.
+    await s.call('upload', [id, '/in/ok.bin', 'AAEC\nAwQF', 'base64'])
+    expect(server.files.get('/in/ok.bin')).toEqual(Buffer.from([0, 1, 2, 3, 4, 5]))
+    const sent = server.commands.length
+    await expect(s.call('download', [id, '/out/stock.xml', 'hex'])).rejects.toThrow(/encoding must be/)
+    expect(server.commands.length).toBe(sent)
+  })
+
+  it('caps listings by size and by entries', async () => {
+    for (let i = 0; i < 60; i++)
+      server.files.set(`/many/file-${String(i).padStart(3, '0')}.txt`, Buffer.from('x'))
+    const bySize = new CodeFtp({ allowPrivateNetwork: true, maxListingBytes: 1000, timeoutMs: 5000 })
+    const s = open(bySize)
+    const { id } = (await s.call('connect', [login()])) as { id: string }
+    await expect(s.call('list', [id, '/many'])).rejects.toMatchObject({
+      code: 'too_large',
+      message: expect.stringContaining('folder listing is too large'),
+    })
+    const byCount = new CodeFtp({ allowPrivateNetwork: true, maxListEntries: 10, timeoutMs: 5000 })
+    const c = open(byCount)
+    const other = (await c.call('connect', [login()])) as { id: string }
+    await expect(c.call('list', [other.id, '/many'])).rejects.toThrow(/over 10 entries/)
+    expect(((await c.call('list', [other.id, '/out'])) as unknown[]).length).toBe(3)
+  })
+
+  it('limits connections opened in parallel, per run of code', async () => {
+    await expect.poll(() => server.clients).toBe(0)
     const ftp = new CodeFtp({ allowPrivateNetwork: true, maxConnections: 2, timeoutMs: 5000 })
+    const s = open(ftp)
+    const results = await Promise.allSettled(Array.from({ length: 5 }, () => s.call('connect', [login()])))
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2)
+    const refused = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    expect(refused).toHaveLength(3)
+    for (const r of refused) expect(r.reason.message).toMatch(/At most 2 FTP connections/)
+    expect(server.clients).toBe(2)
+    expect(ftp.inUse.connections).toBe(2)
+  })
+
+  it('limits connections and bytes in flight across the process', async () => {
+    const ftp = new CodeFtp({
+      allowPrivateNetwork: true,
+      maxProcessConnections: 2,
+      maxBytesInFlight: 100,
+      maxFileBytes: 4096,
+      timeoutMs: 5000,
+    })
+    const a = open(ftp)
+    const b = open(ftp)
+    const one = (await a.call('connect', [login()])) as { id: string }
+    await b.call('connect', [login()])
+    await expect(a.call('connect', [login()])).rejects.toThrow(/2 FTP connections open, its limit/)
+    b.closeAll()
+    await a.call('connect', [login()])
+    expect(await a.call('download', [one.id, '/out/stock.xml'])).toContain('<stock>')
+    await expect(a.call('download', [one.id, '/out/big.bin'])).rejects.toThrow(/hold at most 0 MB at once/)
+    await expect(a.call('upload', [`${Number(one.id) + 1}`, '/in/x', 'x'.repeat(200)])).rejects.toMatchObject(
+      {
+        code: 'too_large',
+      },
+    )
+    expect(ftp.inUse.bytesInFlight).toBe(0)
+  })
+
+  it('closes everything when the code ends, and never connects when cancelled during the lookup', async () => {
+    const ftp = new CodeFtp({
+      allowPrivateNetwork: true,
+      timeoutMs: 5000,
+      resolveHost: (host) =>
+        host === 'slow.test'
+          ? new Promise((resolve) => setTimeout(() => resolve([{ address: '127.0.0.1', family: 4 }]), 200))
+          : resolveHost(host),
+    })
+    await expect.poll(() => server.clients).toBe(0)
     const stop = new AbortController()
     const s = open(ftp, stop.signal)
-    // The earlier tests' connections, closed after each, are gone first.
-    await expect.poll(() => server.clients).toBe(0)
-    const before = 0
     await s.call('connect', [login()])
-    await s.call('connect', [login()])
-    await expect(s.call('connect', [login()])).rejects.toThrow(/At most 2 FTP connections/)
-    expect(server.clients).toBe(before + 2)
+    expect(server.clients).toBe(1)
+    const accepted = server.accepted
+    const slow = s.call('connect', [{ ...login(), host: 'slow.test' }])
     stop.abort()
+    await expect(slow).rejects.toMatchObject({ code: 'aborted' })
     await expect(s.call('connect', [login()])).rejects.toMatchObject({ code: 'aborted' })
-    await expect.poll(() => server.clients).toBe(before)
+    await expect.poll(() => server.clients).toBe(0)
+    await new Promise((r) => setTimeout(r, 300))
+    expect(server.accepted).toBe(accepted)
+    expect(ftp.inUse.connections).toBe(0)
   })
 })
 
@@ -487,6 +663,68 @@ describe('CodeFtp: FTP data connections', () => {
       ])) as { id: string }
       const err = await failure(s.call('download', [id, '/out/stock.xml']))
       expect(err.message).toMatch(/PASV returned another host \(10\.0\.0\.5\)/)
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('CodeFtp: FTPS', () => {
+  const defaultCas = tls.getCACertificates('default')
+  let explicit: FakeFtp
+  let implicit: FakeFtp
+  beforeAll(async () => {
+    tls.setDefaultCACertificates([...defaultCas, FTPS_CERT])
+    explicit = await startFakeFtp({ tls: 'explicit' })
+    implicit = await startFakeFtp({ tls: 'implicit' })
+  })
+  afterAll(async () => {
+    tls.setDefaultCACertificates(defaultCas)
+    await explicit.close()
+    await implicit.close()
+  })
+  const login = (port: number, host = 'ftps.test') => ({ host, port, user: 'shop', password: 's3cret' })
+
+  // ftps.test resolves only through the CodeFtp's own lookup: anything connecting by name (a second lookup through
+  // the system resolver, which DNS rebinding would exploit) fails with ENOTFOUND.
+  for (const mode of ['explicit', 'implicit'] as const) {
+    it(`${mode} TLS: connects to the checked address, checks the certificate against the name, protects data`, async () => {
+      const server = mode === 'explicit' ? explicit : implicit
+      const s = open()
+      const { id } = (await s.call('connect', [
+        { ...login(server.port), secure: mode === 'explicit' ? true : 'implicit' },
+      ])) as { id: string }
+      expect(await s.call('download', [id, '/out/stock.xml'])).toContain('<stock>')
+      await s.call('upload', [id, `/in/${mode}.xml`, '<order/>'])
+      expect(server.files.get(`/in/${mode}.xml`)?.toString()).toBe('<order/>')
+      expect(server.commands).toEqual(expect.arrayContaining(['PROT P']))
+    })
+
+    it(`${mode} TLS: refuses a certificate for another name`, async () => {
+      const server = mode === 'explicit' ? explicit : implicit
+      const err = await failure(
+        open().call('connect', [
+          { ...login(server.port, 'other.test'), secure: mode === 'explicit' ? true : 'implicit' },
+        ]),
+      )
+      expect(err.message).toMatch(/other\.test/)
+      expect(err.message).toMatch(/altnames|certificate/i)
+    })
+  }
+
+  it('connects to an IPv6 address written in brackets', async (ctx) => {
+    let server: FakeFtp
+    try {
+      server = await startFakeFtp({ tls: 'explicit', host: '::1' })
+    } catch {
+      return ctx.skip() // no IPv6 loopback here
+    }
+    try {
+      const s = open()
+      const { id } = (await s.call('connect', [{ ...login(server.port, '[::1]'), secure: true }])) as {
+        id: string
+      }
+      expect(await s.call('download', [id, '/out/stock.xml'])).toContain('<stock>')
     } finally {
       await server.close()
     }
@@ -561,6 +799,15 @@ describe('CodeFtp: SFTP', () => {
     expect(err.message).toMatch(/^privateKey: /)
   })
 
+  it('signs in with the password through keyboard-interactive when that is all the server offers', async () => {
+    const s = open()
+    const conn = (await s.call('connect', [{ ...login(), username: 'kbd' }])) as { id: string }
+    expect(await s.call('pwd', [conn.id])).toBe('/home/shop')
+    await expect(open().call('connect', [{ ...login(), username: 'kbd', password: 'nope' }])).rejects.toThrow(
+      /Can't connect/,
+    )
+  })
+
   it('checks the host key when a fingerprint is given', async () => {
     const ok = open()
     await ok.call('connect', [{ ...login(), hostFingerprint: server.fingerprint }])
@@ -572,10 +819,59 @@ describe('CodeFtp: SFTP', () => {
     expect(err.message).toContain(`host key is ${server.fingerprint}`)
   })
 
-  it('caps downloads', async () => {
-    const s = open()
+  it('caps downloads, also when the server says a file is smaller than it is', async () => {
+    const ftp = new CodeFtp({
+      allowPrivateNetwork: true,
+      maxFileBytes: 1024,
+      maxBytesInFlight: 1024 * 1024,
+      timeoutMs: 5000,
+    })
+    const s = open(ftp)
     const { id } = (await s.call('connect', [login()])) as { id: string }
     await expect(s.call('download', [id, 'out/big.bin'])).rejects.toMatchObject({ code: 'too_large' })
+    await expect(s.call('download', [id, 'liar.bin'])).rejects.toMatchObject({ code: 'too_large' })
+    expect(ftp.inUse.bytesInFlight).toBe(0)
+    // The SFTP connection itself is fine after a refused file.
+    expect(await s.call('download', [id, 'out/avail.xml'])).toContain('<avail>')
+  })
+
+  it('reads listings in pages, and caps them', async () => {
+    server.dirs.add('/home/shop/many')
+    for (let i = 0; i < 120; i++)
+      server.files.set(`/home/shop/many/f${String(i).padStart(3, '0')}`, Buffer.from('x'))
+    const s = open()
+    const { id } = (await s.call('connect', [login()])) as { id: string }
+    expect(((await s.call('list', [id, 'many'])) as unknown[]).length).toBe(120)
+    const capped = new CodeFtp({ allowPrivateNetwork: true, maxListEntries: 100, timeoutMs: 5000 })
+    const c = open(capped)
+    const other = (await c.call('connect', [login()])) as { id: string }
+    await expect(c.call('list', [other.id, 'many'])).rejects.toThrow(/over 100 entries/)
+    // The folder handle was closed and the connection still works.
+    expect(await c.call('pwd', [other.id])).toBe('/home/shop')
+  })
+
+  it('times out an operation the server never answers, and frees the connection', async () => {
+    const ftp = new CodeFtp({ allowPrivateNetwork: true, timeoutMs: 400 })
+    const s = open(ftp)
+    const { id } = (await s.call('connect', [login()])) as { id: string }
+    const started = Date.now()
+    await expect(s.call('download', [id, 'hang'])).rejects.toMatchObject({
+      code: 'timeout',
+      message: expect.stringContaining('SFTP stat got no answer'),
+    })
+    expect(Date.now() - started).toBeLessThan(3000)
+    await expect.poll(() => ftp.inUse.connections).toBe(0)
+    await expect(s.call('pwd', [id])).rejects.toThrow('This connection is closed')
+  })
+
+  it('frees a connection the server closes', async () => {
+    const ftp = new CodeFtp({ allowPrivateNetwork: true, timeoutMs: 5000 })
+    const s = open(ftp)
+    const { id } = (await s.call('connect', [login()])) as { id: string }
+    expect(ftp.inUse.connections).toBe(1)
+    server.dropAll()
+    await expect.poll(() => ftp.inUse.connections).toBe(0)
+    await expect(s.call('pwd', [id])).rejects.toThrow('This connection is closed')
   })
 
   it('refuses private addresses unless allowed, and needs a password or key', async () => {
@@ -583,5 +879,36 @@ describe('CodeFtp: SFTP', () => {
     await expect(
       open().call('connect', [{ protocol: 'sftp', host: '127.0.0.1', port: server.port, username: 'shop' }]),
     ).rejects.toThrow(/needs a password or a privateKey/)
+  })
+})
+
+describe('CodeFtp: SFTP setup failures', () => {
+  it('closes the connection when the starting folder can’t be read', async () => {
+    const server = await startFakeSftp({ failRealpath: true })
+    try {
+      const ftp = new CodeFtp({ allowPrivateNetwork: true, timeoutMs: 5000 })
+      const err = await failure(
+        open(ftp).call('connect', [
+          { protocol: 'sftp', host: '127.0.0.1', port: server.port, username: 'shop', password: 'pw' },
+        ]),
+      )
+      expect(err.message).toMatch(/Can't connect to 127\.0\.0\.1/)
+      expect(ftp.inUse.connections).toBe(0)
+      await expect.poll(() => server.clients).toBe(0)
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('sftpPath', () => {
+  it('joins relative paths to the connection folder, never to this process’s own', () => {
+    expect(sftpPath('/home/shop', 'out/a.xml')).toBe('/home/shop/out/a.xml')
+    expect(sftpPath('/home/shop', '../x')).toBe('/home/x')
+    expect(sftpPath('/home/shop', '/abs/y')).toBe('/abs/y')
+    expect(sftpPath('/home/shop', '')).toBe('/home/shop')
+    expect(sftpPath('C:/Users/shop', 'out/a.xml')).toBe('C:/Users/shop/out/a.xml')
+    expect(sftpPath('C:/Users/shop', 'D:/in/b.xml')).toBe('D:/in/b.xml')
+    expect(sftpPath('home', 'out')).toBe('home/out')
   })
 })
