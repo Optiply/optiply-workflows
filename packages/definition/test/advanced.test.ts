@@ -428,6 +428,27 @@ describe('validating M5 blocks', () => {
       expect(codes(wf([start, code('fetch')], [['startTrigger', 'fetch']]))).toEqual(['invalid_name'])
     })
 
+    it('allows ftp in code only', () => {
+      const ok = wf(
+        [start, code('a', 'const c = await ftp.connect({ host: "ftp.test" })\nreturn c.download("/x.xml")')],
+        [['startTrigger', 'a']],
+      )
+      expect(codes(ok)).toEqual([])
+      const d = diagnostics(
+        wf(
+          [start, { name: 'r', type: 'response', config: { body: '{{ ftp.connect({}) }}' } }],
+          [['startTrigger', 'r']],
+        ),
+      )
+      expect(d).toEqual([
+        expect.objectContaining({
+          code: 'function_call',
+          message: 'ftp can only be used in code, as await ftp.connect(...)',
+        }),
+      ])
+      expect(codes(wf([start, code('ftp')], [['startTrigger', 'ftp']]))).toEqual(['invalid_name'])
+    })
+
     it('refuses functions that call themselves, directly or in a circle', () => {
       const self = diagnostics(using(fn([code('x', 'return await helper({})')])))
       expect(self).toEqual([

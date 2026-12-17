@@ -42,7 +42,7 @@ const PRELUDE = `
   // answers { ok, value } or { ok: false, name, message }, so errors keep their message across the boundary.
   const host = (kind, name, args) => {
     const ref = globalThis.__owHost
-    if (!ref) return Promise.reject(new Error(kind === 'fetch' ? "fetch isn't available here" : name + " isn't available here"))
+    if (!ref) return Promise.reject(new Error(kind === 'function' ? name + " isn't available here" : kind + " isn't available here"))
     return ref
       .apply(undefined, [kind, name, safeJson(args)], { arguments: { copy: true }, result: { promise: true, copy: true } })
       .then((json) => {
@@ -156,12 +156,44 @@ const PRELUDE = `
       json: async () => JSON.parse(take()),
     })
   }
+
+  // FTP, FTPS and SFTP: \`await ftp.connect({ host, user, password, … })\` gives a connection whose methods the host
+  // runs (private networks blocked, files capped, everything closed when the code finishes).
+  const ftpConnection = (id, protocol, hostFingerprint) => {
+    let open = true
+    const call = (method, args) => {
+      if (!open) return Promise.reject(new Error('This connection is closed'))
+      return host('ftp', method, [id, ...args])
+    }
+    // The encoding as an option, { encoding: 'base64' }, or as Node's fs takes it, 'base64'.
+    const enc = (options) => (typeof options === 'string' ? options : options && options.encoding)
+    return Object.freeze({
+      protocol,
+      hostFingerprint,
+      list: (path) => call('list', [path == null ? '' : path]),
+      download: (path, options) => call('download', [path, enc(options)]),
+      upload: (path, content, options) => call('upload', [path, content, enc(options)]),
+      cd: (path) => call('cd', [path]),
+      pwd: () => call('pwd', []),
+      close: async () => {
+        if (!open) return
+        open = false
+        await host('ftp', 'close', [id])
+      },
+    })
+  }
+  globalThis.ftp = Object.freeze({
+    connect: async (options) => {
+      const res = await host('ftp', 'connect', [options])
+      return ftpConnection(res.id, res.protocol, res.hostFingerprint)
+    },
+  })
 })();
 `
 
 /**
  * The full source baked into the isolate snapshot: lodash (`_`), dayjs (+utc/timezone/…), moment, numbro, Papa,
- * uuid, sql, the console shim, crypto's random part and fetch.
+ * uuid, sql, the console shim, crypto's random part, fetch and ftp.
  */
 export function stdlibSource(): string {
   return STDLIB_BUNDLE + PRELUDE

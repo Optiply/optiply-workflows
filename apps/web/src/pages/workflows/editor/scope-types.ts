@@ -275,6 +275,33 @@ interface OwResponse {
 }
 /** An HTTP request (code only). The body must be a string; private and internal addresses are refused. */
 declare function fetch(url: string, init?: { method?: string; headers?: Record<string, string> | [string, string][]; body?: string }): Promise<OwResponse>
+interface OwFtpEntry { name: string; type: 'file' | 'directory' | 'link' | 'unknown'; size: number; modifiedAt: string | null }
+type OwFtpEncoding = 'utf8' | 'latin1' | 'base64'
+interface OwFtpConnection {
+  protocol: 'ftp' | 'sftp'
+  /** SFTP: the server's host key (SHA256:…), to pin as hostFingerprint. */
+  hostFingerprint: string | null
+  list(path?: string): Promise<OwFtpEntry[]>
+  /** The file's content (default utf8; base64 for binary files). At most 20 MB. */
+  download(path: string, options?: { encoding?: OwFtpEncoding } | OwFtpEncoding): Promise<string>
+  /** Refuses content the encoding can't hold as it is (invalid base64, characters past latin1). */
+  upload(path: string, content: string, options?: { encoding?: OwFtpEncoding } | OwFtpEncoding): Promise<{ size: number }>
+  cd(path: string): Promise<void>
+  pwd(): Promise<string>
+  close(): Promise<void>
+}
+/** FTP, FTPS and SFTP (code only). Private and internal addresses are refused; connections close when the code ends. */
+declare const ftp: {
+  connect(options: {
+    protocol?: 'ftp' | 'sftp'; host: string; port?: number; user?: string; username?: string; password?: string
+    /** FTP: true for explicit TLS, 'implicit' for implicit TLS. Default false (plain FTP). */
+    secure?: boolean | 'implicit'
+    /** SFTP: a private key (OpenSSH, PEM or .ppk) and its passphrase. */
+    privateKey?: string; passphrase?: string
+    /** SFTP: the expected host key (SHA256:…); without it any key is accepted. */
+    hostFingerprint?: string
+  }): Promise<OwFtpConnection>
+}
 `
 
 /** An AI query's metadata (M35): who answered, the tokens and the cost. */

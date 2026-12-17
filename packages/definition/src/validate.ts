@@ -11,7 +11,14 @@ import { codeFields, fieldRefs } from './fields'
 import { buildGraph } from './graph'
 import { jsPackageProblems, MAX_JS_PACKAGES, splitJsPackage } from './js-packages'
 import { checkLibraryReference, type LibraryInfo } from './library'
-import { CODE_ONLY_GLOBALS, isGlobalName, PARAMS_NAME, RUN_GLOBALS, reservedNameReason } from './names'
+import {
+  CODE_ONLY_GLOBALS,
+  CODE_ONLY_USAGE,
+  isGlobalName,
+  PARAMS_NAME,
+  RUN_GLOBALS,
+  reservedNameReason,
+} from './names'
 import { MAX_REQUIREMENTS, PYTHON_INDEX_SLUG, requirementProblems } from './requirements'
 import {
   type Block,
@@ -639,7 +646,9 @@ function checkGraph(
               : `Python code can't use ${ref.name}: it has no network`,
             hint: functions.has(ref.name)
               ? 'Use a Function block, or a JavaScript code block'
-              : 'Make the request with a REST resource query, or in a JavaScript code block',
+              : ref.name === 'ftp'
+                ? 'Connect in a JavaScript code block and read its result (the file) from Python'
+                : 'Make the request with a REST resource query, or in a JavaScript code block',
             ...where,
           })
         } else if (byName.has(ref.name)) {
@@ -667,7 +676,7 @@ function checkGraph(
         } else if (CODE_ONLY_GLOBALS.has(ref.name) && field.kind !== 'function-body') {
           report({
             code: 'function_call',
-            message: `${ref.name} can only be used in code, as await ${ref.name}(...)`,
+            message: `${ref.name} can only be used in code, as ${CODE_ONLY_USAGE[ref.name] ?? `await ${ref.name}(...)`}`,
             hint: 'Call it from a code block',
             ...where,
           })

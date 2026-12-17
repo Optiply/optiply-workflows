@@ -304,6 +304,72 @@ describe('IvmRuntime: host calls', () => {
     expect(err.message).toContain('use JSON.stringify')
   })
 
+  it('calls ftp through the host: a connection object whose methods carry its id', async () => {
+    runtime = new IvmRuntime()
+    const calls: [string, unknown[]][] = []
+    const ftp: RunOptions['ftp'] = async (method, args) => {
+      calls.push([method, args])
+      if (method === 'connect') return { id: '1', protocol: 'sftp', hostFingerprint: 'SHA256:x' }
+      if (method === 'list') return [{ name: 'a.xml', type: 'file', size: 3, modifiedAt: null }]
+      if (method === 'download') return '<a/>'
+      if (method === 'upload') return { size: 4 }
+      return null
+    }
+    const result = await runtime.runCode(
+      [
+        'const c = await ftp.connect({ protocol: "sftp", host: "h", password: configVars.pw })',
+        'const files = await c.list()',
+        'const text = await c.download("/out/a.xml", { encoding: "latin1" })',
+        'await c.download("/out/b.bin", "base64")',
+        'await c.upload("/in/b.xml", "<b/>")',
+        'await c.close()',
+        'await c.close()',
+        'let after',
+        'try { await c.list("/") } catch (e) { after = e.message }',
+        'return { protocol: c.protocol, fp: c.hostFingerprint, files, text, after }',
+      ].join('\n'),
+      { configVars: { pw: 'secret' } },
+      { ftp },
+    )
+    expect(result).toEqual({
+      protocol: 'sftp',
+      fp: 'SHA256:x',
+      files: [{ name: 'a.xml', type: 'file', size: 3, modifiedAt: null }],
+      text: '<a/>',
+      after: 'This connection is closed',
+    })
+    expect(calls).toEqual([
+      ['connect', [{ protocol: 'sftp', host: 'h', password: 'secret' }]],
+      ['list', ['1', '']],
+      ['download', ['1', '/out/a.xml', 'latin1']],
+      ['download', ['1', '/out/b.bin', 'base64']],
+      ['upload', ['1', '/in/b.xml', '<b/>', null]],
+      ['close', ['1']],
+    ])
+  })
+
+  it("rejects ftp when the host doesn't provide it, and keeps the host's error message", async () => {
+    runtime = new IvmRuntime()
+    const missing = await expectSandboxError(
+      runtime.runCode('return await ftp.connect({ host: "h" })', {}),
+      'runtime',
+    )
+    expect(missing.message).toContain("ftp isn't available here")
+    const failing = await expectSandboxError(
+      runtime.runCode(
+        'return await ftp.connect({ host: "h" })',
+        {},
+        {
+          ftp: async () => {
+            throw new Error('ftp.connect failed: 530 Login incorrect.')
+          },
+        },
+      ),
+      'runtime',
+    )
+    expect(failing.message).toContain('530 Login incorrect.')
+  })
+
   it("rejects fetch when the host doesn't provide it", async () => {
     runtime = new IvmRuntime()
     const err = await expectSandboxError(

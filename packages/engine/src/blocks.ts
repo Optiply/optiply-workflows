@@ -430,9 +430,10 @@ async function waitUntil(block: BlockOf<'wait'>, ctx: BlockContext): Promise<Dat
 }
 
 /**
- * Runs code (a code block, or a loop's code runner) in the sandbox with what it may call outside: `fetch`, and the
- * workflow functions it references (`await name(...)`). Host calls are aborted with the work (timeout, run
- * failure, cancel) and once the code finishes, so a request it didn't await doesn't outlive it.
+ * Runs code (a code block, or a loop's code runner) in the sandbox with what it may call outside: `fetch`, `ftp`, and
+ * the workflow functions it references (`await name(...)`). Host calls are aborted with the work (timeout, run
+ * failure, cancel) and once the code finishes, so a request it didn't await doesn't outlive it, and the FTP
+ * connections it opened are closed then.
  */
 export async function runCode(
   block: Block,
@@ -458,6 +459,7 @@ export async function runCode(
   const done = new AbortController()
   const signal = AbortSignal.any([work.signal, done.signal])
   const fetcher = ctx.services.fetcher
+  const ftp = ctx.services.ftp?.sessions(signal)
   const functions: Record<string, HostFunction> = {}
   for (const name of calledFunctions(block, ctx.functions)) {
     functions[name] = (args) => ctx.callFunction(name, args, signal)
@@ -478,9 +480,18 @@ export async function runCode(
           throw new TypeError(`fetch failed: ${(err as Error).message}`)
         }
       },
+      ftp: async (method, args) => {
+        if (!ftp) throw new Error("ftp isn't available here")
+        try {
+          return await ftp.call(method, args)
+        } catch (err) {
+          throw new Error(`ftp.${method} failed: ${(err as Error).message}`)
+        }
+      },
     })
   } finally {
     done.abort()
+    ftp?.closeAll()
   }
 }
 

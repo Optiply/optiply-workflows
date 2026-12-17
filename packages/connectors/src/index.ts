@@ -67,6 +67,14 @@ export {
   type CodeFetchResponse,
 } from './code-fetch'
 export {
+  CodeFtp,
+  type CodeFtpConnectOptions,
+  type CodeFtpEncoding,
+  type CodeFtpEntry,
+  type CodeFtpOptions,
+  CodeFtpSessions,
+} from './code-ftp'
+export {
   type GoogleTokens,
   isServiceAccountKey,
   parseServiceAccountKey,

@@ -1,6 +1,7 @@
 import type {
   AnyConnector,
   CodeFetcher,
+  CodeFtp,
   CredentialSource,
   PoolManager,
   ResolvedResource,
@@ -112,6 +113,8 @@ export interface EngineServices {
   resources: ResourceProvider
   /** Backs `fetch` in code. Without it, `fetch` rejects with "fetch isn't available here". */
   fetcher?: Pick<CodeFetcher, 'fetch'>
+  /** Backs `ftp` in code (FTP, FTPS, SFTP). Without it, `ftp.connect` rejects with "ftp isn't available here". */
+  ftp?: Pick<CodeFtp, 'sessions'>
   /** Starts and follows child runs (Workflow blocks, loop workflow runners). Without it they fail. */
   children?: ChildRuns
   /** Opens User Tasks and reads their answers. Without it User Task blocks fail. */

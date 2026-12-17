@@ -116,7 +116,7 @@ export class IvmRuntime implements CodeRuntime {
           new ivm.Callback((level: LogLevel, json: string) => onLog(level, JSON.parse(json) as unknown[])),
         )
       }
-      if (opts.functions || opts.fetch) {
+      if (opts.functions || opts.fetch || opts.ftp) {
         global.setSync('__owHost', new ivm.Reference(hostBridge(opts)))
         const names = Object.keys(opts.functions ?? {})
         if (names.length) context.evalSync(`__owBindFunctions(${JSON.stringify(names)})`)
@@ -159,7 +159,7 @@ export class IvmRuntime implements CodeRuntime {
 }
 
 /**
- * The host side of `__owHost`: runs a host function or `fetch` and answers JSON text, `{ ok, value }` or
+ * The host side of `__owHost`: runs a host function, `fetch` or an `ftp` call and answers JSON text, `{ ok, value }` or
  * `{ ok: false, name, message }`. Never rejects, so the sandbox always gets an answer it can turn into an error.
  */
 function hostBridge(opts: RunOptions) {
@@ -170,6 +170,9 @@ function hostBridge(opts: RunOptions) {
       if (kind === 'fetch') {
         if (!opts.fetch) throw new Error("fetch isn't available here")
         value = await opts.fetch(args[0] as SandboxFetchRequest)
+      } else if (kind === 'ftp') {
+        if (!opts.ftp) throw new Error("ftp isn't available here")
+        value = await opts.ftp(name, args)
       } else {
         const fn = opts.functions && Object.hasOwn(opts.functions, name) ? opts.functions[name] : undefined
         if (!fn) throw new Error(`${name} isn't available here`)

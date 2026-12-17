@@ -1,4 +1,4 @@
-import type { CodeFetcher, PoolManager } from '@ow/connectors'
+import type { CodeFetcher, CodeFtp, PoolManager } from '@ow/connectors'
 import {
   type Db,
   environments,
@@ -72,6 +72,8 @@ export interface RunExecutorOptions {
   context?: RunContextProvider
   /** Backs `fetch` in code; shared by every run of the process. Without it, code can't fetch. */
   fetcher?: Pick<CodeFetcher, 'fetch'>
+  /** Backs `ftp` in code; shared by every run of the process. Without it, code can't use FTP. */
+  ftp?: Pick<CodeFtp, 'sessions'>
   /** One sandbox per run lease. Default: a fresh `IvmRuntime`. */
   createSandbox?: () => CodeRuntime
   /** Runs Python code blocks; shared by every run of the process. Without it they fail (`python_unavailable`). */
@@ -221,6 +223,7 @@ export class RunExecutor {
           pool: this.opts.pool,
           resources: this.opts.resources,
           fetcher: this.opts.fetcher,
+          ftp: this.opts.ftp,
           children: this.children,
           tasks: this.tasks,
           python: this.opts.python,
